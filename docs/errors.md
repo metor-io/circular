@@ -33,6 +33,20 @@
 | CIR-3007 | `migration_failed` | – | check database connectivity and migration state |
 | CIR-3008 | `database` | 500 | a database error occurred; see the server logs |
 
+## GitHub and sync (4000–4999)
+
+| Code | Name | HTTP | Help |
+|---|---|---|---|
+| CIR-4001 | `github_http` | 502 | GitHub returned an HTTP error; see the message, and GitHub's status page if it persists |
+| CIR-4002 | `github_graphql` | 502 | a GitHub GraphQL query returned errors; see the message |
+| CIR-4003 | `github_rate_limited` | 503 | GitHub's rate limit is exhausted; sync resumes when it resets |
+| CIR-4004 | `github_auth` | 502 | GitHub refused the App's credentials; check app_id, the private key and that the App is installed |
+| CIR-4005 | `github_private_key` | – | the GitHub App private key must be the PEM file GitHub generated |
+| CIR-4006 | `webhook_signature_invalid` | 401 | the delivery's X-Hub-Signature-256 doesn't match the webhook secret |
+| CIR-4007 | `github_unexpected` | 502 | GitHub returned a response Circular doesn't understand |
+| CIR-4008 | `webhook_bad_payload` | 400 | the delivery is missing headers or isn't JSON |
+| CIR-4009 | `github_config` | – | check the paths in [server.github]: the App's private key and webhook secret must be readable files |
+
 ## Client (5000–5099)
 
 | Code | Name | HTTP | Help |

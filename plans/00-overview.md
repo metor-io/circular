@@ -62,7 +62,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D28 | Authorization | **GitHub enforces user-authored writes**, because they use the user's own token. System writes made with the installation token (D41) are gated by Circular alone, and any member may trigger them. Biscuit roles (`admin`, `member`) only gate Circular-only state: workspace settings, status categories, field mappings, charts and views. |
 | D29 | Read boundary | **Workspace membership is the read boundary.** Members see every cached issue in the Project, including issues from private repos they can't access on GitHub. Admins are responsible for membership, and this must be stated clearly in the docs and the invite UI. |
 | D30 | Field mapping | **Create or map.** Connecting a Project offers to map existing fields to Circular's roles (priority, estimate, start, target, cycle) and creates whichever are left unmapped. Mappings are stored by field ID in the server DB. |
-| D31 | Project owners | **Organization and user Projects.** Organization Projects sync from `projects_v2_item` webhooks. User Projects get no Project webhooks, so their item changes come from a periodic GraphQL poll. Issue webhooks still work for their repos. |
+| D31 | Project owners | *Superseded by D65: organization Projects only.* **Organization and user Projects.** Organization Projects sync from `projects_v2_item` webhooks. User Projects get no Project webhooks, so their item changes come from a periodic GraphQL poll. Issue webhooks still work for their repos. |
 | D32 | Code reuse | **Copy and adapt** from metor-ci (biscuit auth and sessions, sign-in, the watch and WebSocket plumbing, the coded-error registry). No shared crates. metor-gpui is the one shared dependency. |
 | D33 | Docs | As in metor-ci: `DESIGN.md` holds the idea, this file is the decision log, and numbered plans cover each piece, each ending in implementation notes. |
 
@@ -83,7 +83,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 
 | # | Topic | Decision |
 |---|-------|----------|
-| D41 | Write identity | **Hybrid.** User-authored content (new issues, title and description edits, comments) uses the acting user's token. **System writes** (auto-schedule pushes, status ↔ open/closed sync, status reassertion, auto-adding issues to the Project, field setup) use the App's **installation token**. User tokens and refresh tokens are stored **encrypted at rest** in Postgres (AES-GCM with a data key file, like `session.key`), and the server refreshes them. Installation tokens can't reach user-owned Projects (D31, to be verified), so system writes there use the token of the user who caused them. |
+| D41 | Write identity | **Hybrid.** User-authored content (new issues, title and description edits, comments) uses the acting user's token. **System writes** (auto-schedule pushes, status ↔ open/closed sync, status reassertion, auto-adding issues to the Project, field setup) use the App's **installation token**. User tokens and refresh tokens are stored **encrypted at rest** in Postgres (AES-GCM with a data key file, like `session.key`), and the server refreshes them. (User-owned Projects are out of scope, D65.) |
 | D42 | Native sign-in | **System browser plus loopback redirect** (RFC 8252). The app opens the server's GitHub sign-in, the server redirects to `http://127.0.0.1:<port>` with a one-time code, and the app exchanges the code for a biscuit. |
 | D43 | GitHub workflows | **Reassert once.** When Circular writes a status, it records what it intended. If a webhook shows a GitHub Project workflow overwriting it within a short window, Circular writes it back once (loop-guarded). Settings lists the enabled workflows that can conflict. |
 | D44 | Event log | Every Project-field and status change that sync observes is appended to an **event log, kept forever**. Burndown and later analytics or activity feeds derive from it. |
@@ -117,12 +117,25 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D63 | Event log shape | D44's log holds **field-level diffs**: one row per changed field, with old and new values, actor, source (`webhook`, `poll`, `circular`, `reconcile`), observation time and GitHub time. |
 | D64 | Block escaping | **No escaping.** Nothing in the v1 schema (D38) can contain `>`. The encoder refuses output containing `-->`, and a hand edit that adds one makes the block invalid (D40). If a free-text field is ever added, switch to a collapsed `<details>` block rather than inventing an escape. |
 
+### Plan 02 round: GitHub and sync
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D65 | Project owners | **Organization Projects only** (replaces D31). GitHub Apps, with installation and user tokens alike, can't reach user-owned Projects, which need a classic PAT or an OAuth App token. Everything goes through the App. Polling remains only for dev mode (D46) and reconciliation. |
+| D66 | GitHub client | **reqwest plus hand-written GraphQL**: query strings next to serde response types, REST where GraphQL lacks something, App JWT and installation-token handling, rate-limit tracking. In a `circular-github` crate. |
+| D67 | Sync model | **A webhook is a signal; sync refetches.** A delivery only names what changed, and sync refetches it through GraphQL and writes the result. Out-of-order or dropped deliveries can't corrupt state. |
+| D68 | Webhook inbox | A **durable `webhook_deliveries` table**, outside `objects`. The signature is verified before insert, the response is 202, and a worker processes with retries, deduplicating by `X-GitHub-Delivery`. Old rows are pruned. |
+| D69 | PRs and drafts | Project items that are pull requests or draft issues are **ignored**. Only issues are synced. |
+| D70 | Reconciliation | **Incremental hourly plus a daily full sweep.** Hourly: page the Project's items (IDs and `updatedAt` only) and refetch the changed ones, plus each referenced repo's issues updated since its watermark. Daily: refetch everything and remove what's gone. Both log as `reconcile`. |
+| D71 | Mirror scope | **Only what's referenced.** Repos, users, labels and milestones are mirrored when an issue references them. Pickers for anything else ask GitHub live (plan 07). |
+| D72 | Sync testing | A **fake GitHub (wiremock)** with hand-built GraphQL and REST responses and signed deliveries runs in CI. An **opt-in live suite** against a real test org runs only when its environment variables are set. |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
 |---|------|------------|
 | 01 | [Model, metadata block and schema](01-model-and-schema.md) | — |
-| 02 | GitHub App client and sync (webhooks, reconciliation, polling mode) | 01 |
+| 02 | [GitHub client and sync](02-github-sync.md) | 01 |
 | 03 | Auth: GitHub sign-in (web and loopback), biscuit sessions, roles, token storage | 01 |
 | 04 | API server, watch stream, typed client | 01–03 |
 | 05 | Write path: optimistic edits, body splicing, durable queue, status sync and reassertion | 04 |
@@ -139,11 +152,20 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 Small items left to settle in the plan that needs each one:
 
 1. **Estimate scales.** Proposed in plan 01 §3.3, pending review.
-2. **GitHub API facts to verify (plan 02):**
-   - whether installation tokens really can't reach user-owned Projects (D41)
-   - whether Project workflows can be read, or toggled, through GraphQL (D43)
-   - the shape of the issue-dependency REST and GraphQL API (D8, D18)
-   - Project item limits
-   - whether the GraphQL `items` connection returns items in their manual board order (D11)
+2. **GitHub API facts (checked 2026-12-12, during plan 02):**
+   - GitHub Apps can't reach user-owned Projects, which led to D65. The source is a third-party
+     write-up, consistent with GitHub's permission model: Projects permissions exist only at
+     organization level.
+   - Project workflows expose `enabled` in GraphQL, but no mutation toggles them, so D43
+     reasserts and warns.
+   - Issue dependencies: REST `…/issues/{n}/dependencies/blocked_by` (POST `{"issue_id": <database
+     id>}`), GraphQL `Issue.blockedBy`/`blocking`/`issueDependenciesSummary` and `addBlockedBy`,
+     and the `issue_dependencies` webhook.
+   - Sub-issues: `Issue.parent`/`subIssues`, `addSubIssue` and `reprioritizeSubIssue`, and the
+     `sub_issues` webhook.
+   - Projects hold up to 50,000 items. `projects_v2_item` (organization-only) has a `reordered`
+     action.
+   - Whether `items(orderBy: POSITION)` returns the manual board order is still to be checked
+     against a live Project (plan 02 §5.4).
 3. **Bundle size (plan 07).** metor-ci's open question about the font weight in the wasm bundle
    applies here too.

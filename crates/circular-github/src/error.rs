@@ -1,0 +1,58 @@
+//! Errors talking to GitHub.
+
+use circular_types::coded_diagnostic;
+use circular_types::codes::Code;
+
+/// Everything that can go wrong talking to GitHub or reading what it sends.
+#[derive(Debug, thiserror::Error)]
+pub enum GitHubError {
+    /// A non-success status that retries didn't cure.
+    #[error("GitHub returned {status} for {what}: {message}")]
+    Http {
+        status: u16,
+        what: String,
+        message: String,
+    },
+    /// A GraphQL response with errors other than NOT_FOUND.
+    #[error("GitHub GraphQL {operation} failed: {}", messages.join("; "))]
+    GraphQl {
+        operation: &'static str,
+        messages: Vec<String>,
+    },
+    #[error("GitHub rate limit exhausted for {what}")]
+    RateLimited { what: String },
+    /// GitHub refused the App JWT or the installation.
+    #[error("GitHub refused the App credentials: {0}")]
+    Auth(String),
+    #[error("invalid GitHub App private key: {0}")]
+    PrivateKey(String),
+    #[error("webhook signature doesn't match")]
+    SignatureInvalid,
+    #[error("malformed webhook delivery: {0}")]
+    BadPayload(String),
+    /// A response that parsed as HTTP but not as what the query expects.
+    #[error("unexpected GitHub response for {what}: {message}")]
+    Unexpected { what: String, message: String },
+    /// A file `[server.github]` names couldn't be read.
+    #[error("GitHub App configuration: {0}")]
+    Config(String),
+    /// The request never got a response.
+    #[error("couldn't reach GitHub for {what}: {source}")]
+    Transport {
+        what: String,
+        #[source]
+        source: reqwest::Error,
+    },
+}
+
+coded_diagnostic!(GitHubError, |e| match e {
+    GitHubError::Http { .. } | GitHubError::Transport { .. } => Code::GithubHttp,
+    GitHubError::GraphQl { .. } => Code::GithubGraphql,
+    GitHubError::RateLimited { .. } => Code::GithubRateLimited,
+    GitHubError::Auth(_) => Code::GithubAuth,
+    GitHubError::PrivateKey(_) => Code::GithubPrivateKey,
+    GitHubError::SignatureInvalid => Code::WebhookSignatureInvalid,
+    GitHubError::BadPayload(_) => Code::WebhookBadPayload,
+    GitHubError::Unexpected { .. } => Code::GithubUnexpected,
+    GitHubError::Config(_) => Code::GithubConfig,
+});

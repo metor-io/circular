@@ -16,6 +16,7 @@ pub mod ids;
 pub mod issue;
 pub mod meta;
 pub mod object;
+pub mod position;
 pub mod project;
 pub mod reserved;
 pub mod workspace;
@@ -35,6 +36,6 @@ pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
 pub use project::{FieldValue, Priority, ProjectItem};
 pub use reserved::{Chart, Session, UserToken, View, WriteJob};
 pub use workspace::{
-    EstimateScale, FieldMapping, Iteration, Member, OwnerKind, PriorityField, ProjectRef, Role,
+    EstimateScale, FieldMapping, Iteration, Member, PriorityField, ProjectRef, Role,
     StatusCategory, StatusOption, Workspace,
 };

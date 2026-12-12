@@ -70,11 +70,17 @@ pub enum ConvertError {
     Private(ObjectType),
     #[error("unknown field event source {0:?}")]
     BadSource(String),
+    /// A `sync_targets` row sync can't read; only sync writes them.
+    #[error("bad sync target: {0}")]
+    BadTarget(String),
 }
 
 coded_diagnostic!(ConvertError, |e| match e {
     ConvertError::WrongType { .. } | ConvertError::UnknownType(_) => Code::DbWrongObjectType,
-    ConvertError::Payload(_) | ConvertError::Private(_) | ConvertError::BadSource(_) => {
+    ConvertError::Payload(_)
+    | ConvertError::Private(_)
+    | ConvertError::BadSource(_)
+    | ConvertError::BadTarget(_) => {
         Code::DbCorruptPayload
     }
     ConvertError::BadOp(_) => Code::DbBadEventOp,

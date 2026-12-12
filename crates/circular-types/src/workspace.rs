@@ -19,10 +19,8 @@ use crate::project::Priority;
 pub struct Workspace {
     pub name: String,
     pub project: ProjectRef,
-    /// The GitHub App installation that reaches the Project; `None` for user-owned Projects,
-    /// which installation tokens can't reach (D31, D41).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installation_id: Option<u64>,
+    /// The GitHub App installation on the organization that owns the Project (D65).
+    pub installation_id: u64,
     pub mapping: FieldMapping,
     /// The Status field's options, each mapped to a category (D7).
     #[serde(default)]
@@ -48,22 +46,14 @@ impl Workspace {
     }
 }
 
-/// The GitHub Project behind a workspace.
+/// The GitHub Project behind a workspace. Always an organization's (D65).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProjectRef {
     pub id: ProjectId,
+    /// The owning organization's login.
     pub owner: String,
-    pub owner_kind: OwnerKind,
     pub number: u64,
     pub title: String,
-}
-
-/// Who owns a Project, which decides how it syncs (D31).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum OwnerKind {
-    Organization,
-    User,
 }
 
 /// Which Project fields play Circular's roles (D30). Stored by field id, so renaming a field on

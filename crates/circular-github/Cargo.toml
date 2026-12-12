@@ -1,0 +1,36 @@
+[package]
+name = "circular-github"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+circular-types.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+miette.workspace = true
+rand = "0.10"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+wiremock = { workspace = true, optional = true }
+
+[features]
+# FakeGitHub, a wiremock server standing in for GitHub in tests (D72).
+testing = ["dep:wiremock"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+wiremock.workspace = true

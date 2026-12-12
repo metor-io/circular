@@ -30,6 +30,8 @@ pub enum ServerError {
     Sqlx(#[from] sqlx::Error),
     #[error("migration failed: {0}")]
     Migration(DbErr),
+    #[error(transparent)]
+    GitHub(#[from] circular_github::GitHubError),
 }
 
 coded_diagnostic!(ServerError, |e| e.code());
@@ -45,6 +47,7 @@ impl ServerError {
             Self::Convert(e) => e.code(),
             Self::Sqlx(_) => Code::Database,
             Self::Migration(_) => Code::MigrationFailed,
+            Self::GitHub(e) => e.code(),
         }
     }
 

@@ -98,6 +98,15 @@ codes! {
     MigrationFailed = 3007, "migration_failed", -, "check database connectivity and migration state";
     Database = 3008, "database", 500, "a database error occurred; see the server logs";
     // 4000–4999: GitHub and sync (plan 02)
+    GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
+    GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";
+    GithubRateLimited = 4003, "github_rate_limited", 503, "GitHub's rate limit is exhausted; sync resumes when it resets";
+    GithubAuth = 4004, "github_auth", 502, "GitHub refused the App's credentials; check app_id, the private key and that the App is installed";
+    GithubPrivateKey = 4005, "github_private_key", -, "the GitHub App private key must be the PEM file GitHub generated";
+    WebhookSignatureInvalid = 4006, "webhook_signature_invalid", 401, "the delivery's X-Hub-Signature-256 doesn't match the webhook secret";
+    GithubUnexpected = 4007, "github_unexpected", 502, "GitHub returned a response Circular doesn't understand";
+    WebhookBadPayload = 4008, "webhook_bad_payload", 400, "the delivery is missing headers or isn't JSON";
+    GithubConfig = 4009, "github_config", -, "check the paths in [server.github]: the App's private key and webhook secret must be readable files";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
     // 5100–5299: CLI and config (plan 12)

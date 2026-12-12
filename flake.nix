@@ -26,8 +26,8 @@
       inherit (pkgs) lib;
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
-      # Everything cargo reads: sources plus include_str! files, fixtures and codes.lock. Docs and
-      # plans stay out so editing them doesn't rebuild anything.
+      # Everything cargo reads: sources plus include_str! files, fixtures and codes.lock. Other docs
+      # and plans stay out so editing them doesn't rebuild anything.
       src = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
@@ -37,11 +37,15 @@
           ./.config
           ./justfile
           ./crates
+          # codes::tests::docs_up_to_date compares it with the registry.
+          ./docs/errors.md
         ];
       };
       commonArgs = {
         inherit src;
         strictDeps = true;
+        # reqwest loads the platform's CA roots, and the build sandbox has none.
+        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
       };
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
       # pgvector ships with the dev Postgres so search (plan 06) needs no tooling change.

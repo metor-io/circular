@@ -22,9 +22,10 @@ built.
 | Crate | What it is |
 | --- | --- |
 | `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. Builds for wasm. |
-| `circular-server` | So far only `db`: the schema, migrations and the write transaction `Tx`. |
+| `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, webhook verification. `FakeGitHub` behind the `testing` feature. |
+| `circular-server` | `db` (schema, migrations, the write transaction `Tx`) and `sync` (webhook inbox, refetch queue, writers, reconciliation). |
 
-Plan 01 built these. Later plans add the GitHub client, auth, the API, the clients and the GUI
+Plans 01 and 02 built these. Later plans add auth, the API, the clients and the GUI
 (D50).
 
 ## Commands
@@ -39,6 +40,7 @@ just test           # cargo nextest run --workspace (needs db-up)
 just check          # clippy -D warnings, plus a wasm32 check of circular-types
 just gen-errors     # after adding error codes: updates codes.lock and docs/errors.md
 just migrate        # runs circular-migrate (up by default)
+cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCULAR_LIVE_* are set (plan 02 §8.2)
 ```
 
 Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. Their names start

@@ -20,4 +20,13 @@
 3006 unavailable
 3007 migration_failed
 3008 database
+4001 github_http
+4002 github_graphql
+4003 github_rate_limited
+4004 github_auth
+4005 github_private_key
+4006 webhook_signature_invalid
+4007 github_unexpected
+4008 webhook_bad_payload
+4009 github_config
 5010 client_unknown_code

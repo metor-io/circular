@@ -307,11 +307,10 @@ fn workspace_and_member() {
             project: ProjectRef {
                 id: node("PVT_kwDOproj"),
                 owner: "metor-io".into(),
-                owner_kind: OwnerKind::Organization,
                 number: 3,
                 title: "Roadmap".into(),
             },
-            installation_id: Some(99),
+            installation_id: 99,
             mapping: FieldMapping {
                 status: Some(node("PVTSSF_status")),
                 priority: Some(PriorityField {
@@ -344,7 +343,7 @@ fn workspace_and_member() {
             json!({
                 "name": "Metor",
                 "project": {"id": "PVT_kwDOproj", "owner": "metor-io",
-                            "owner_kind": "organization", "number": 3, "title": "Roadmap"},
+                            "number": 3, "title": "Roadmap"},
                 "installation_id": 99,
                 "mapping": {
                     "status": "PVTSSF_status",

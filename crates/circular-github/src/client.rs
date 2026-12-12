@@ -1,0 +1,594 @@
+//! The GitHub client: installation tokens, GraphQL and REST, and rate limits (D66).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER, USER_AGENT};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::auth::{AppCredentials, InstallationToken, TokenCache};
+use crate::error::GitHubError;
+use crate::secret::Secret;
+
+/// Retries after the first attempt, for rate limits and server errors.
+const MAX_RETRIES: u32 = 3;
+/// Calls wait for the reset once fewer than this many remain.
+const RATE_FLOOR: u32 = 100;
+/// The longest any single wait lasts, unless [`GitHub::with_max_wait`] lowers it.
+const MAX_WAIT: Duration = Duration::from_secs(3600);
+const API_VERSION: &str = "2022-11-28";
+
+/// A hand-written GraphQL operation: its name, text, variables and response shape.
+///
+/// Each operation is a unit struct implementing this; the client sends `NAME` as
+/// `operationName`, which the fake GitHub matches on.
+pub trait Query {
+    const NAME: &'static str;
+    const TEXT: &'static str;
+    type Vars: Serialize + Sync;
+    type Data: DeserializeOwned;
+}
+
+/// A GitHub App client for the REST and GraphQL APIs.
+#[derive(Debug)]
+pub struct GitHub {
+    http: reqwest::Client,
+    api: Url,
+    creds: AppCredentials,
+    tokens: TokenCache,
+    budget: RateBudget,
+    max_wait: Duration,
+}
+
+#[derive(Deserialize)]
+struct GraphQlResponse<D> {
+    data: Option<D>,
+    #[serde(default)]
+    errors: Vec<GraphQlError>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    token: String,
+    expires_at: DateTime<Utc>,
+}
+
+impl GitHub {
+    /// A client for the API at `api_url` (`https://api.github.com` for github.com), acting as
+    /// the App `creds` names.
+    pub fn new(api_url: Url, creds: AppCredentials) -> Result<Self, GitHubError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|source| GitHubError::Transport {
+                what: "client setup".into(),
+                source,
+            })?;
+        let mut api = api_url;
+        if !api.path().ends_with('/') {
+            api.set_path(&format!("{}/", api.path()));
+        }
+        Ok(Self {
+            http,
+            api,
+            creds,
+            tokens: TokenCache::default(),
+            budget: RateBudget::default(),
+            max_wait: MAX_WAIT,
+        })
+    }
+
+    /// Caps every wait (rate limits, backoff) at `max`. Tests use this to keep retries fast;
+    /// a wait that is cut short simply retries sooner.
+    #[must_use]
+    pub fn with_max_wait(mut self, max: Duration) -> Self {
+        self.max_wait = max;
+        self
+    }
+
+    /// The App's id.
+    pub fn app_id(&self) -> u64 {
+        self.creds.app_id
+    }
+
+    /// Runs `Q` as `installation`.
+    ///
+    /// Errors of type NOT_FOUND are dropped, so a `node(id:)` lookup of something deleted
+    /// returns its data with the node null. Any other GraphQL error fails the call.
+    pub async fn graphql<Q: Query>(
+        &self,
+        installation: u64,
+        vars: &Q::Vars,
+    ) -> Result<Q::Data, GitHubError> {
+        let url = self.url("graphql");
+        let body = json!({ "query": Q::TEXT, "variables": vars, "operationName": Q::NAME });
+        let resp = self
+            .authed(installation, Q::NAME, Resource::GraphQl, |token| {
+                self.http.post(url.clone()).bearer_auth(token).json(&body)
+            })
+            .await?;
+        let parsed: GraphQlResponse<Q::Data> = decode(Q::NAME, resp).await?;
+        let errors: Vec<_> = parsed
+            .errors
+            .into_iter()
+            .filter(|e| e.kind.as_deref() != Some("NOT_FOUND"))
+            .collect();
+        if errors
+            .iter()
+            .any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))
+        {
+            return Err(GitHubError::RateLimited {
+                what: Q::NAME.into(),
+            });
+        }
+        if !errors.is_empty() {
+            return Err(GitHubError::GraphQl {
+                operation: Q::NAME,
+                messages: errors.into_iter().map(|e| e.message).collect(),
+            });
+        }
+        parsed.data.ok_or_else(|| GitHubError::Unexpected {
+            what: Q::NAME.into(),
+            message: "no data".into(),
+        })
+    }
+
+    /// Calls a REST endpoint as `installation`. `path` is relative to the API root, such as
+    /// `repos/o/r/issues/1/dependencies/blocked_by`.
+    pub async fn rest<T: DeserializeOwned>(
+        &self,
+        installation: u64,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, GitHubError> {
+        let url = self.url(path);
+        let resp = self
+            .authed(installation, path, Resource::Core, |token| {
+                let req = self
+                    .http
+                    .request(method.clone(), url.clone())
+                    .bearer_auth(token);
+                match body {
+                    Some(b) => req.json(b),
+                    None => req,
+                }
+            })
+            .await?;
+        decode(path, resp).await
+    }
+
+    fn url(&self, path: &str) -> Url {
+        self.api.join(path).expect("API paths are relative URLs")
+    }
+
+    /// Sends a request with `installation`'s token, minting a new token once if GitHub rejects
+    /// the cached one.
+    async fn authed(
+        &self,
+        installation: u64,
+        what: &str,
+        resource: Resource,
+        build: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<Response, GitHubError> {
+        for fresh in [false, true] {
+            let token = self.installation_token(installation).await?;
+            let key = (installation, resource);
+            let resp = self.send(what, key, || build(token.expose())).await?;
+            if resp.status() == StatusCode::UNAUTHORIZED && !fresh {
+                self.tokens.forget(installation).await;
+                continue;
+            }
+            return check(what, resp).await;
+        }
+        unreachable!("the second attempt always returns")
+    }
+
+    async fn installation_token(&self, installation: u64) -> Result<Secret, GitHubError> {
+        let now = Utc::now();
+        self.tokens
+            .get(installation, now, || async move {
+                let jwt = self.creds.jwt(now)?;
+                let url = self.url(&format!("app/installations/{installation}/access_tokens"));
+                let what = format!("installation {installation} token");
+                let resp = self
+                    .send(&what, (0, Resource::Core), || {
+                        self.http.post(url.clone()).bearer_auth(&jwt)
+                    })
+                    .await?;
+                if matches!(resp.status().as_u16(), 401 | 403 | 404) {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(GitHubError::Auth(format!("{what}: {body}")));
+                }
+                let t: TokenResponse = decode(&what, check(&what, resp).await?).await?;
+                Ok(InstallationToken {
+                    token: Secret::new(t.token),
+                    expires_at: t.expires_at,
+                })
+            })
+            .await
+    }
+
+    /// Sends a request, waiting out rate limits and retrying server errors.
+    async fn send(
+        &self,
+        what: &str,
+        key: BudgetKey,
+        build: impl Fn() -> RequestBuilder,
+    ) -> Result<Response, GitHubError> {
+        for attempt in 0..=MAX_RETRIES {
+            self.budget.wait(key, self.max_wait).await;
+            let last = attempt == MAX_RETRIES;
+            let req = build()
+                .header(USER_AGENT, "circular")
+                .header(ACCEPT, "application/vnd.github+json")
+                .header("x-github-api-version", API_VERSION);
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(source) if last => {
+                    return Err(GitHubError::Transport {
+                        what: what.into(),
+                        source,
+                    });
+                }
+                Err(_) => {
+                    tokio::time::sleep(backoff(attempt).min(self.max_wait)).await;
+                    continue;
+                }
+            };
+            self.budget.observe(key.0, resp.headers());
+            let status = resp.status();
+            if matches!(status.as_u16(), 403 | 429)
+                && let Some(wait) = limit_wait(resp.headers())
+            {
+                if last {
+                    return Err(GitHubError::RateLimited { what: what.into() });
+                }
+                tracing::warn!(what, ?wait, "GitHub rate limit; waiting");
+                tokio::time::sleep(wait.min(self.max_wait)).await;
+                continue;
+            }
+            if status.is_server_error() && !last {
+                tokio::time::sleep(backoff(attempt).min(self.max_wait)).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+        unreachable!("the last attempt always returns")
+    }
+}
+
+/// Fails non-success responses with their body as the message.
+async fn check(what: &str, resp: Response) -> Result<Response, GitHubError> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
+        .unwrap_or(body);
+    Err(GitHubError::Http {
+        status,
+        what: what.into(),
+        message,
+    })
+}
+
+async fn decode<T: DeserializeOwned>(what: &str, resp: Response) -> Result<T, GitHubError> {
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|source| GitHubError::Transport {
+            what: what.into(),
+            source,
+        })?;
+    serde_json::from_slice(&bytes).map_err(|e| GitHubError::Unexpected {
+        what: what.into(),
+        message: e.to_string(),
+    })
+}
+
+/// Exponential backoff with jitter: about 1, 2, 4 seconds.
+fn backoff(attempt: u32) -> Duration {
+    let base = 1000u64 << attempt.min(5);
+    Duration::from_millis(base + rand::random_range(0..base / 2))
+}
+
+/// How long a 403 or 429 asks to wait, if it is a rate limit at all: `retry-after` for
+/// secondary limits, the reset time when the primary limit is spent.
+fn limit_wait(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(secs) = header_num::<u64>(headers, RETRY_AFTER.as_str()) {
+        return Some(Duration::from_secs(secs));
+    }
+    if header_num::<u32>(headers, "x-ratelimit-remaining") == Some(0) {
+        let reset = header_num::<i64>(headers, "x-ratelimit-reset")?;
+        return Some(until(reset, Utc::now()));
+    }
+    None
+}
+
+fn until(reset_epoch: i64, now: DateTime<Utc>) -> Duration {
+    let secs = (reset_epoch - now.timestamp()).max(1) as u64;
+    Duration::from_secs(secs)
+}
+
+fn header_num<T: std::str::FromStr>(headers: &HeaderMap, name: &str) -> Option<T> {
+    headers.get(name)?.to_str().ok()?.parse().ok()
+}
+
+/// Which rate limit a call draws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Resource {
+    Core,
+    GraphQl,
+}
+
+impl Resource {
+    fn from_header(s: &str) -> Option<Self> {
+        match s {
+            "core" => Some(Self::Core),
+            "graphql" => Some(Self::GraphQl),
+            _ => None,
+        }
+    }
+}
+
+/// An installation (0 for the App itself) and the limit a call draws on.
+type BudgetKey = (u64, Resource);
+
+/// What GitHub last reported about each rate limit.
+#[derive(Debug, Default)]
+struct RateBudget {
+    seen: Mutex<HashMap<BudgetKey, (u32, i64)>>,
+}
+
+impl RateBudget {
+    /// Waits for the reset if the last response left fewer than [`RATE_FLOOR`] calls.
+    async fn wait(&self, key: BudgetKey, max: Duration) {
+        let wait = {
+            let seen = self.seen.lock().expect("budget lock");
+            seen.get(&key).and_then(|&(remaining, reset)| {
+                let now = Utc::now();
+                (remaining < RATE_FLOOR && reset > now.timestamp()).then(|| until(reset, now))
+            })
+        };
+        if let Some(wait) = wait {
+            tracing::warn!(?key, ?wait, "GitHub rate budget low; waiting for reset");
+            tokio::time::sleep(wait.min(max)).await;
+            self.seen.lock().expect("budget lock").remove(&key);
+        }
+    }
+
+    fn observe(&self, installation: u64, headers: &HeaderMap) {
+        let resource = headers
+            .get("x-ratelimit-resource")
+            .and_then(|v| v.to_str().ok())
+            .and_then(Resource::from_header);
+        let remaining = header_num::<u32>(headers, "x-ratelimit-remaining");
+        let reset = header_num::<i64>(headers, "x-ratelimit-reset");
+        if let (Some(resource), Some(remaining), Some(reset)) = (resource, remaining, reset) {
+            self.seen
+                .lock()
+                .expect("budget lock")
+                .insert((installation, resource), (remaining, reset));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const KEY: &[u8] = include_bytes!("../tests/fixtures/test-app-key.pem");
+
+    struct Viewer;
+    impl Query for Viewer {
+        const NAME: &'static str = "Viewer";
+        const TEXT: &'static str = "query Viewer { viewer { login } }";
+        type Vars = Value;
+        type Data = Value;
+    }
+
+    async fn server() -> (MockServer, GitHub) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/7/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "token": "ghs_test", "expires_at": (Utc::now() + TimeDelta::hours(1)).to_rfc3339()
+            })))
+            .mount(&server)
+            .await;
+        let gh = GitHub::new(
+            server.uri().parse().unwrap(),
+            AppCredentials::from_pem(1, KEY).unwrap(),
+        )
+        .unwrap()
+        .with_max_wait(Duration::from_millis(5));
+        (server, gh)
+    }
+
+    async fn graphql_calls(server: &MockServer) -> usize {
+        let reqs = server.received_requests().await.unwrap();
+        reqs.iter().filter(|r| r.url.path() == "/graphql").count()
+    }
+
+    fn ok(data: Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+    }
+
+    #[tokio::test]
+    async fn graphql_sends_token_and_operation_name() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer ghs_test",
+            ))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"operationName": "Viewer"}),
+            ))
+            .respond_with(ok(json!({"viewer": {"login": "x"}})))
+            .mount(&server)
+            .await;
+        let data = gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        assert_eq!(data, json!({"viewer": {"login": "x"}}));
+        // The token is minted once and reused.
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        let mints = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("access_tokens"))
+            .count();
+        assert_eq!(mints, 1);
+    }
+
+    #[tokio::test]
+    async fn not_found_errors_are_dropped_others_fail() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"node": null},
+                "errors": [{"type": "NOT_FOUND", "message": "gone"}]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let data = gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        assert_eq!(data, json!({"node": null}));
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": null, "errors": [{"type": "INTERNAL", "message": "boom"}]
+            })))
+            .mount(&server)
+            .await;
+        let err = gh.graphql::<Viewer>(7, &json!({})).await.unwrap_err();
+        assert!(matches!(err, GitHubError::GraphQl { ref messages, .. } if messages == &["boom"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn secondary_limit_waits_and_retries() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "30"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ok(json!({"ok": true})))
+            .mount(&server)
+            .await;
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        assert_eq!(graphql_calls(&server).await, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn persistent_rate_limit_gives_up() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "5"))
+            .mount(&server)
+            .await;
+        let err = gh.graphql::<Viewer>(7, &json!({})).await.unwrap_err();
+        assert!(matches!(err, GitHubError::RateLimited { .. }));
+        assert_eq!(graphql_calls(&server).await, 1 + MAX_RETRIES as usize);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_errors_retry_then_surface() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ok(json!({})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "oops"})))
+            .mount(&server)
+            .await;
+        let err = gh.graphql::<Viewer>(7, &json!({})).await.unwrap_err();
+        assert!(
+            matches!(err, GitHubError::Http { status: 500, ref message, .. } if message == "oops")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn low_budget_waits_for_reset() {
+        let (server, gh) = server().await;
+        let reset = Utc::now().timestamp() + 120;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ok(json!({}))
+                    .insert_header("x-ratelimit-resource", "graphql")
+                    .insert_header("x-ratelimit-remaining", "5")
+                    .insert_header("x-ratelimit-reset", reset.to_string().as_str()),
+            )
+            .mount(&server)
+            .await;
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        // The second call waited on the budget, then went through.
+        assert_eq!(graphql_calls(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn rejected_token_is_reminted_once() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ok(json!({})))
+            .mount(&server)
+            .await;
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_installation_is_an_auth_error() {
+        let (_server, gh) = server().await;
+        let err = gh.graphql::<Viewer>(8, &json!({})).await.unwrap_err();
+        assert!(matches!(err, GitHubError::Auth(_)), "{err:?}");
+    }
+}
