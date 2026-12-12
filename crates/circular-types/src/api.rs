@@ -17,6 +17,7 @@ use crate::project::ProjectItem;
 use crate::workspace::{
     EstimateScale, FieldMapping, Member, ProjectRef, Role, StatusOption, Workspace,
 };
+use crate::write::WriteJob;
 use crate::{ClientKind, IssueRef};
 
 /// The WebSocket subprotocol. Clients may also offer `bearer.<token>` to authenticate.
@@ -163,6 +164,8 @@ pub enum SnapshotLine {
     User(Object<User>),
     Label(Object<Label>),
     Milestone(Object<Milestone>),
+    /// A queued or recent write (D92).
+    WriteJob(Object<WriteJob>),
     End {
         /// Object lines sent.
         count: u64,
@@ -186,6 +189,7 @@ pub enum AnyEvent {
     User(Event<User>),
     Label(Event<Label>),
     Milestone(Event<Milestone>),
+    WriteJob(Event<WriteJob>),
 }
 
 impl AnyEvent {
@@ -201,6 +205,7 @@ impl AnyEvent {
             Self::User(e) => e.seq(),
             Self::Label(e) => e.seq(),
             Self::Milestone(e) => e.seq(),
+            Self::WriteJob(e) => e.seq(),
         }
     }
 }
@@ -373,6 +378,9 @@ pub struct CreateWorkspace {
     pub estimate_scale: EstimateScale,
     #[serde(default)]
     pub auto_add_repos: Vec<RepoId>,
+    /// Roles to create Project fields for once the workspace is stored (plan 05 §8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub create_fields: Vec<FieldRole>,
 }
 
 /// `PATCH /api/v1/workspaces/{ws}`: absent fields are left alone.
@@ -414,7 +422,7 @@ pub struct Invite {
 }
 
 /// Distinguishes an absent field from an explicit `null`.
-mod double_option {
+pub(crate) mod double_option {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<T: Serialize, S: Serializer>(v: &Option<Option<T>>, s: S) -> Result<S::Ok, S::Error> {

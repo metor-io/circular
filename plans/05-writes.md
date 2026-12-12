@@ -337,3 +337,56 @@ It reads the Project definition again, writes the new field ids into the workspa
 10. **Finished jobs are pruned after 7 days**, alongside events (D86).
 
 ## Implementation notes
+
+1. **Writes live in `sync`.** Every write ends in sync's writers, so the write path is part of
+   `SyncEngine`: `sync/edit.rs` (inline edits, create, comments), `sync/jobs.rs` (the queue and
+   worker), `sync/status.rs` (the §6.3 rules, reassertion, auto-add) and `sync/fields.rs` (§8).
+   Job workers take `&Auth` for bulk edits' user tokens. `AppState::run` starts them next to
+   sync's workers.
+2. **One aliased document per request.** `circular_github::mutation` has a closed `Mutation`
+   enum and `GitHub::mutate(Writer, &[Mutation])`, which sends `mutation Batch(...)` with
+   `m{i}: field(input: $v{i})` and returns one result per mutation, matched by `path[0]`. An
+   error with no path applies to every mutation that has no data. `RATE_LIMITED` fails the
+   whole request. The fake parses the same aliases and applies each mutation to its state; it
+   records `(field, actor)` for every write and refuses writes from users given to
+   `deny_writes`.
+3. **When the issue is read fresh first.** Before body edits, any `blocked_by` edit (for the
+   cycle check, D49), and relative set edits (`SetEdit::Change`), the issue is refetched with
+   source `reconcile`. Other edits resolve against the stored issue (D15 covers the gap).
+4. **`write_patch` is `prepare` then `settle`.** A bulk job prepares issues until the batch
+   holds `write_batch` mutations, sends them in one request, then settles each issue. Title,
+   description and position can't be bulk-edited, so one issue's mutations never depend on
+   another's.
+5. **`WriteJob.kind` is `task`.** Snapshot lines are tagged `kind`, and a `WriteJob` is a
+   newtype variant, so a field named `kind` collided. `job_wire` checks the snapshot line round
+   trips. `JobKind::Patch` boxes its patch (clippy's `large_enum_variant`).
+6. **Queue details.** A lease lasts 120 s and is renewed before each batch. A job is skipped
+   while an earlier lease row overlaps its `issues` (`&&`), so a job in backoff holds back
+   later jobs for the same issue; a reassertion is keyed by its item. Transient errors (5xx,
+   rate limits, transport, retryable database errors) back off `2^attempts` seconds; the fifth
+   fails what is left. Retrying a job that isn't `failed` is `bad_request`. A failure with no
+   issue (the token was gone) means nothing ran, so retry keeps every issue not yet done. The
+   1-second pause between a bulk job's requests is `JobConfig::pause`, not a config key; tests
+   set it to zero. Finished jobs are pruned with events, after `event_retention_days`.
+7. **Status rules fire on changes only.** The hooks run after sync stores an item or issue
+   that it already had, so the first sweep never queues jobs for old closed issues. A cleared
+   status doesn't reopen an issue. `duplicate` counts as not planned. A job re-checks with
+   `agrees(ws, state, status)` after refetching both sides, then writes with the installation
+   token. If neither a canceled option nor `default_done` exists, no rule sets a status.
+8. **Reassertion comes first.** A status change whose source isn't `circular` is checked
+   against an unused intent from the last 2 minutes. If it is reasserted, the status rules
+   don't also run for that change. Status-sync writes record an intent like any other.
+9. **Auto-add takes issues that are new to the store, open, and created in the last 24 hours,**
+   so refetching an old issue through a reference never adds it to the board.
+10. **Created issues** get the first `unstarted` status and the top of the board unless the
+    patch says otherwise, written with the user's token after the installation token adds the
+    item.
+11. **Field creation** gives a created Status field Todo, In Progress and Done, and Cycle 14-day
+    iterations from next Monday. New fields are mapped by id, and Priority's options are matched
+    by name. The workspace is then swept. `Workflow` has no `number`: the Project query reads
+    only `name` and `enabled`.
+12. **Test harness.** `tests/support` holds the served API over the fake, shared by `api.rs`
+    and `writes.rs`. The write tests are `db_api_write_*`, in the serial group, since they serve
+    the API and watch streams. They run jobs with `SyncEngine::drain_jobs`.
+13. **Not yet written:** the `live_` write tests against the test org, and a status-sync test
+    with one issue shared by two workspaces.

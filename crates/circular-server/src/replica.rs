@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use circular_types::api::{IssueHead, SnapshotLine};
 use circular_types::{
     Label, Member, Milestone, Object, ObjectType, ProjectItem, Repo, Spec, User, Workspace,
-    WorkspaceId,
+    WorkspaceId, WriteJob,
 };
 use sqlx::PgConnection;
 
@@ -18,6 +18,7 @@ use crate::sync::store::select_objects;
 const WORKSPACE: &str = select_objects!("WHERE type = 'workspace' AND id = $1");
 const MEMBERS: &str = select_objects!("WHERE type = 'member' AND workspace = $1 ORDER BY id");
 const ITEMS: &str = select_objects!("WHERE type = 'project_item' AND workspace = $1 ORDER BY id");
+const JOBS: &str = select_objects!("WHERE type = 'write_job' AND workspace = $1 ORDER BY id");
 const ONE: &str = select_objects!("WHERE id = $1 AND type = $2::object_type");
 
 /// The workspace's issues: those its Project items hold.
@@ -98,6 +99,8 @@ pub async fn read(
     emit(members.into_iter().map(SnapshotLine::Member).collect()).await?;
     let items = typed::<ProjectItem>(rows(conn, ITEMS, ws, None).await?)?;
     emit(items.into_iter().map(SnapshotLine::ProjectItem).collect()).await?;
+    let jobs = typed::<WriteJob>(rows(conn, JOBS, ws, None).await?)?;
+    emit(jobs.into_iter().map(SnapshotLine::WriteJob).collect()).await?;
     let issues = typed::<IssueHead>(rows(conn, ISSUES, ws, None).await?)?;
     emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
     for ty in SHARED_KINDS {
@@ -154,6 +157,7 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         ObjectType::ProjectItem => SnapshotLine::ProjectItem(Object::try_from(row)?),
         ObjectType::Member => SnapshotLine::Member(Object::try_from(row)?),
         ObjectType::Workspace => SnapshotLine::Workspace(Object::try_from(row)?),
+        ObjectType::WriteJob => SnapshotLine::WriteJob(Object::try_from(row)?),
         _ => return Ok(None),
     }))
 }

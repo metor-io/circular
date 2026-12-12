@@ -6,7 +6,11 @@
 
 mod map;
 mod reconcile;
+mod edit;
+mod fields;
+mod jobs;
 mod setup;
+mod status;
 pub(crate) mod store;
 mod team;
 mod write;
@@ -28,6 +32,7 @@ use url::Url;
 
 use crate::error::Result;
 pub use store::{Kind, SyncState, Target};
+pub use jobs::JobConfig;
 pub use setup::FoundProject;
 
 /// How long a new signal waits before it is refetched, so a burst becomes one refetch
@@ -136,6 +141,8 @@ struct Inner {
     config: SyncConfig,
     /// Woken when a delivery or target arrives.
     wake: Notify,
+    /// Woken when a write job is queued.
+    job_wake: Notify,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -171,6 +178,7 @@ impl SyncEngine {
                 secret,
                 config,
                 wake: Notify::new(),
+                job_wake: Notify::new(),
             }),
         }
     }

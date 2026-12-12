@@ -170,6 +170,37 @@ impl GitHub {
         graphql_data::<Q>(check(Q::NAME, resp).await?).await
     }
 
+    /// Posts a GraphQL body as `writer` and returns the raw response, `data` and `errors` both.
+    pub(crate) async fn post_graphql(
+        &self,
+        writer: crate::mutation::Writer<'_>,
+        what: &str,
+        body: &Value,
+    ) -> Result<Value, GitHubError> {
+        let url = self.url("graphql");
+        let resp = match writer {
+            crate::mutation::Writer::Installation(installation) => {
+                self.authed(installation, what, Resource::GraphQl, |token| {
+                    self.http.post(url.clone()).bearer_auth(token).json(body)
+                })
+                .await?
+            }
+            crate::mutation::Writer::User(token) => {
+                let key = (Actor::user(token), Resource::GraphQl);
+                let resp = self
+                    .send(what, key, || {
+                        self.http
+                            .post(url.clone())
+                            .bearer_auth(token.expose())
+                            .json(body)
+                    })
+                    .await?;
+                check(what, resp).await?
+            }
+        };
+        decode(what, resp).await
+    }
+
     /// Calls a REST endpoint with a user's token.
     pub async fn rest_as_user<T: DeserializeOwned>(
         &self,

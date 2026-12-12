@@ -59,7 +59,7 @@ impl SyncEngine {
 
     // --- Issues ------------------------------------------------------------------------------
 
-    async fn refetch_issue(
+    pub(super) async fn refetch_issue(
         &self,
         installation: u64,
         id: &str,
@@ -125,6 +125,15 @@ impl SyncEngine {
         })
         .await?;
         let issue = map::issue(&gh, Vec::new());
+        if put != Put::Unchanged {
+            let stored_issue = {
+                let mut conn = self.pool().acquire().await?;
+                store::find::<Issue>(&mut conn, &id).await?
+            };
+            if let Some(new) = stored_issue {
+                self.after_issue(&id, stored.as_ref(), &new.spec).await?;
+            }
+        }
 
         // Follow-ups.
         let mut conn = self.pool().acquire().await?;
@@ -224,7 +233,7 @@ impl SyncEngine {
 
     // --- Comments ----------------------------------------------------------------------------
 
-    async fn refetch_comment(&self, installation: u64, id: &str, p: &Provenance) -> Result<()> {
+    pub(super) async fn refetch_comment(&self, installation: u64, id: &str, p: &Provenance) -> Result<()> {
         let gh =
             fetch_node::<CommentQuery, GhComment>(self, installation, id, "IssueComment").await?;
         let comment_id = CommentId::from(id.to_owned());
@@ -356,7 +365,7 @@ impl SyncEngine {
             .await?;
             return Ok(None);
         };
-        let created = with_retry(self.pool(), |mut tx| {
+        let (created, old, spec) = with_retry(self.pool(), |mut tx| {
             let issue = issue.clone();
             let item_id = item_id.clone();
             let position = position.clone();
@@ -377,13 +386,14 @@ impl SyncEngine {
                     }
                 };
                 let spec = map::item(gh, issue.clone(), (&ws.id, &ws.spec), position);
-                let (put, _) = store::put(&mut tx, item_id.clone(), &spec, p).await?;
+                let (put, old) = store::put(&mut tx, item_id.clone(), &spec, p).await?;
                 store::record_item_updated(tx.conn(), &ws.id, id, Some(gh.updated_at)).await?;
                 tx.commit().await?;
-                Ok(put == Put::Created)
+                Ok((put == Put::Created, old, spec))
             }
         })
         .await?;
+        self.after_item(ws, &item_id, old.as_ref(), &spec, p).await?;
         let mut conn = self.pool().acquire().await?;
         if created || store::find::<Issue>(&mut conn, &issue).await?.is_none() {
             let t = Target::new(

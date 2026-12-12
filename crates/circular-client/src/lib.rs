@@ -5,6 +5,7 @@
 mod backoff;
 mod client;
 mod error;
+mod pending;
 mod replica;
 mod time;
 mod watch;
@@ -13,5 +14,6 @@ mod ws;
 pub use backoff::Backoff;
 pub use client::Client;
 pub use error::{Error, Result};
+pub use pending::{IssueView, Pending, PendingId};
 pub use replica::{Column, Replica, Snapshot, Table};
 pub use watch::{Watch, WatchEvent};

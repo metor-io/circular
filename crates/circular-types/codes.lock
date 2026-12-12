@@ -14,6 +14,7 @@
 1013 meta_unterminated_block
 1014 bad_request
 1015 mapping_invalid
+1016 patch_invalid
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -39,6 +40,7 @@
 3010 payload_too_large
 3011 server_config
 3012 server_io
+3013 edit_conflict
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited
@@ -51,6 +53,8 @@
 4010 github_oauth
 4011 app_not_installed
 4012 project_not_found
+4013 github_forbidden
+4014 job_failed
 5010 client_unknown_code
 5011 client_transport
 5012 client_decode

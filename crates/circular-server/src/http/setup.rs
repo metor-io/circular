@@ -73,6 +73,7 @@ pub(super) async fn create(
     spec.name = c.name.trim().to_owned();
     spec.estimate_scale = c.estimate_scale;
     spec.auto_add_repos = c.auto_add_repos;
+    let create_fields = c.create_fields;
     let mut tx = Tx::begin(&s.pool).await?;
     // One workspace per Project (D6).
     if store::workspace_for_project(tx.conn(), spec.project.id.as_str())
@@ -87,6 +88,12 @@ pub(super) async fn create(
     let id = WorkspaceId::from_ulid(ulid::Ulid::new());
     let created = tx.insert(id.clone(), &spec, &by(&caller)).await?;
     tx.commit().await?;
+    if !create_fields.is_empty() {
+        let kind = circular_types::JobKind::CreateFields {
+            roles: create_fields,
+        };
+        s.sync.enqueue_job(&id, kind, Some(&caller.0.user)).await?;
+    }
     spawn_bootstrap(&s, id);
     Ok((StatusCode::CREATED, Json(created)))
 }

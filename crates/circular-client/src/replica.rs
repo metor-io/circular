@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
 use circular_types::{
     Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, OptionId,
-    ProjectItem, ProjectItemId, Repo, Spec, User, Workspace, WorkspaceId,
+    ProjectItem, ProjectItemId, Repo, Spec, User, Workspace, WorkspaceId, WriteJob,
 };
 
 use crate::{Error, Result};
@@ -37,6 +37,8 @@ pub struct Replica {
     pub bodies: BTreeMap<IssueId, (i64, String)>,
     /// Comments of issues read or open on the watch.
     pub comments: Table<Comment>,
+    /// Queued and recent writes (D92).
+    pub jobs: Table<WriteJob>,
     index: Index,
 }
 
@@ -165,6 +167,11 @@ impl Replica {
         self.index.blocking.get(blocker).into_iter().flatten()
     }
 
+    /// Jobs that haven't finished, oldest first.
+    pub fn active_jobs(&self) -> impl Iterator<Item = &Object<WriteJob>> {
+        self.jobs.values().filter(|j| !j.spec.is_finished())
+    }
+
     /// Comments on `issue`, oldest first.
     pub fn comments_on(&self, issue: &IssueId) -> Vec<&Object<Comment>> {
         let mut v: Vec<_> = self
@@ -211,6 +218,7 @@ impl Replica {
             SnapshotLine::User(o) => upsert(&mut self.users, o).1,
             SnapshotLine::Label(o) => upsert(&mut self.labels, o).1,
             SnapshotLine::Milestone(o) => upsert(&mut self.milestones, o).1,
+            SnapshotLine::WriteJob(o) => upsert(&mut self.jobs, o).1,
         }
     }
 
@@ -261,6 +269,7 @@ impl Replica {
             AnyEvent::User(e) => apply(&mut self.users, e).1,
             AnyEvent::Label(e) => apply(&mut self.labels, e).1,
             AnyEvent::Milestone(e) => apply(&mut self.milestones, e).1,
+            AnyEvent::WriteJob(e) => apply(&mut self.jobs, e).1,
         }
     }
 

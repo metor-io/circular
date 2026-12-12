@@ -7,6 +7,7 @@ mod setup;
 mod signin;
 mod watch;
 mod workspaces;
+mod writes;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderName, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -86,8 +87,10 @@ impl AppState {
         let tracker = TaskTracker::new();
         self.hub.start(shutdown.clone(), &tracker);
         let workers = self.sync.spawn();
+        let jobs = self.sync.spawn_jobs(self.auth.clone(), self.limits.jobs);
         tracker.spawn(prune_loop(
             self.pool.clone(),
+            self.sync.clone(),
             self.limits.event_retention_days,
             shutdown.clone(),
         ));
@@ -96,6 +99,7 @@ impl AppState {
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .await;
         shutdown.cancel();
+        jobs.shutdown().await;
         workers.shutdown().await;
         tracker.close();
         tracker.wait().await;
@@ -103,8 +107,8 @@ impl AppState {
     }
 }
 
-/// Prunes old events hourly (D86).
-async fn prune_loop(pool: PgPool, days: u32, shutdown: CancellationToken) {
+/// Prunes old events (D86) and finished jobs (gap-fill 10 of plan 05) hourly.
+async fn prune_loop(pool: PgPool, sync: SyncEngine, days: u32, shutdown: CancellationToken) {
     let mut every = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
@@ -114,6 +118,11 @@ async fn prune_loop(pool: PgPool, days: u32, shutdown: CancellationToken) {
                 Ok(n) => tracing::info!(deleted = n, "pruned old events"),
                 Err(e) => tracing::warn!(error = %e, "pruning events failed"),
             },
+        }
+        match sync.prune_jobs(days).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(deleted = n, "pruned finished jobs"),
+            Err(e) => tracing::warn!(error = %e, "pruning jobs failed"),
         }
     }
 }
@@ -141,8 +150,26 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/workspaces/{ws}/snapshot", get(workspaces::snapshot))
         .route("/workspaces/{ws}/watch", get(watch::watch))
-        .route("/workspaces/{ws}/issues/{id}", get(workspaces::issue))
-        .route("/workspaces/{ws}/issues/{id}/comments", get(workspaces::comments))
+        .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
+        .route(
+            "/workspaces/{ws}/issues/{id}",
+            get(workspaces::issue).patch(writes::edit),
+        )
+        .route(
+            "/workspaces/{ws}/issues/{id}/comments",
+            get(workspaces::comments).post(writes::add_comment),
+        )
+        .route(
+            "/workspaces/{ws}/issues/{id}/comments/{cid}",
+            patch(writes::edit_comment).delete(writes::delete_comment),
+        )
+        .route(
+            "/workspaces/{ws}/jobs/{id}",
+            get(writes::job).delete(writes::cancel_job),
+        )
+        .route("/workspaces/{ws}/jobs/{id}/retry", post(writes::retry_job))
+        .route("/workspaces/{ws}/fields", post(writes::create_fields))
+        .route("/workspaces/{ws}/workflows", get(writes::workflows))
         .route("/workspaces/{ws}/issues/{id}/history", get(workspaces::history))
         .route("/workspaces/{ws}/teams", put(setup::set_teams))
         .route("/workspaces/{ws}/invites", post(setup::invite))

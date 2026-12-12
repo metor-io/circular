@@ -4,7 +4,7 @@
 //! Lookups follow GitHub's rules as far as sync depends on them: a deleted node reads as null,
 //! a node of another type as `{"__typename": ..}` alone, and `items` omits archived items.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -53,6 +53,10 @@ struct State {
     calls: HashMap<String, usize>,
     teams: BTreeMap<String, Team>,
     oauth: OAuth,
+    /// Users whose writes GitHub refuses, as if they lacked access.
+    denied: HashSet<String>,
+    /// Every mutation applied: (field, actor), where the actor is a user id or `installation`.
+    writes: Vec<(String, String)>,
 }
 
 struct Team {
@@ -114,6 +118,7 @@ struct Project {
     fields: Vec<Value>,
     /// Item ids in board order.
     order: Vec<String>,
+    workflows: Vec<Value>,
 }
 
 struct Item {
@@ -394,6 +399,16 @@ impl FakeGitHub {
         });
     }
 
+    /// Reopens a closed issue.
+    pub fn reopen_issue(&self, issue: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        let i = s.issues.get_mut(issue).expect("issue");
+        i.closed = None;
+        i.closed_at = None;
+        i.updated_at = now;
+    }
+
     /// Closes an issue with a reason (`COMPLETED`, `NOT_PLANNED`, `DUPLICATE`), or none.
     pub fn close_issue(&self, issue: &str, reason: Option<&str>) {
         let mut s = self.lock();
@@ -538,6 +553,7 @@ impl FakeGitHub {
                 title: title.into(),
                 fields,
                 order: Vec::new(),
+                workflows: Vec::new(),
             },
         );
         id
@@ -698,6 +714,39 @@ impl FakeGitHub {
         self.lock().remove_item(item);
     }
 
+    /// Makes GitHub refuse every write by `user`, as if they lacked access.
+    pub fn deny_writes(&self, user: &str) {
+        self.lock().denied.insert(user.into());
+    }
+
+    /// Every mutation applied so far: (GraphQL field, actor), the actor being a user id or
+    /// `installation`.
+    pub fn writes(&self) -> Vec<(String, String)> {
+        self.lock().writes.clone()
+    }
+
+    /// Adds a Project workflow, as listed in settings (D43).
+    pub fn add_workflow(&self, project: &str, name: &str, enabled: bool) {
+        let mut s = self.lock();
+        let p = s.projects.get_mut(project).expect("project");
+        p.workflows.push(json!({"name": name, "enabled": enabled}));
+    }
+
+    /// The issue as GitHub's GraphQL `Issue` query returns it, for assertions.
+    pub fn issue_json(&self, issue: &str) -> Value {
+        self.lock().issue_json(issue)
+    }
+
+    /// The item as GitHub returns it, field values included, for assertions.
+    pub fn item_json(&self, item: &str) -> Value {
+        self.lock().item_json(item)
+    }
+
+    /// A Project's item ids in board order.
+    pub fn order(&self, project: &str) -> Vec<String> {
+        self.lock().projects[project].order.clone()
+    }
+
     /// Moves an item after `after` on the board, or to the top.
     pub fn move_item(&self, item: &str, after: Option<&str>) {
         let mut s = self.lock();
@@ -824,7 +873,7 @@ impl State {
         json!({"__typename": "ProjectV2", "id": id, "title": p.title, "number": p.number,
             "owner": {"login": p.owner},
             "fields": {"totalCount": p.fields.len(), "nodes": p.fields},
-            "workflows": {"nodes": []}})
+            "workflows": {"nodes": p.workflows}})
     }
 
     /// Pages `all` with an index cursor.
@@ -1012,6 +1061,25 @@ impl Respond for GraphQl {
             return ResponseTemplate::new(400);
         };
         let op = body["operationName"].as_str().unwrap_or_default();
+        if op == "Batch" {
+            let mut s = self.0.lock().expect("fake lock");
+            let token = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or_default();
+            let actor = match s.oauth.access.get(token) {
+                Some(user) => user.clone(),
+                None if token.starts_with("ghs_") => "installation".to_owned(),
+                None => {
+                    return ResponseTemplate::new(401)
+                        .set_body_json(json!({"message": "Bad credentials"}));
+                }
+            };
+            let query = body["query"].as_str().unwrap_or_default();
+            return ResponseTemplate::new(200).set_body_json(s.batch(query, &body["variables"], &actor));
+        }
         let data = self
             .0
             .lock()
@@ -1159,4 +1227,352 @@ fn s256(verifier: &str) -> String {
     use base64::Engine;
     use sha2::Digest;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier))
+}
+
+/// A mutation the fake refused: GitHub's error `type` and message.
+type Refusal = (&'static str, String);
+
+impl State {
+    /// Runs a `Batch` document (`circular_github::mutation`): each `m{i}: field(input: $v{i})`
+    /// line in order, as GitHub does, collecting data and per-alias errors.
+    fn batch(&mut self, query: &str, vars: &Value, actor: &str) -> Value {
+        *self.calls.entry("Batch".into()).or_default() += 1;
+        let mut data = serde_json::Map::new();
+        let mut errors = Vec::new();
+        for line in query.lines().map(str::trim) {
+            let Some((alias, rest)) = line.split_once(": ") else {
+                continue;
+            };
+            let Some((field, _)) = rest.split_once('(') else {
+                continue;
+            };
+            if !alias.starts_with('m') || !rest.contains("(input: $v") {
+                continue;
+            }
+            let input = &vars[format!("v{}", &alias[1..])];
+            *self.calls.entry(format!("mutation:{field}")).or_default() += 1;
+            match self.mutate(field, input, actor) {
+                Ok(v) => {
+                    self.writes.push((field.to_owned(), actor.to_owned()));
+                    data.insert(alias.to_owned(), v);
+                }
+                Err((kind, message)) => {
+                    data.insert(alias.to_owned(), Value::Null);
+                    errors.push(json!({"type": kind, "path": [alias], "message": message}));
+                }
+            }
+        }
+        let mut out = json!({"data": data});
+        if !errors.is_empty() {
+            out["errors"] = json!(errors);
+        }
+        out
+    }
+
+    fn mutate(&mut self, field: &str, input: &Value, actor: &str) -> Result<Value, Refusal> {
+        if self.denied.contains(actor) {
+            return Err((
+                "FORBIDDEN",
+                format!("{actor} does not have permission to {field}"),
+            ));
+        }
+        let s = |k: &str| input[k].as_str().unwrap_or_default().to_owned();
+        let missing = |what: &str, id: &str| ("NOT_FOUND", format!("no {what} {id}"));
+        let ids = |k: &str| -> Vec<String> {
+            input[k]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let now = self.tick();
+        match field {
+            "updateIssue" => {
+                let id = s("id");
+                let i = self.issues.get_mut(&id).ok_or_else(|| missing("issue", &id))?;
+                if let Some(t) = input["title"].as_str() {
+                    i.title = t.into();
+                }
+                if let Some(b) = input["body"].as_str() {
+                    i.body = b.into();
+                }
+                if input.get("assigneeIds").is_some() {
+                    i.assignees = ids("assigneeIds");
+                }
+                if input.get("labelIds").is_some() {
+                    i.labels = ids("labelIds");
+                }
+                if let Some(m) = input.get("milestoneId") {
+                    i.milestone = m.as_str().map(str::to_owned);
+                }
+                i.updated_at = now;
+                Ok(json!({"issue": {"id": id}}))
+            }
+            "closeIssue" | "reopenIssue" => {
+                let id = s("issueId");
+                let i = self.issues.get_mut(&id).ok_or_else(|| missing("issue", &id))?;
+                if field == "closeIssue" {
+                    i.closed = Some(s("stateReason"));
+                    i.closed_at = Some(now);
+                } else {
+                    i.closed = None;
+                    i.closed_at = None;
+                }
+                i.updated_at = now;
+                Ok(json!({"issue": {"id": id}}))
+            }
+            "createIssue" => {
+                let repo = s("repositoryId");
+                if !self.repos.contains_key(&repo) {
+                    return Err(missing("repository", &repo));
+                }
+                let number = self
+                    .issues
+                    .values()
+                    .filter(|i| i.repo == repo)
+                    .map(|i| i.number)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let id = self.next_id("I");
+                let parent = input["parentIssueId"].as_str().map(str::to_owned);
+                self.issues.insert(
+                    id.clone(),
+                    Issue {
+                        repo,
+                        number,
+                        title: s("title"),
+                        body: s("body"),
+                        closed: None,
+                        author: (actor != "installation").then(|| actor.to_owned()),
+                        assignees: ids("assigneeIds"),
+                        labels: ids("labelIds"),
+                        milestone: input["milestoneId"].as_str().map(str::to_owned),
+                        parent: parent.clone(),
+                        sub_issues: Vec::new(),
+                        blocked_by: Vec::new(),
+                        created_at: now,
+                        updated_at: now,
+                        closed_at: None,
+                    },
+                );
+                if let Some(p) = parent.and_then(|p| self.issues.get_mut(&p)) {
+                    p.sub_issues.push(id.clone());
+                }
+                Ok(json!({"issue": {"id": id}}))
+            }
+            "addSubIssue" | "removeSubIssue" => {
+                let (parent, child) = (s("issueId"), s("subIssueId"));
+                for id in [&parent, &child] {
+                    if !self.issues.contains_key(id) {
+                        return Err(missing("issue", id));
+                    }
+                }
+                let old = self.issues[&child].parent.clone();
+                if let Some(old) = old.and_then(|o| self.issues.get_mut(&o)) {
+                    old.sub_issues.retain(|c| *c != child);
+                }
+                let add = field == "addSubIssue";
+                if add {
+                    let p = self.issues.get_mut(&parent).expect("checked");
+                    p.sub_issues.push(child.clone());
+                    p.updated_at = now;
+                }
+                let c = self.issues.get_mut(&child).expect("checked");
+                c.parent = add.then_some(parent.clone());
+                c.updated_at = now;
+                Ok(json!({"issue": {"id": parent}}))
+            }
+            "addBlockedBy" | "removeBlockedBy" => {
+                let (id, blocker) = (s("issueId"), s("blockingIssueId"));
+                if !self.issues.contains_key(&blocker) {
+                    return Err(missing("issue", &blocker));
+                }
+                let i = self.issues.get_mut(&id).ok_or_else(|| missing("issue", &id))?;
+                i.blocked_by.retain(|b| *b != blocker);
+                if field == "addBlockedBy" {
+                    i.blocked_by.push(blocker);
+                }
+                i.updated_at = now;
+                Ok(json!({"issue": {"id": id}}))
+            }
+            "updateProjectV2ItemFieldValue" | "clearProjectV2ItemFieldValue" => {
+                let (item, fid) = (s("itemId"), s("fieldId"));
+                let it = self.items.get(&item).ok_or_else(|| missing("item", &item))?;
+                let known = self.projects[&it.project]
+                    .fields
+                    .iter()
+                    .any(|f| f["id"] == json!(fid));
+                if !known {
+                    return Err(missing("field", &fid));
+                }
+                let v = &input["value"];
+                let value = if field == "clearProjectV2ItemFieldValue" {
+                    None
+                } else if let Some(o) = v["singleSelectOptionId"].as_str() {
+                    Some(json!({"__typename": "ProjectV2ItemFieldSingleSelectValue", "optionId": o, "field": {"id": fid}}))
+                } else if let Some(n) = v["number"].as_f64() {
+                    Some(json!({"__typename": "ProjectV2ItemFieldNumberValue", "number": n, "field": {"id": fid}}))
+                } else if let Some(d) = v["date"].as_str() {
+                    Some(json!({"__typename": "ProjectV2ItemFieldDateValue", "date": d, "field": {"id": fid}}))
+                } else if let Some(i) = v["iterationId"].as_str() {
+                    Some(json!({"__typename": "ProjectV2ItemFieldIterationValue", "iterationId": i, "field": {"id": fid}}))
+                } else {
+                    Some(json!({"__typename": "ProjectV2ItemFieldTextValue", "text": v["text"], "field": {"id": fid}}))
+                };
+                let it = self.items.get_mut(&item).expect("checked");
+                match value {
+                    Some(v) => {
+                        it.values.insert(fid, v);
+                    }
+                    None => {
+                        it.values.remove(&fid);
+                    }
+                }
+                it.updated_at = now;
+                Ok(json!({"projectV2Item": {"id": item}}))
+            }
+            "updateProjectV2ItemPosition" => {
+                let item = s("itemId");
+                let project = self
+                    .items
+                    .get(&item)
+                    .ok_or_else(|| missing("item", &item))?
+                    .project
+                    .clone();
+                let order = &mut self.projects.get_mut(&project).expect("project").order;
+                order.retain(|i| *i != item);
+                let at = match input["afterId"].as_str() {
+                    Some(a) => order
+                        .iter()
+                        .position(|i| i == a)
+                        .ok_or_else(|| missing("item", a))?
+                        + 1,
+                    None => 0,
+                };
+                order.insert(at, item.clone());
+                self.items.get_mut(&item).expect("checked").updated_at = now;
+                Ok(json!({"clientMutationId": null}))
+            }
+            "addProjectV2ItemById" => {
+                let (project, content) = (s("projectId"), s("contentId"));
+                if !self.projects.contains_key(&project) {
+                    return Err(missing("project", &project));
+                }
+                if !self.issues.contains_key(&content) {
+                    return Err(missing("issue", &content));
+                }
+                let existing = self.items.iter().find(|(_, i)| {
+                    i.project == project && i.content == Content::Issue(content.clone())
+                });
+                if let Some((id, _)) = existing {
+                    return Ok(json!({"item": {"id": id}}));
+                }
+                let id = self.next_id("PVTI");
+                self.items.insert(
+                    id.clone(),
+                    Item {
+                        project: project.clone(),
+                        content: Content::Issue(content),
+                        archived: false,
+                        updated_at: now,
+                        values: BTreeMap::new(),
+                    },
+                );
+                self.projects
+                    .get_mut(&project)
+                    .expect("checked")
+                    .order
+                    .push(id.clone());
+                Ok(json!({"item": {"id": id}}))
+            }
+            "addComment" => {
+                let issue = s("subjectId");
+                let i = self
+                    .issues
+                    .get_mut(&issue)
+                    .ok_or_else(|| missing("issue", &issue))?;
+                i.updated_at = now;
+                let id = self.next_id("IC");
+                self.comments.insert(
+                    id.clone(),
+                    Comment {
+                        issue,
+                        body: s("body"),
+                        author: (actor != "installation").then(|| actor.to_owned()),
+                        created_at: now,
+                        updated_at: now,
+                    },
+                );
+                Ok(json!({"commentEdge": {"node": {"id": id}}}))
+            }
+            "updateIssueComment" => {
+                let id = s("id");
+                let c = self
+                    .comments
+                    .get_mut(&id)
+                    .ok_or_else(|| missing("comment", &id))?;
+                c.body = s("body");
+                c.updated_at = now;
+                Ok(json!({"issueComment": {"id": id}}))
+            }
+            "deleteIssueComment" => {
+                let id = s("id");
+                self.comments
+                    .remove(&id)
+                    .ok_or_else(|| missing("comment", &id))?;
+                Ok(json!({"clientMutationId": null}))
+            }
+            "createProjectV2Field" => {
+                let project = s("projectId");
+                if !self.projects.contains_key(&project) {
+                    return Err(missing("project", &project));
+                }
+                let name = s("name");
+                let f = match input["dataType"].as_str().unwrap_or_default() {
+                    "SINGLE_SELECT" => {
+                        let id = self.next_id("PVTSSF");
+                        let options: Vec<Value> = input["singleSelectOptions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|o| json!({"id": self.next_hex(), "name": o["name"], "color": "GRAY"}))
+                            .collect();
+                        json!({"__typename": "ProjectV2SingleSelectField", "id": id, "name": name, "options": options})
+                    }
+                    "ITERATION" => {
+                        let id = self.next_id("PVTIF");
+                        let cfg = &input["iterationConfiguration"];
+                        let start: NaiveDate = cfg["startDate"]
+                            .as_str()
+                            .and_then(|d| d.parse().ok())
+                            .unwrap_or_default();
+                        let days = cfg["duration"].as_u64().unwrap_or(14);
+                        let iterations: Vec<Value> = (0..3)
+                            .map(|n| {
+                                let d = start + Duration::days(i64::try_from(n * days).unwrap_or(0));
+                                json!({"id": self.next_hex(), "title": format!("Cycle {}", n + 1),
+                                    "startDate": d, "duration": days})
+                            })
+                            .collect();
+                        json!({"__typename": "ProjectV2IterationField", "id": id, "name": name,
+                            "configuration": {"iterations": iterations, "completedIterations": []}})
+                    }
+                    data_type => {
+                        let id = self.next_id("PVTF");
+                        json!({"__typename": "ProjectV2Field", "id": id, "name": name, "dataType": data_type})
+                    }
+                };
+                let id = f["id"].clone();
+                self.projects
+                    .get_mut(&project)
+                    .expect("checked")
+                    .fields
+                    .push(f);
+                Ok(json!({"projectV2Field": {"id": id}}))
+            }
+            _ => Err(("UNKNOWN", format!("fake GitHub has no mutation {field}"))),
+        }
+    }
 }

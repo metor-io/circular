@@ -22,6 +22,7 @@ pub mod position;
 pub mod project;
 pub mod reserved;
 pub mod workspace;
+pub mod write;
 
 pub use auth::{ClientKind, Sealed, Session, UserToken};
 pub use codes::{Code, Coded};
@@ -37,7 +38,11 @@ pub use issue::{BadIssueRef, CloseReason, Issue, IssueRef, IssueState};
 pub use meta::{LinkKind, META_VERSION, Meta, MetaError, MetaState, Predecessor};
 pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
 pub use project::{FieldValue, Priority, ProjectItem};
-pub use reserved::{Chart, View, WriteJob};
+pub use reserved::{Chart, View};
+pub use write::{
+    BodyEdit, BulkPatch, CommentBody, CreateFields, CreateIssue, IssuePatch, JobFailure, JobKind,
+    JobState, Move, PatchError, SetEdit, StateChange, StatusSync, Workflow, WriteJob, WriteResult,
+};
 pub use workspace::{
     Access, EstimateScale, FieldMapping, Iteration, Member, MemberSources, PriorityField,
     ProjectRef, Role, StatusCategory, StatusOption, TeamRef, Workspace,

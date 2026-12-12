@@ -4,6 +4,7 @@
 mod auth;
 mod client;
 mod error;
+pub mod mutation;
 mod oauth;
 pub mod queries;
 mod secret;
@@ -15,6 +16,7 @@ pub mod fake;
 pub use auth::AppCredentials;
 pub use client::{GitHub, Query};
 pub use error::GitHubError;
+pub use mutation::{FieldInput, Mutation, MutationError, NewField, Writer};
 pub use oauth::{OAuthApp, UserTokens};
 pub use secret::Secret;
 pub use webhook::{Delivery, Signal, WebhookSecret};

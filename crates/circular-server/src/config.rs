@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthConfig;
 use crate::error::{Result, ServerError};
-use crate::sync::SyncConfig;
+use crate::sync::{JobConfig, SyncConfig};
 
 /// `circular.toml`: everything lives under `[server]`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -30,6 +30,12 @@ pub struct ServerConfig {
     pub event_retention_days: u32,
     #[serde(default = "default_body")]
     pub max_body_bytes: usize,
+    /// Write-job workers (plan 05 gap-fill 8).
+    #[serde(default = "default_write_workers")]
+    pub write_workers: usize,
+    /// Mutations per request in a bulk job.
+    #[serde(default = "default_write_batch")]
+    pub write_batch: usize,
     pub github: SyncConfig,
     pub auth: AuthConfig,
 }
@@ -43,12 +49,19 @@ const fn default_retention() -> u32 {
 const fn default_body() -> usize {
     1024 * 1024
 }
+const fn default_write_workers() -> usize {
+    2
+}
+const fn default_write_batch() -> usize {
+    20
+}
 
 /// The limits `[server]` sets, which handlers and the pruner read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_body_bytes: usize,
     pub event_retention_days: u32,
+    pub jobs: JobConfig,
 }
 
 impl Default for Limits {
@@ -56,6 +69,7 @@ impl Default for Limits {
         Self {
             max_body_bytes: default_body(),
             event_retention_days: default_retention(),
+            jobs: JobConfig::default(),
         }
     }
 }
@@ -66,6 +80,11 @@ impl ServerConfig {
         Limits {
             max_body_bytes: self.max_body_bytes,
             event_retention_days: self.event_retention_days,
+            jobs: JobConfig {
+                workers: self.write_workers,
+                batch: self.write_batch,
+                ..JobConfig::default()
+            },
         }
     }
 
@@ -76,6 +95,8 @@ impl ServerConfig {
             database_url: None,
             event_retention_days: default_retention(),
             max_body_bytes: default_body(),
+            write_workers: default_write_workers(),
+            write_batch: default_write_batch(),
             github,
             auth,
         }

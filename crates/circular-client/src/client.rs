@@ -7,7 +7,9 @@ use circular_types::api::{
     SessionInfo, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
 use circular_types::{
-    Comment, FieldEvent, Issue, IssueId, Object, SessionId, UserId, Workspace, WorkspaceId,
+    BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
+    IssueId, IssuePatch, Object, SessionId, UserId, Workflow, Workspace, WorkspaceId, WriteJob,
+    WriteJobId, WriteResult,
 };
 use futures_util::StreamExt;
 use reqwest::{Method, RequestBuilder, Response};
@@ -260,6 +262,108 @@ impl Client {
             path.push_str(&format!("limit={l}"));
         }
         self.get(&path).await
+    }
+
+    // Writes (plan 05 §3).
+
+    /// Writes `patch` to an issue and returns the stored issue and item, which may be ahead of
+    /// the replica.
+    pub async fn edit_issue(
+        &self,
+        ws: &WorkspaceId,
+        id: &IssueId,
+        patch: &IssuePatch,
+    ) -> Result<WriteResult> {
+        self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}/issues/{id}"), patch)
+            .await
+    }
+
+    /// Queues a bulk edit; its progress arrives on the stream.
+    pub async fn bulk_edit(&self, ws: &WorkspaceId, b: &BulkPatch) -> Result<Object<WriteJob>> {
+        self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}/issues"), b)
+            .await
+    }
+
+    /// Creates an issue, adds it to the Project and applies the rest of its patch.
+    pub async fn create_issue(&self, ws: &WorkspaceId, c: &CreateIssue) -> Result<WriteResult> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/issues"), c)
+            .await
+    }
+
+    /// Comments on an issue as the signed-in user.
+    pub async fn add_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &IssueId,
+        body: &str,
+    ) -> Result<Object<Comment>> {
+        let body = CommentBody { body: body.to_owned() };
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/issues/{id}/comments"),
+            &body,
+        )
+        .await
+    }
+
+    /// Replaces a comment's text; the last write wins.
+    pub async fn edit_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &IssueId,
+        comment: &CommentId,
+        body: &str,
+    ) -> Result<Object<Comment>> {
+        let body = CommentBody { body: body.to_owned() };
+        self.call(
+            Method::PATCH,
+            &format!("api/v1/workspaces/{ws}/issues/{id}/comments/{comment}"),
+            &body,
+        )
+        .await
+    }
+
+    /// Deletes a comment.
+    pub async fn delete_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &IssueId,
+        comment: &CommentId,
+    ) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/issues/{id}/comments/{comment}"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// One write job; the stream carries them too (D92).
+    pub async fn job(&self, ws: &WorkspaceId, id: &WriteJobId) -> Result<Object<WriteJob>> {
+        self.get(&format!("api/v1/workspaces/{ws}/jobs/{id}")).await
+    }
+
+    /// Requeues a failed job's failed units.
+    pub async fn retry_job(&self, ws: &WorkspaceId, id: &WriteJobId) -> Result<Object<WriteJob>> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/jobs/{id}/retry"), &())
+            .await
+    }
+
+    /// Cancels a queued or running job; a running one stops before its next batch.
+    pub async fn cancel_job(&self, ws: &WorkspaceId, id: &WriteJobId) -> Result<Object<WriteJob>> {
+        Self::json(self.request(Method::DELETE, &format!("api/v1/workspaces/{ws}/jobs/{id}"))?)
+            .await
+    }
+
+    /// Queues a job that creates Project fields for these roles and maps them.
+    pub async fn create_fields(&self, ws: &WorkspaceId, c: &CreateFields) -> Result<Object<WriteJob>> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/fields"), c)
+            .await
+    }
+
+    /// The Project's workflows, for settings (D43).
+    pub async fn workflows(&self, ws: &WorkspaceId) -> Result<Vec<Workflow>> {
+        self.get(&format!("api/v1/workspaces/{ws}/workflows")).await
     }
 
     /// Watches `ws`, resuming after `since` (a snapshot's version), or live from now.

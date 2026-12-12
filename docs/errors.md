@@ -21,6 +21,7 @@
 | CIR-1013 | `meta_unterminated_block` | 422 | the metadata block has no closing `-->` line, which hides the rest of the body on GitHub |
 | CIR-1014 | `bad_request` | 400 | the request was malformed; see the message |
 | CIR-1015 | `mapping_invalid` | 422 | a mapped field is missing from the Project or has the wrong type for its role |
+| CIR-1016 | `patch_invalid` | 422 | the edit names a field, option or value this workspace doesn't have; see the message |
 
 ## Auth (2000–2999)
 
@@ -56,6 +57,7 @@
 | CIR-3010 | `payload_too_large` | 413 | the request body is over the server's limit |
 | CIR-3011 | `server_config` | – | fix the server configuration file; see the message |
 | CIR-3012 | `server_io` | – | the server could not bind or serve its socket; check the listen address |
+| CIR-3013 | `edit_conflict` | 409 | the description changed on GitHub since you started editing; merge your text into the current version and save again |
 
 ## GitHub and sync (4000–4999)
 
@@ -73,6 +75,8 @@
 | CIR-4010 | `github_oauth` | 502 | GitHub refused an OAuth exchange or refresh; see the message |
 | CIR-4011 | `app_not_installed` | 422 | install the GitHub App on the organization that owns the Project |
 | CIR-4012 | `project_not_found` | 404 | check the owner and number; only organization Projects are supported (D65) |
+| CIR-4013 | `github_forbidden` | 403 | GitHub refused the write: your account lacks access to that repository or Project; ask an org owner |
+| CIR-4014 | `job_failed` | – | a queued write failed; see the job's failures and retry it |
 
 ## Client (5000–5099)
 
