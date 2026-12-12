@@ -174,6 +174,15 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D95 | Test embedder | **A deterministic stub in tests.** candle is always compiled in. Tests embed with a small hashing embedder, so the index pipeline and fusion run without the model file. One test loads the real model when the files are present. |
 | D96 | Search hits | **Issues, matched anywhere.** Results are issues. Full text covers the title, body and every comment, weighted in that order. A hit carries a highlighted snippet from where it matched, a comment included. The vector stays one per issue (D35). |
 
+### Plan 07 round: GUI shell
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D97 | gpui base | **gpui 0.3 from `metor-io/gpui`, with metor-gpui from metor's `sphw/official-gpui`**, the pins metor-ci is moving to, so both apps share one gpui. The workspace moves to Rust 1.100. |
+| D98 | New widgets | **Generic widgets go into metor-gpui** on a coordinated branch (`sphw/circular-widgets`), pinned by rev, as D21 does for the Gantt: the palette, picker, date picker, avatar, toast and tabs. One copy serves Circular, metor-ci and metor-panel. |
+| D99 | URLs | **Workspace slugs.** A workspace has a unique, renameable URL slug and keeps its former slugs so old links redirect. Paths are `/{slug}/issues`, `/{slug}/issue/{owner}/{repo}/{n}` and so on. API paths keep workspace ids. |
+| D100 | Targets | **Plan 07 is web only.** The native desktop app (D2) is deferred to a later plan; `circular-ui` stays platform-neutral so it needs only a new entry crate. |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
@@ -184,7 +193,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 04 | [API server, watch stream and typed client](04-api.md) | 01–03 |
 | 05 | [Write path: optimistic edits, body splicing, durable queue, status sync and reassertion](05-writes.md) | 04 |
 | 06 | [Search: full-text, bge-small with candle, pgvector, fusion, filter syntax](06-search.md) | 02, 04 |
-| 07 | GUI shell: web and native, routing, sidebar, palette and shortcuts, list, peek and issue page | 04, 05 |
+| 07 | [GUI shell (web): routing, sidebar, palette and shortcuts, list, peek and issue page](07-gui-shell.md) | 04, 05, 06 |
 | 08 | Board | 07 |
 | 09 | metor-gpui planning Gantt (in the metor repo) | — |
 | 10 | Charts and auto-scheduling | 05, 07, 09 |

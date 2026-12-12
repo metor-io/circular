@@ -1,0 +1,483 @@
+# Plan 07: The GUI shell (web)
+
+Plan 07 builds Circular's GUI as a gpui app running in the browser (D2, D100):
+
+- the app frame: sign-in, a workspace switcher, the sidebar, path routing with browser history,
+  and a reconnecting live replica per open workspace
+- the issue list with grouping, ordering and display options, filtered locally as you type and
+  searched on the server when the query has text (D94)
+- the peek panel and the full issue page with an editable description and properties (D22, D23)
+- issue creation, inline and bulk edits through `Pending` (plan 05), and their failures
+- the ⌘K palette, single-key actions and `G` chords (D48)
+- account and workspace settings, and a first-run flow that creates a workspace
+- the server pieces the GUI needs: workspace slugs (D99), live picker lookups (D71), and
+  serving the bundle from the `circular` binary
+
+The native desktop app is deferred (D100). Everything here is plain gpui except one platform
+module, so the desktop app later is mostly a new `main`, as metor-ci found. The board is plan 08,
+the Gantt plans 09 and 10, comments and cycles plan 11.
+
+## 1. Shape
+
+```
+crates/
+  circular-ui/        the app: platform-neutral gpui, plus `platform` (wasm or in-memory)
+    src/
+      lib.rs          init, run(cx)
+      platform.rs     location, history, localStorage, sessionStorage, title, open(url)
+      session.rs      the signed-in client, sign-in handoff, expiry
+      route.rs        Route ⇄ path
+      app.rs          Root: frame, sidebar, banner, overlays, key dispatch
+      workspace.rs    one live workspace: Replica + Pending + the watch task
+      keys.rs         single-key actions and G chords
+      palette.rs      the ⌘K command set
+      views/          sign_in, setup, list, peek, issue, create, settings, pickers, common
+  circular-web/       the wasm entry and index.html
+```
+
+`circular-ui` follows metor-ci's `metor-ci-web` closely (D32): a `Root` view, `navigate(route,
+cx)`, a `Session` global, pure reducers tested natively, and a `platform` module whose native
+half is an in-memory fake for tests. It differs in two ways. State is one `Replica` per open
+workspace rather than a store per query, because the snapshot already holds the whole workspace
+(plan 04). And the crate split follows D50, so `circular-desktop` can later reuse
+`circular-ui` unchanged.
+
+### 1.1 Dependencies (D97)
+
+| Dependency | Pin |
+| --- | --- |
+| Rust | 1.100.0 for the whole workspace (from 1.98) |
+| gpui, gpui_platform | `metor-io/gpui` rev `2f9c11f7…`, gpui 0.3.0; `gpui_platform` without default features, so wasm stays single-threaded on stable |
+| metor-gpui | `metor-io/metor` branch `sphw/circular-widgets`, cut from `sphw/official-gpui` (`ec690bff`), pinned by rev |
+| `[patch.crates-io]` | gpui, calloop and khronos-egl as metor-ci's `official-gpui` branch has them |
+| wasm-bindgen | 0.2.130 (the CLI version must match), web-sys, js-sys, wasm-bindgen-futures |
+
+These are metor-ci's `official-gpui` pins, so the two apps share one gpui. When metor-ci merges
+that branch, Circular's revs move with it.
+
+### 1.2 metor-gpui additions (D98)
+
+Built generically on `sphw/circular-widgets`, with metor-gpui's theme and metrics, and pinned
+by rev here. Each has a gallery entry in metor-gpui's `web_gallery` example.
+
+| Widget | What it is |
+| --- | --- |
+| `Palette` | A filtered command list in a `menu_card` over a scrim: a `TextField`, sections, fuzzy match with highlighted runs, j/k/↑/↓ and Enter, a trailing hint per row (a shortcut or a value). The host supplies items and handles the pick. |
+| `Picker` | The same list anchored to an element or opened at a point, for single or multiple choice: leading icon or swatch, a check column for multi-select, a "no matches" row, and an optional async source so items can arrive after a lookup. Status, priority, assignee, labels, milestone, cycle, estimate, repo and parent all use it. |
+| `DatePicker` | A month grid with keyboard movement, today, and "clear". Inclusive calendar days (D49). |
+| `Avatar` | A round avatar with initials on a tone from the login's hash. Images come later (§11). |
+| `Toast` | A stack in a corner: a tone, a message, an optional action ("Undo", "Retry", "Open"), auto-dismiss or sticky. |
+| `Tabs` | Horizontal segmented tabs, for "Active / Backlog / All" and settings sections. |
+
+The chord module's `Transient` already covers the `G` which-key popup (§7).
+
+## 2. Workspace slugs (D99)
+
+A workspace gains a URL slug:
+
+```rust
+pub struct Workspace {
+    // …
+    /// Its URL name: lowercase letters, digits and dashes, 2–40 characters, unique on the
+    /// server, not a reserved word.
+    pub slug: String,
+    /// Slugs it had before, newest first, so old links still resolve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_slugs: Vec<String>,
+}
+```
+
+- **Creating:** `CreateWorkspace.slug` is optional. Without it the server derives one from the
+  name, adding `-2`, `-3`… on collision.
+- **Renaming:** `UpdateWorkspace.slug` (admins). The old slug moves to the front of
+  `former_slugs`.
+- **Uniqueness:** a unique expression index on `payload->>'slug'` for workspaces. A new slug may
+  not equal another workspace's current slug. It may equal someone's former slug, which that
+  workspace then loses (current slugs win).
+- **Reserved:** `api`, `auth`, `github`, `healthz`, `settings`, `setup`, `sign-in`, `assets`,
+  and anything starting with `ws_`.
+- **The migration** backfills slugs from names for existing workspaces.
+- **On the wire:** `MeWorkspace` gains `slug` and `former_slugs`, so the GUI resolves a path's
+  slug from `/me` with no new route. API paths keep workspace ids.
+- **Codes:** 1018 `slug_invalid` (422) and 1019 `slug_taken` (409).
+
+## 3. Server pieces
+
+### 3.1 Live picker lookups (D71)
+
+Pickers list what is mirrored first, then ask GitHub for the rest. The server proxies these
+with **the caller's own token** (gap-fill 1). Nothing is stored. Choosing an item writes it,
+and the write's refetch mirrors it (plan 05 §1).
+
+```
+GET /api/v1/workspaces/{ws}/lookup/repos?q=                  repos the installation reaches
+GET /api/v1/workspaces/{ws}/lookup/repos/{repo}/labels?q=
+GET /api/v1/workspaces/{ws}/lookup/repos/{repo}/milestones?q=
+GET /api/v1/workspaces/{ws}/lookup/repos/{repo}/assignees?q=
+GET /api/v1/workspaces/{ws}/lookup/issues?q=                 issues outside the Project, for parent and relations
+```
+
+- Each returns up to 50 items, in the same shapes as the mirrored kinds but without ids
+  Circular doesn't have. Repos come with node ids, so they can go straight into a create.
+- Operation `read`. Results are cached in memory for 60s per user and query, so typing in a
+  picker doesn't spend rate limit on every keystroke.
+- Each lookup is one GraphQL query in `circular-github::queries`.
+
+### 3.2 Serving the bundle
+
+As metor-ci D66:
+- `circular serve` serves the GUI from `/`, on the same origin as `/api/v1`.
+- The `circular` binary's `web` feature embeds `dist/` with rust-embed. Without it, `/` serves
+  a short "GUI not built" page.
+- Precompressed `.br`/`.gz` files are chosen by `Accept-Encoding`. Hashed names are
+  `immutable`, and `index.html` is `no-cache`.
+- Any path that isn't `/api`, `/auth`, `/github` or `/healthz` and has no extension serves
+  `index.html`.
+- Sign-in's `return_to` for the web is the path the user was on (plan 03).
+
+## 4. App frame
+
+### 4.1 Startup and sign-in
+
+1. `circular_web::start` calls `circular_ui::run`. It initializes metor-gpui and loads settings
+   from `localStorage`, then opens one full-window view, `Root`.
+2. **Handoff:** if the URL carries `?code=` (plan 03's return), the GUI exchanges it at
+   `POST /auth/exchange` with the PKCE verifier it saved in `sessionStorage` before leaving.
+   It stores the session in `localStorage` (`circular.session`) and replaces the URL without
+   the code. `?error=CIR-…&message=` shows on the sign-in page.
+3. **Signed out:** the sign-in page has one button, "Sign in with GitHub". It makes a verifier,
+   saves it and the current path, and goes to `/auth/github/login?return_to=…&challenge=…`.
+4. **Signed in:** `GET /me` gives the user and their workspaces.
+   - The route's slug picks the workspace. A former slug redirects to the current one.
+   - `/` opens the last workspace used (`localStorage`), else the first.
+   - With no workspaces, server admins see setup (§9.3) and others see "you aren't in a
+     workspace yet".
+5. **Expiry:** any `session_ended` or 401 signs out (as metor-ci's `Session::expire`). The page
+   keeps the route, so signing back in returns to it.
+
+### 4.2 Live workspace
+
+`WorkspaceState` is an entity holding one open workspace:
+
+- `replica: Replica`, `pending: Pending` (the overlay), and `me: UserId`
+- `status: Loading | Live | Reconnecting | Resyncing`
+- `_feed: Task<()>`, the loop below
+
+The feed runs on the foreground executor (wasm is single-threaded):
+1. Load `snapshot` into a new `Replica`.
+2. `watch(ws, Some(replica.version))`. Apply each frame, then `pending.reconcile(&replica)`,
+   and notify.
+3. A dropped socket sets `Reconnecting`, and the client's `Watch` resumes by itself.
+   `ResyncRequired` loads a fresh snapshot and keeps `pending`.
+4. `status` drives a metor-gpui `Banner`: "Reconnecting…" or "Catching up…".
+
+Only the current workspace is live. Switching workspaces drops the old entity and its socket.
+Issue bodies and comments come through `Watch::open`/`close` as the peek and issue page show
+them (plan 04 §5.4).
+
+### 4.3 Frame
+
+The layout is Linear's:
+- a **sidebar** on the left: the workspace switcher at the top, then the views, then settings
+- a **banner** row
+- the **page**
+
+The sidebar is metor-gpui `side_tabs` and is resizable. `[` collapses it to the icon rail, and
+its width is kept in settings.
+
+| Sidebar item | Route | Plan |
+| --- | --- | --- |
+| My issues | `/{slug}/my-issues` | 07 |
+| Issues | `/{slug}/issues` | 07 |
+| Board | `/{slug}/board` | 08 (shown disabled) |
+| Cycles | `/{slug}/cycles` | 11 (shown disabled) |
+| Timeline | `/{slug}/timeline` | 10 (shown disabled) |
+| Settings | `/{slug}/settings` | 07 |
+
+### 4.4 Routes
+
+```
+/                                       last workspace, else setup or "no workspace"
+/sign-in
+/setup                                  create a workspace (server admins)
+/settings                               account: theme, density, sessions
+/{slug}/issues[?q=…&view=…]             all issues; view = active | backlog | all
+/{slug}/my-issues[?tab=assigned|created]
+/{slug}/issue/{owner}/{repo}/{number}   the issue page
+/{slug}/settings[/members|statuses|fields]
+```
+
+- `Route` parses from a path and query (`From<&str>`) and renders back (`Display`), as in
+  metor-ci, with unit tests both ways.
+- Issue paths always carry the owner, so they stay unambiguous. The page shows `repo#123`
+  (D26). An issue reached by a repo's former name redirects to its current path.
+- The query and view live in the query string. Changing them replaces history rather than
+  pushing.
+- The peek isn't a route. It sits over whatever is shown, and Back closes it first.
+- `platform::set_title` follows the route: "CI-123 Title · Metor", "Issues · Metor".
+
+## 5. The issue list
+
+### 5.1 Rows
+
+One row per item, 36px high, in metor-gpui row styling. It uses gpui's `uniform_list`, so a
+50,000-item Project scrolls without laying out every row. Left to right:
+
+- the priority icon
+- the key, `repo#123`
+- the status icon (category shape, status color)
+- the title, with sub-issue progress (`2/5`)
+- label pills
+- the cycle and the target date, red when overdue and open
+- the estimate
+- the assignee avatars
+
+Which properties show is a display option (§5.3).
+
+### 5.2 Groups and order
+
+- **Grouping** by status (the default), assignee, priority, repo, cycle, label or none.
+  - Status groups follow the workspace's status order, within category order.
+  - Groups have headers with counts, fold with a click (remembered), and empty groups hide.
+- **Order** within a group: manual (Project position, the default), priority, updated,
+  created, target date or estimate.
+- **Views:**
+  - Active means unstarted and started.
+  - Backlog means backlog.
+  - All means everything, with done and canceled grouped last.
+  - My issues is assigned to me, or created by me.
+- **Pure core:** grouping and ordering are a pure function `layout(&Replica, &Resolved, &Display)
+  -> Vec<Row>` (`Row::Header` or `Row::Item`), unit-tested natively. It reruns when the replica
+  or the query changes. Rows are a flat list, so `uniform_list` indexes them directly.
+
+### 5.3 Display options
+
+The Display button opens a `Picker` with grouping, ordering, "show sub-issues nested",
+"show closed in Active", and the property toggles. Choices are remembered per view in
+`localStorage`, not on the server, until saved views exist (D9).
+
+### 5.4 Filtering and search
+
+A query field sits above the list. It uses plan 06's language, with key-value chips rendered
+inline over the text.
+
+- **As you type:** `Query::parse`, then `resolve` against `replica.context(me, today)`, then
+  `layout`. Every keystroke updates the list locally (D94).
+- **Errors:** a `QueryError` underlines its range and shows its message under the field. The
+  list keeps the last good result.
+- **Text:** when the query has text, after 250ms idle the GUI calls `Client::search`. It then
+  shows the server's order in a single "Results" group, still filtered locally, so an issue an
+  event just moved out of the filters drops out at once. Snippets show under titles, with
+  highlights. With `semantic: false` a quiet hint says only words match.
+- **Completion:** typing a key offers values from the replica (statuses, labels, users,
+  cycles), through the `Picker` anchored to the caret.
+
+### 5.5 Selection and actions
+
+- Selection is the focused row plus a set of marked rows.
+- `J`/`K` and ↑/↓ move, and `X` or Shift-click marks, with Shift for a range. `⌘A` marks all
+  visible rows, and `Esc` clears.
+- `S`, `P`, `A`, `L`, `E` (estimate), `⇧C` (cycle), `⇧D` (target date) and `⇧S` (start date)
+  open the matching picker for the selection.
+- **One issue:** the edit is `IssuePatch` through `Pending` and `edit_issue` (plan 05 §4).
+- **Several issues:** `bulk_edit`. A toast follows the job from `replica.jobs`, with "Retry" on
+  failure.
+- **Drag to reorder** is plan 08's (the board shares it). Here the manual order only reads.
+- **Right-click** opens the same actions in a `menu_card`, plus "Open on GitHub", "Copy link"
+  and "Copy `repo#123`".
+
+## 6. Peek and issue page (D22, D23)
+
+`Space` or a click on a row opens the **peek**: a panel over the right of the page, 560px wide
+and resizable. `Enter`, or its expand button, goes to the **issue page**. Both are one view,
+`IssueView`, in two layouts.
+
+- **Header:** `repo#123`, Open on GitHub, copy link, and close (peek only).
+- **Title:** click to edit, as a single-line `TextField`. Enter saves through `Pending`.
+- **Description:**
+  - Rendered with metor-gpui `Markdown` by default.
+  - `E` or "Edit" switches to a multiline `TextField` over the raw Markdown, without the
+    metadata block (plan 05 hides it). `⌘Enter` saves; `Esc` asks before discarding changes.
+  - The save is `IssuePatch.body` with the base version, so a conflict (`edit_conflict`) keeps
+    your text and shows GitHub's next to it to merge by hand (plan 05 §4.2).
+  - The editing state lives in one place, so a live-styled editor can replace it later (D23).
+- **Properties:** a column on the right of the issue page, a block under the title in the
+  peek. Status, priority, assignees, labels, estimate, cycle, start and target, milestone,
+  repo and parent, each opening its picker.
+- **Sub-issues:** a nested mini-list using the list's row, with progress and an "Add
+  sub-issue" field that creates in place.
+- **Relations:** blocked by, blocking, and predecessors with their kinds and lags (D20). Add
+  or remove through pickers that search the replica and the `lookup/issues` route.
+- **Activity:** `history` (plan 04) as a compact timeline under the description: who changed
+  which field, and whether it came from GitHub or Circular. The comments thread joins it in
+  plan 11.
+- **Navigation:** in the peek, `J`/`K` move the list's focus and the peek follows.
+
+## 7. Keyboard and palette (D48)
+
+Key dispatch runs in one place, `Root::on_key_down`, in this order:
+
+1. A focused `TextField` gets every key except `Esc` and the primary-modifier shortcuts
+   (as metor-ci's `views/input.rs`).
+2. An open overlay (palette, picker, modal, chord) gets keys next.
+3. Global shortcuts:
+   - `⌘K` palette, `C` create, `/` focus the query field, `[` sidebar, `?` the shortcut sheet
+   - `G` opens a chord `Transient` with `I` issues, `M` my issues, `B` board, `C` cycles,
+     `T` timeline, `S` settings, and `W` to switch workspace (a submenu of workspaces)
+4. Otherwise the page's `key(..) -> bool`: the list's and the issue view's keys (§5.5, §6).
+
+All bindings live in a table in `keys.rs`: a key, a context, a label and an action. The palette
+and the `?` sheet render from it, so they can't drift from what the keys do. Customization comes
+later (D48).
+
+**⌘K palette.** On top it shows actions for the current selection or issue, then navigation,
+then the workspaces to switch to, then create. Typing filters all of them. Typing that matches
+no command searches issues: titles fuzzy-matched in the replica at once, and `Client::search`
+results after 250ms. A `repo#123` jumps to that issue.
+
+## 8. Creating issues
+
+`C`, a "+" in the sidebar, or "Create issue" in the palette opens a `Modal`:
+
+- the repo, preselected to the last used, from mirrored repos plus `lookup/repos`
+- the title and description
+- the properties strip: status (defaulting to the current group's, or the first unstarted),
+  priority, assignees, labels, estimate, cycle, dates and parent
+- "Create more", which keeps the modal open
+- `⌘Enter` creates through `create_issue` (plan 05 §5), and a toast offers "Open"
+
+In a group or under a parent, the modal starts with that group's value or that parent.
+
+## 9. Settings and setup
+
+### 9.1 Account (`/settings`)
+
+- **Theme:** every metor-gpui palette, with DARK as the default, and density.
+- **Timestamps:** relative or absolute.
+- **Sessions:** `me/sessions` with "Sign out" each and "Sign out everywhere else".
+
+All of it is kept in `localStorage`.
+
+### 9.2 Workspace (`/{slug}/settings`)
+
+Admin-only parts are read-only for members.
+
+- **General:** name, slug (§2), estimate scale, and the repos whose new issues are auto-added.
+- **Members:** the members and admins teams (`set_teams`), invites, and the member list with
+  each member's source. The D29 notice sits in this section: members see every issue in the
+  Project, private repos included.
+- **Statuses:** each Status option's category, and the default done status (D7).
+- **Fields:** the role mapping and `create_fields` for unmapped roles. Workflow warnings come
+  from `workflows` (D43).
+
+### 9.3 Setup (`/setup`)
+
+For server admins:
+1. Enter an organization and a Project number. `find_project` returns the candidate mapping
+   and statuses.
+2. Review the mapping, the status categories and the fields to create.
+3. Name and slug the workspace, then create it (`create_workspace`).
+
+Then it opens the new workspace. The list shows "Syncing…" until the snapshot is complete.
+
+## 10. Build
+
+As metor-ci (D66):
+
+- **`just web`:**
+  1. `cargo build -p circular-web --target wasm32-unknown-unknown --profile wasm-release`
+  2. `wasm-bindgen --target web`
+  3. `wasm-opt -Oz`
+  4. content-hashed names substituted into `index.html`
+  5. `.br`/`.gz` copies, all into `dist/`
+- **`just build-web`:** builds the binary with `--features web`.
+- **Profile** `wasm-release`: `opt-level = "z"`, fat LTO, one codegen unit.
+- **Nix:**
+  - `packages.circular-web` builds `dist/`.
+  - `packages.circular` gains the `web` feature, with `CIRCULAR_WEB_DIST` pointing at it.
+  - The container (plan 06) carries both.
+  - The dev shell adds wasm-bindgen-cli 0.2.130, binaryen and brotli.
+- **`just check`:** adds a wasm32 check of `circular-ui` and `circular-web`.
+- **`index.html`:** a full-page canvas on the theme's background with a "Loading…" text, as
+  metor-ci's.
+
+## 11. Gap-fills (flag any you disagree with)
+
+1. **Lookups use the caller's GitHub token.** Pickers then show what the user can see and
+   assign. GitHub would refuse the write otherwise, and each user's rate budget pays for their
+   own typing. The installation token is the alternative, which would list things the user
+   can't then write.
+2. **Avatars are initials for now.** Loading `avatar_url` images in gpui_web, and their cache
+   and CORS behaviour, is checked during implementation. Images are added if it works and
+   noted if not.
+3. **No local cache of the replica.** Every start loads a snapshot. Persisting it in IndexedDB
+   for an instant start is a later plan.
+4. **Fonts ship as metor-gpui has them.** The bundle size is measured and recorded, and the
+   open question stays open (00-overview open question 3).
+5. **Display options are per browser,** until saved views (D9).
+6. **Only the current workspace is live.**
+7. **The peek is not a route.**
+8. **Sub-issues show nested under their parent only when the option is on.** By default
+   they're rows like any other, with the parent's key beside the title.
+9. **The activity timeline reads `history` on open, then follows the replica.** Field changes
+   from the watch append live. No separate activity stream.
+
+## 12. Tests
+
+- **Pure:** `Route` round trips, including former slugs and paths with an owner. `layout` for
+  every grouping and order. The key table's conflicts (no key bound twice in one context).
+  Slug validation and derivation.
+- **Server:** `db_api_slug_*` covers create, derive, rename, former-slug lookup, reserved words
+  and collisions. `db_api_lookup_*` runs over `FakeGitHub`, which gains the lookup queries,
+  and checks the cache.
+- **GUI:** gpui `TestAppContext` tests over the real API and `FakeGitHub`, as metor-ci's
+  harness: a `spawn_blocking` thread entering the runtime. Names start with `db_ui_`, serial.
+  - sign-in handoff and expiry
+  - the list renders the snapshot, and a webhook change moves a row
+  - the query field filters locally, and text calls search
+  - `S` on a row edits optimistically, then confirms
+  - a failed edit rolls back with a toast
+  - a bulk edit's toast follows its job
+  - peek, then Enter to the page, then Back
+  - a description conflict keeps the user's text
+  - `G I` and ⌘K navigation
+  - the reconnecting banner
+  - a former slug redirects
+- **Browser:** headless Chromium can't run gpui_web's wgpu (metor-ci plan 06 §8). A manual
+  pass in a real browser closes the plan, recorded in the implementation notes.
+
+## 13. Implementation steps
+
+1. **Toolchain and pins:** move to Rust 1.100 and gpui 0.3, and add the pins and patches
+   (§1.1). The existing crates still pass `just check` and `just test`.
+2. **Slugs** (§2): model, migration, API, codes, tests.
+3. **Lookups** (§3.1) and their `FakeGitHub` queries.
+4. **metor-gpui** `sphw/circular-widgets`: `Palette`, `Picker`, `DatePicker`, `Avatar`,
+   `Toast` and `Tabs`, each in the gallery. Pin the rev.
+5. **`circular-ui` frame:** platform, session and sign-in, routes, `Root`, the sidebar, and
+   the live `WorkspaceState` with the banner. Then `circular-web`, `just web`, and serving
+   (§3.2).
+6. **The list:** `layout`, rows, groups, display options, query field and search, selection
+   and actions.
+7. **`IssueView`** as peek and page, and create.
+8. **Keyboard:** the key table, chords, the palette and the `?` sheet.
+9. **Settings and setup.**
+10. **Nix and the container:** `packages.circular-web` and `--features web`. Then tests, the
+    manual browser pass, and docs (implementation notes, CLAUDE.md).
+
+## 14. Acceptance criteria
+
+- A server admin signs in on a fresh server, creates a workspace from a Project, and sees its
+  issues in the list.
+- A member filters with the query language and the list updates on each keystroke. Text
+  queries return ranked results with snippets.
+- Status, priority, assignee, labels, estimate, cycle and dates change from the keyboard on one
+  issue or many. The change shows at once and settles when GitHub confirms, or rolls back
+  with a message.
+- A change made on GitHub appears in an open list and an open peek without a reload. A dropped
+  connection shows the banner and recovers.
+- Issue URLs survive a reload and a workspace slug rename.
+- `just check` (including wasm32 for the GUI crates) and `just test` pass. The bundle size is
+  recorded.
+
+## Implementation notes
