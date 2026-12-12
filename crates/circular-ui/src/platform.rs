@@ -124,6 +124,7 @@ mod imp {
         static HISTORY: RefCell<Vec<String>> = RefCell::new(vec!["/".to_string()]);
         static OPENED: RefCell<Vec<String>> = RefCell::default();
         static TITLE: RefCell<String> = RefCell::default();
+        static POPS: RefCell<Vec<mpsc::UnboundedSender<String>>> = RefCell::default();
     }
 
     pub fn load(store: Store, key: &str) -> Option<String> {
@@ -169,7 +170,21 @@ mod imp {
         OPENED.with_borrow(Clone::clone)
     }
 
-    pub fn on_pop(_tx: mpsc::UnboundedSender<String>) {}
+    pub fn on_pop(tx: mpsc::UnboundedSender<String>) {
+        POPS.with_borrow_mut(|p| p.push(tx));
+    }
+
+    pub fn back() {
+        let Some(location) = HISTORY.with_borrow_mut(|h| {
+            (h.len() > 1).then(|| {
+                h.pop();
+                h.last().cloned().unwrap_or_default()
+            })
+        }) else {
+            return;
+        };
+        POPS.with_borrow_mut(|p| p.retain(|tx| tx.unbounded_send(location.clone()).is_ok()));
+    }
 
     pub fn set_title(title: &str) {
         TITLE.with_borrow_mut(|t| title.clone_into(t));
@@ -228,6 +243,12 @@ pub fn open(url: &str) {
 /// Opens `url` in a new browser tab, such as an issue on GitHub.
 pub fn open_tab(url: &str) {
     imp::open_tab(url);
+}
+
+/// Goes back one history entry, as the browser's Back button does, in tests.
+#[cfg(not(target_family = "wasm"))]
+pub fn back() {
+    imp::back();
 }
 
 /// The URLs [`open`] was asked for, in tests.

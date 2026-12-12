@@ -63,7 +63,8 @@ web:
         if command -v brotli >/dev/null; then brotli -k -q 11 "$f"; fi
     done
     rm -rf "$out"
-    echo "built dist/ ($js, $wasm: $(du -h "dist/$wasm" | cut -f1), br $(du -h "dist/$wasm.br" 2>/dev/null | cut -f1))"
+    mb() { [ -f "$1" ] && awk -v n="$(wc -c < "$1")" 'BEGIN { printf "%.1f MB", n / 1000000 }'; }
+    echo "built dist/ ($js, $wasm: $(mb "dist/$wasm"), gzip $(mb "dist/$wasm.gz"), br $(mb "dist/$wasm.br"))"
 
 # Build the server binary with the web GUI embedded.
 build-web: web

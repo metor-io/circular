@@ -565,7 +565,9 @@ As metor-ci (D66):
      misses answer with the API's `not_found` error, other misses as metor-ci.
      `db_api_errors` now checks `/auth/nope`, since `/nope` is a GUI route.
    - `unicode-properties` is locked to 0.1.3: `gpui_platform_web` pins it exactly.
-   - The bundle is 11 MB of wasm, 3.6 MB with brotli (gap-fill 4).
+   - The bundle is 23.8 MB of wasm, 10.1 MB gzipped and 5.2 MB with brotli (gap-fill 4),
+     measured at step 10 with byte counts. An earlier 11 MB figure came from `du`, which
+     reports compressed disk usage on ZFS.
    - **GUI tests** live in `circular-server/tests/ui.rs` beside the `support` harness rather
      than in `circular-ui`, which would need the harness exported. They are `db_ui_` and run in
      the serial `api` group. `Session::with_client` builds a signed-in session for them.
@@ -658,3 +660,31 @@ As metor-ci (D66):
      status categories), name, create. One `create_workspace` call, with `create_fields` for
      the missing roles; then `/me` reloads and the new workspace opens.
    - GUI test `db_ui_setup_and_settings`: setup from a new Project, then a rename in settings.
+10. **Step 10: packaging, tests and docs.**
+    - **Nix** (done in step 5): `packages.circular-web` runs `just web` through crane;
+      `packages.circular` builds with `--features web` and `CIRCULAR_WEB_DIST` pointing at it,
+      so the container, which carries `circular`, serves the GUI. `nix build .#circular` was
+      run to check it (see below for the bundle size).
+    - **Tests:** §12's GUI list is covered by `db_ui_frame_follows_the_workspace`,
+      `db_ui_sign_in_and_expiry`, `db_ui_list_edits_filters_and_searches`,
+      `db_ui_peek_edit_and_create` (now also Enter to the page and Back, through
+      `platform::back`, the in-memory history's Back), `db_ui_keys_palette_chord_and_sheet`
+      and `db_ui_setup_and_settings`. **Not covered:** the reconnecting banner (the harness
+      can't drop the watch socket yet) and `G I` (the test drives `G M`, the same path).
+    - Flat lists show a sub-issue's parent key after its title (gap-fill 8).
+    - An issue's description is kept while any view shows it: `WorkspaceState` counts the
+      views per issue, so closing the peek doesn't drop what the page shows.
+    - **Avatars** go through metor-gpui's `Avatar::url`, gpui's `img`. Whether
+      avatars.githubusercontent.com loads in gpui_web (CORS) is for the manual pass
+      (gap-fill 2).
+    - **The manual browser pass hasn't been done.** This step ran unattended, with no GitHub
+      App or browser to drive. It, and acceptance criterion 1 against real GitHub, are the
+      open items before the plan closes.
+    - `db_api_watch` failed once under load (the nix build running alongside) and passed
+      three times alone: a timing flake in the plan 04 test, not a GUI change.
+    - **Smoke test of the nix build:** `circular serve` from `nix build .#circular`, against an
+      empty database and a dummy App config in polling mode, served `index.html` at `/` and
+      at deep routes (`/acme/issues`), the wasm brotli-encoded, `/healthz`, and the sign-in
+      redirect to GitHub. A malformed PKCE challenge answers 502 (`signin_failed`, CIR-2005, a
+      plan 03 code), where a 400 might fit better: left for review.
+    - `just web` now prints sizes from byte counts.

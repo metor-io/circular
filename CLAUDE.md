@@ -26,11 +26,11 @@ built.
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, aliased mutation batches, webhook verification. `FakeGitHub` behind the `testing` feature. |
 | `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup, and writes to GitHub: inline edits, the write-job queue, status sync), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci), `replica` (what a workspace snapshot holds) and `search` (the index of issue text and vectors, the indexer, hybrid queries). |
 | `circular-client` | The typed HTTP client, the reconnecting workspace `Watch`, `Replica`, the pure reducer the GUI wraps, and `Pending`, the optimistic overlay beside it. Builds for wasm. |
-| `circular-ui` | The GUI (plan 07): a platform-neutral gpui app on metor-gpui. Web only for now (D100). Builds for wasm. |
+| `circular-ui` | The GUI (plan 07): a platform-neutral gpui app on metor-gpui. `app` (the root view, routing, key dispatch), `workspace` (the live replica and pending overlay, edits), `layout` (the list's pure grouping), `keys` (every binding), `views` (list, issue view, create, palette, settings, setup). Web only for now (D100). Builds for wasm. |
 | `circular-web` | The wasm entry point and `index.html`; `just web` builds it into `dist/`, which `circular --features web` embeds. |
 | `circular` | The binary: `serve`, `migrate` and `auth init`. |
 
-Plans 01–06 built these. Later plans add the GUI and the rest of the CLI (D50).
+Plans 01–07 built these. Later plans add the board, cycles, the timeline and the rest of the CLI (D50).
 
 ## Commands
 
@@ -41,7 +41,7 @@ so `git add` new files before building through the flake.
 ```sh
 just db-up          # dev Postgres on 127.0.0.1:54339, data in .dev/pg (DATABASE_URL is set by the shell)
 just test           # cargo nextest run --workspace (needs db-up)
-just check          # clippy -D warnings, plus a wasm32 check of circular-types, circular-client and circular-ui
+just check          # clippy -D warnings, plus a wasm32 check of circular-types, circular-client, circular-ui and circular-web
 just gen-errors     # after adding error codes: updates codes.lock and docs/errors.md
 just migrate        # runs `circular migrate` (up by default)
 just web            # the web GUI bundle into dist/ (wasm-bindgen, wasm-opt, hashed names, br/gz)
@@ -56,7 +56,9 @@ Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. T
 with `db_`, which `.config/nextest.toml` limits to 4 at a time; `db_api_` tests run one at a time.
 `tests/support` serves the real API over `FakeGitHub` for the `api`, `writes` and `search`
 suites; write tests run queued jobs with `SyncEngine::drain_jobs`, and search tests index with
-`Search::index_now`.
+`Search::index_now`. The `ui` suite drives the GUI (`circular_ui::app::Root`) in a gpui `TestAppContext` against
+that server: `db_ui_` tests run one at a time, wait with `Ui::wait` (which also advances gpui's
+test clock, so timers fire), and use `platform`'s in-memory history and storage off the web.
 
 ## Code style
 

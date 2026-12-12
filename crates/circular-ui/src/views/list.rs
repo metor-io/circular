@@ -658,6 +658,13 @@ impl IssueList {
             .estimate
             .map(|e| ws.map_or(e.to_string(), |w| w.estimate_scale.label(e)));
         let snippet = self.snippets.get(id).cloned();
+        // Flat, a sub-issue names its parent (gap-fill 8).
+        let parent = issue
+            .parent
+            .as_ref()
+            .filter(|_| !display.nested)
+            .and_then(|p| issue_path(replica, p))
+            .map(|p| format!("↳ {}#{}", p.repo, p.number));
         let bg = if marked {
             theme.selection_bg
         } else if focused {
@@ -727,6 +734,9 @@ impl IssueList {
                             .text_color(if open { theme.text_primary } else { theme.text_secondary })
                             .child(issue.title.clone()),
                     )
+                    .when_some(parent, |r, p| {
+                        r.child(div().flex_none().text_color(theme.text_tertiary).child(p))
+                    })
                     .when(shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
                         r.child(
                             div()

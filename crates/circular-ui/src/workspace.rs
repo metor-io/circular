@@ -4,6 +4,7 @@
 //! Only the current workspace is live (gap-fill 6). Switching drops the entity, and with it the
 //! task and its socket.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use circular_client::{Client, Pending, Replica, WatchEvent};
@@ -42,6 +43,8 @@ pub struct WorkspaceState {
     pub replica: Replica,
     pub pending: Pending,
     pub status: Status,
+    /// How many open views read each issue's description, so closing one keeps it for the rest.
+    viewers: HashMap<IssueId, usize>,
     _feed: Task<()>,
 }
 
@@ -60,6 +63,7 @@ impl WorkspaceState {
             replica: Replica::default(),
             pending: Pending::default(),
             status: Status::Loading,
+            viewers: HashMap::new(),
             _feed: feed,
         }
     }
@@ -220,6 +224,7 @@ impl WorkspaceState {
         issue: &IssueId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<FieldEvent>, circular_client::Error>> {
+        *self.viewers.entry(issue.clone()).or_default() += 1;
         let (client, ws, issue) = (self.client.clone(), self.id.clone(), issue.clone());
         cx.spawn(async move |this, cx| {
             let full = client.issue(&ws, &issue).await;
@@ -236,9 +241,16 @@ impl WorkspaceState {
         })
     }
 
-    /// Drops what [`load_issue`](Self::load_issue) read, once no view shows `issue`.
+    /// Drops what [`load_issue`](Self::load_issue) read, once no view shows `issue` any more.
     pub fn forget(&mut self, issue: &IssueId) {
-        self.replica.forget_body(issue);
+        let Some(n) = self.viewers.get_mut(issue) else {
+            return;
+        };
+        *n -= 1;
+        if *n == 0 {
+            self.viewers.remove(issue);
+            self.replica.forget_body(issue);
+        }
     }
 
     /// Creates an issue (plan 05 §5). `Err(None)` means the session ended.

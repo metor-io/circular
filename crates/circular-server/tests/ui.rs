@@ -407,6 +407,23 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
         });
         assert_eq!(ui.prose(w, &i1).as_deref(), Some("Body"));
 
+        // Enter opens the focused issue's page, and Back returns to the list.
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/issue/metor-io/ci/1");
+        ui.wait("the issue page", |cx| w.read_with(cx, |root, _| root.issue().is_some()).unwrap());
+        platform::back();
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+        assert_eq!(ui.route(w).to_string(), "/metor/issues?view=all");
+        ui.keys(w, "space");
+        assert_eq!(ui.peek(w).as_deref(), Some(i1.as_str()));
+        ui.wait("the description again", |cx| {
+            w.read_with(cx, |root, cx| {
+                root.workspace().unwrap().read(cx).replica.bodies.contains_key(&key)
+            })
+            .unwrap()
+        });
+
         // E edits the description. GitHub changes it meanwhile: the save keeps the text and
         // shows GitHub's, and saving again over it goes through.
         ui.keys(w, "e");
