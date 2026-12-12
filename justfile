@@ -66,6 +66,32 @@ web:
     mb() { [ -f "$1" ] && awk -v n="$(wc -c < "$1")" 'BEGIN { printf "%.1f MB", n / 1000000 }'; }
     echo "built dist/ ($js, $wasm: $(mb "dist/$wasm"), gzip $(mb "dist/$wasm.gz"), br $(mb "dist/$wasm.br"))"
 
+# Build the web GUI quickly into dist-dev/: the wasm-dev profile, no wasm-opt, no compression
+# and fixed names, which the server sends uncached. `circular serve --web-dir dist-dev` reads it
+# on each request, so a rebuild needs only a reload.
+web-dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target=${CARGO_TARGET_DIR:-target}
+    cargo build -p circular-web --target wasm32-unknown-unknown --profile wasm-dev
+    mkdir -p dist-dev
+    wasm-bindgen --target web --no-typescript --out-dir dist-dev --out-name circular-web \
+        "$target/wasm32-unknown-unknown/wasm-dev/circular-web.wasm"
+    mv dist-dev/circular-web_bg.wasm dist-dev/circular-web.wasm
+    sed -e "s|__CIRCULAR_WEB_JS__|/circular-web.js|g" -e "s|__CIRCULAR_WEB_WASM__|/circular-web.wasm|g" \
+        crates/circular-web/index.html > dist-dev/index.html
+    awk -v n="$(wc -c < dist-dev/circular-web.wasm)" 'BEGIN { printf "built dist-dev/ (%.1f MB wasm)\n", n / 1000000 }'
+
+# Serve .dev/demo for development: the GUI from dist-dev/ (`web-dev`) and a debug server
+# without the embedded bundle. Rerun `just web-dev` and reload to see GUI changes.
+dev: db-up web-dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p circular
+    cd .dev/demo
+    [ -f keys/session.key ] || ../../target/debug/circular auth init keys
+    exec ../../target/debug/circular serve --config circular.toml --web-dir ../../dist-dev
+
 # Build the server binary with the web GUI embedded.
 build-web: web
     cargo build -p circular --release --features web

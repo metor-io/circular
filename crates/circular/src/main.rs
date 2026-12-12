@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use circular_server::config::ServerConfig;
 use circular_server::db::{self, Migrator};
 use circular_server::error::ServerError;
-use circular_server::http::AppState;
+use circular_server::http::{AppState, WebAssets};
 use clap::{Parser, Subcommand};
 use miette::Result;
 use sea_orm::SqlxPostgresConnector;
@@ -26,7 +26,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Runs migrations, then serves the API, sync and the watch hub.
-    Serve,
+    Serve {
+        /// Serves the GUI from this directory, read on each request, instead of the bundle built
+        /// into the binary: `just dev` points it at `dist-dev/`.
+        #[arg(long, env = "CIRCULAR_WEB_DIR")]
+        web_dir: Option<PathBuf>,
+    },
     /// Manages the database schema. Uses the config's database_url, else DATABASE_URL.
     Migrate {
         #[command(subcommand)]
@@ -73,7 +78,7 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve => serve(&cli.config).await?,
+        Command::Serve { web_dir } => serve(&cli.config, web_dir).await?,
         Command::Migrate { step } => migrate(&cli.config, step.unwrap_or(Migrate::Up)).await?,
         Command::Auth {
             command: AuthCommand::Init { dir, force },
@@ -85,7 +90,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn serve(path: &PathBuf) -> Result<()> {
+async fn serve(path: &PathBuf, web_dir: Option<PathBuf>) -> Result<()> {
     let config = ServerConfig::load(path)?;
     let pool = PgPoolOptions::new()
         .max_connections(32)
@@ -93,7 +98,11 @@ async fn serve(path: &PathBuf) -> Result<()> {
         .await
         .map_err(ServerError::from)?;
     db::migrate(&pool).await?;
-    let state = AppState::from_config(pool, &config)?;
+    let mut state = AppState::from_config(pool, &config)?;
+    if let Some(dir) = web_dir {
+        tracing::info!(dir = %dir.display(), "serving the GUI from a directory");
+        state = state.with_web(WebAssets::Dir(dir));
+    }
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(ServerError::from)?;

@@ -830,3 +830,10 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
 - **Inline title.** The title edits in place like the description: no box, at its shown
   size and line height (`TITLE_LINE`), and it wraps. Enter, Escape (which cancels) and a
   click elsewhere (which saves) end it. Pasted newlines become spaces.
+- **Develop mode.** `just web-dev` builds the GUI with the `wasm-dev` profile into
+  `dist-dev/`. The profile uses opt-level 1, no LTO, 256 codegen units and incremental builds.
+  There is no wasm-opt, no compression and the file names are fixed, so the server sends them
+  uncached. `circular serve --web-dir <dir>` (`CIRCULAR_WEB_DIR`) serves the GUI from that
+  directory, read on each request, in place of the embedded bundle. `just dev` builds both
+  and serves `.dev/demo`. After `just web-dev`, a reload shows the new GUI without
+  restarting the server. A clean build takes about 35 s.

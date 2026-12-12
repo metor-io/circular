@@ -46,6 +46,8 @@ just gen-errors     # after adding error codes: updates codes.lock and docs/erro
 just migrate        # runs `circular migrate` (up by default)
 just web            # the web GUI bundle into dist/ (wasm-bindgen, wasm-opt, hashed names, br/gz)
 just build-web      # the release binary with the GUI embedded
+just web-dev        # a quick GUI build into dist-dev/: no LTO, wasm-opt or compression
+just dev            # serves .dev/demo with the GUI read from dist-dev/ (`serve --web-dir`)
 cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCULAR_LIVE_* are set (plan 02 §8.2)
 ```
 
