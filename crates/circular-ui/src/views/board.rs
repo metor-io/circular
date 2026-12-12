@@ -181,6 +181,7 @@ pub fn card(w: &WorkspaceState, id: &IssueId, display: &Display, state: CardStat
     });
 
     div()
+        .debug_selector(|| format!("card {id}"))
         .ml(px(NEST_INDENT * f32::from(state.depth)))
         .h(px(card_height(display)))
         .p(px(PAD))
@@ -733,6 +734,11 @@ impl BoardView {
             b.delegate_mut().composer = Some((lane, column, composer));
             b.reveal(lane, column, 0, cx);
         });
+    }
+
+    /// Whether cards are being dragged.
+    pub fn dragging(&self, cx: &App) -> bool {
+        self.board.read(cx).dragging().is_some()
     }
 
     /// The quick-create card, while one is open.

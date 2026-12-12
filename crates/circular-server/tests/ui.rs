@@ -776,3 +776,36 @@ async fn db_ui_board_moves_and_keys(pool: PgPool) {
     })
     .await;
 }
+
+/// A real mouse drag: down on a card, past gpui's threshold, over another column, up.
+#[sqlx::test(migrations = false)]
+async fn db_ui_board_mouse_drag(pool: PgPool) {
+    Ui::run(pool, "/metor/board", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let both = format!("No status: {i1} {i2}");
+        ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), &ui.cx);
+        vcx.run_until_parked();
+        let selector: &'static str = Box::leak(format!("card {i1}").into_boxed_str());
+        let bounds = vcx.debug_bounds(selector).expect("the card's bounds");
+        let start = bounds.center();
+        let over = gpui::point(start.x + gpui::px(310.0), start.y);
+        let mods = gpui::Modifiers::default();
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, mods);
+        for step in 1..=10 {
+            let x = start.x + (over.x - start.x) * (step as f32 / 10.0);
+            vcx.simulate_mouse_move(gpui::point(x, start.y), Some(gpui::MouseButton::Left), mods);
+        }
+        let dragging = w
+            .read_with(&vcx, |root, cx| root.board().unwrap().read(cx).dragging(cx))
+            .unwrap();
+        assert!(dragging, "the drag didn't start");
+        vcx.simulate_mouse_up(over, gpui::MouseButton::Left, mods);
+        let todo = format!("Todo: {i1}");
+        let rest = format!("No status: {i2}");
+        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
+    })
+    .await;
+}
