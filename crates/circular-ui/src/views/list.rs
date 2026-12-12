@@ -36,6 +36,7 @@ use crate::settings::Settings;
 use crate::views::fields::{Field, FieldOverlay, open_for_issues};
 use crate::views::table::IssueRows;
 use crate::views::common::{
+    elbow, progress_pill,
     label_pill, option_color, priority_icon, short_date, status_icon,
 };
 use crate::workspace::{Status, WorkspaceState};
@@ -749,8 +750,9 @@ impl IssueList {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .pl(px(20.0 * f32::from(depth)))
+                    .pl(px(20.0 * f32::from(depth.saturating_sub(1)) + if depth > 0 { 4.0 } else { 0.0 }))
                     .overflow_hidden()
+                    .when(depth > 0, |r| r.child(elbow(cx)))
                     .child(
                         div()
                             .flex_none()
@@ -763,7 +765,7 @@ impl IssueList {
                     )
                     .children(parent.map(muted))
                     .when(display.shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
-                        r.child(muted(format!("{done_subs}/{}", issue.sub_issues.len())))
+                        r.child(progress_pill(done_subs, issue.sub_issues.len(), cx))
                     })
                     .when_some(self.snippets.get(id).cloned(), |r, s| {
                         r.child(

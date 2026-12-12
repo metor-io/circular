@@ -780,3 +780,17 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
   - The property pickers, the repo picker and the workspace switcher still use `Picker` in
     its palette mode. They need checked rows, multi-select, avatars and the date picker,
     which the inspector's rows don't have yet.
+- **Sub-issues as Linear shows them.**
+  - "Add sub-issues" opens the create draft inline (`CreateModal::inline`): a card with
+    the status icon and title, the description, and pill chips for repo, priority,
+    assignees and labels. The other properties show as chips once set, behind "…" until
+    then. Cancel and Create sit on the right.
+  - The draft starts in the parent's repo. Keys are the modal's: Enter moves to the
+    description, ⌘Enter creates, Esc cancels. The card closes after creating.
+  - Its pickers float over the window, through `deferred`/`anchored`, since the card sits
+    in a scrolled page.
+  - Lists nest sub-issues under their parent by default (`Display::nested`). A display
+    saved before this keeps its choice.
+  - A nested row starts with an elbow (`common::elbow`).
+  - Progress is a pill with a ring, drawn on a canvas, and the done/total count
+    (`common::progress_pill`).

@@ -165,7 +165,7 @@ impl Default for Display {
         Self {
             grouping: Grouping::Status,
             order: Order::Manual,
-            nested: false,
+            nested: true,
             show_closed: false,
             hidden: BTreeSet::new(),
             style: ListStyle::Table,
@@ -806,14 +806,16 @@ mod tests {
         child.parent = Some("I_parent");
         let r = replica(&[issue("I_parent", Some("todo"), "a"), child, issue("I_other", Some("todo"), "b")]);
         let active = Scope::View(IssuesView::Active);
-        assert_eq!(
-            run(&r, active, &Display::default(), &[]),
-            ["# Todo 2", "I_parent", "I_other", "# In Progress 1", "I_child"]
-        );
-        let nested = Display {
-            nested: true,
+        let flat = Display {
+            nested: false,
             ..Display::default()
         };
+        assert_eq!(
+            run(&r, active, &flat, &[]),
+            ["# Todo 2", "I_parent", "I_other", "# In Progress 1", "I_child"]
+        );
+        // Nested is the default, as Linear's.
+        let nested = Display::default();
         assert_eq!(
             run(&r, active, &nested, &[]),
             ["# Todo 3", "I_parent", "  I_child", "I_other"]

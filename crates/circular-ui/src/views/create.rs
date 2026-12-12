@@ -2,16 +2,17 @@
 
 use circular_types::{CreateIssue, IssueId, RepoId, StatusCategory};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    Render, Window, div, prelude::*, px,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, Render, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use metor_gpui::{
-    DialogButton, Modal, Palette, Picker, PickerEvent, PickerItem, StateTone, TextField,
-    TextFieldHost, Toasts, primary_modifier, theme,
+    Avatar, DialogButton, Icon, Modal, Palette, Picker, PickerEvent, PickerItem, StateTone,
+    TextField, TextFieldHost, Toasts, TooltipText, primary_modifier, theme,
 };
 
 use crate::layout::ordered_statuses;
 use crate::settings::Settings;
+use crate::views::common::{option_color, priority_icon, status_icon};
 use crate::views::fields::{Field, FieldOverlay, Values, value_text};
 use crate::views::list::issue_path;
 use crate::workspace::WorkspaceState;
@@ -30,6 +31,8 @@ enum Part {
 enum Overlay {
     Field(FieldOverlay),
     Repo(Entity<Picker>),
+    /// The properties the inline shape keeps behind its "…" chip.
+    More(Entity<Picker>),
 }
 
 /// A draft issue, created with ⌘Enter.
@@ -46,6 +49,8 @@ pub struct CreateModal {
     more: bool,
     creating: bool,
     overlay: Option<Overlay>,
+    /// Drawn as a card in the page, as Linear's sub-issue composer, rather than a modal.
+    inline: bool,
 }
 
 impl EventEmitter<Closed> for CreateModal {}
@@ -86,7 +91,15 @@ impl CreateModal {
             more: false,
             creating: false,
             overlay: None,
+            inline: false,
         }
+    }
+
+    /// Draws the draft as a card in the page instead of a modal: the issue view's sub-issue
+    /// composer.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,6 +236,210 @@ impl CreateModal {
     pub fn values(&self) -> &Values {
         &self.values
     }
+
+    /// The properties the inline shape shows as chips whether set or not; the rest show once
+    /// set, and wait behind "…" until then.
+    const CHIPS: [Field; 3] = [Field::Priority, Field::Assignees, Field::Labels];
+
+    /// Opens the picker of the properties behind the inline shape's "…" chip.
+    fn open_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = Field::ALL
+            .into_iter()
+            .filter(|f| *f != Field::Status && !Self::CHIPS.contains(f))
+            .enumerate()
+            .map(|(ix, f)| PickerItem::new(ix.to_string(), f.label()))
+            .collect();
+        let picker = cx.new(|cx| Picker::new("Set a property…", items, cx).width(300.0));
+        cx.subscribe_in(&picker, window, |m, _, event: &PickerEvent, window, cx| match event {
+            PickerEvent::Picked(id) => {
+                let more = Field::ALL.into_iter().filter(|f| *f != Field::Status && !Self::CHIPS.contains(f));
+                match id.parse::<usize>().ok().and_then(|ix| more.into_iter().nth(ix)) {
+                    Some(field) => m.open(field, window, cx),
+                    None => m.close_overlay(window, cx),
+                }
+            }
+            PickerEvent::Dismissed => m.close_overlay(window, cx),
+            _ => {}
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.overlay = Some(Overlay::More(picker));
+        cx.notify();
+    }
+
+    /// The inline shape, as Linear's sub-issue composer: the status and title, the description,
+    /// then a row of property chips with Cancel and Create.
+    fn render_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        let (repo, status, texts, avatar) = {
+            let replica = &self.workspace.read(cx).replica;
+            let repo = self.values.repo.as_ref().and_then(|r| replica.repos.get(r)).map(|r| r.spec.name.clone());
+            let ws = replica.workspace.as_ref().map(|w| &w.spec);
+            let status = self.values.status.as_ref().and_then(|s| ws?.status(s)).map(|s| (s.category, option_color(&s.color)));
+            let texts: Vec<(Field, Option<String>)> =
+                Field::ALL.into_iter().map(|f| (f, value_text(f, &self.values, replica))).collect();
+            let avatar = self.values.assignees.first().and_then(|u| replica.users.get(u)).map(|u| {
+                (u.spec.login.clone(), u.spec.avatar_url.clone())
+            });
+            (repo, status, texts, avatar)
+        };
+        let chip = |id: ElementId, lead: Option<AnyElement>, text: Option<String>, set: bool| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border_primary)
+                .bg(theme.bg_secondary)
+                .text_size(px(12.0))
+                .text_color(if set { theme.text_primary } else { theme.text_secondary })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.selection_bg))
+                .children(lead)
+                .children(text)
+        };
+        let mut chips: Vec<AnyElement> = Vec::new();
+        chips.push(
+            chip("composer-repo".into(), Some(Icon::Entity.svg(12.0, theme.text_tertiary).into_any_element()), repo.clone().or(Some("Repository".into())), repo.is_some())
+                .on_click(cx.listener(|m, _, window, cx| m.open_repos(window, cx)))
+                .into_any_element(),
+        );
+        let mut hidden = false;
+        for (ix, (field, text)) in texts.into_iter().enumerate() {
+            if field == Field::Status {
+                continue;
+            }
+            let set = text.is_some();
+            if !Self::CHIPS.contains(&field) && !set {
+                hidden = true;
+                continue;
+            }
+            let lead = match field {
+                Field::Priority => priority_icon(self.values.priority, &theme).into_any_element(),
+                Field::Assignees => match &avatar {
+                    Some((login, url)) => Avatar::new(login.clone()).url(url.clone()).size(16.0).into_any_element(),
+                    None => Icon::Entity.svg(12.0, theme.text_tertiary).into_any_element(),
+                },
+                Field::Labels => Icon::Label.svg(12.0, theme.text_tertiary).into_any_element(),
+                Field::Estimate => Icon::Gauge.svg(12.0, theme.text_tertiary).into_any_element(),
+                Field::Cycle => Icon::Loop.svg(12.0, theme.text_tertiary).into_any_element(),
+                Field::Start => Icon::JumpToStart.svg(12.0, theme.text_tertiary).into_any_element(),
+                Field::Status | Field::Target => Icon::JumpToEnd.svg(12.0, theme.text_tertiary).into_any_element(),
+            };
+            chips.push(
+                chip(("composer-field", ix).into(), Some(lead), Some(text.unwrap_or_else(|| field.label().to_string())), set)
+                    .on_click(cx.listener(move |m, _, window, cx| m.open(field, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if hidden {
+            chips.push(
+                chip("composer-more".into(), None, Some("…".into()), false)
+                    .tooltip(|_, cx| TooltipText::build("More properties".into(), cx))
+                    .on_click(cx.listener(|m, _, window, cx| m.open_more(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        let field = |part: Part, this: &Self, cx: &mut Context<Self>| {
+            let text = match part {
+                Part::Title => &this.title,
+                Part::Body => &this.body,
+            };
+            let el = if this.part == part {
+                text.input_element(&this.focus, cx.entity().downgrade()).into_any_element()
+            } else {
+                text.element().into_any_element()
+            };
+            div()
+                .id(match part {
+                    Part::Title => "composer-title",
+                    Part::Body => "composer-body",
+                })
+                .flex_1()
+                .min_w_0()
+                .cursor_text()
+                .on_click(cx.listener(move |m, _, window, cx| {
+                    m.part = part;
+                    m.focus.focus(window, cx);
+                    cx.notify();
+                }))
+                .child(el)
+        };
+        let title = field(Part::Title, self, cx).text_size(px(15.0)).text_color(theme.text_primary);
+        let body = field(Part::Body, self, cx).text_size(px(13.0)).text_color(theme.text_secondary);
+        let status_icon = div()
+            .id("composer-status")
+            .cursor_pointer()
+            .tooltip(|_, cx| TooltipText::build("Status".into(), cx))
+            .on_click(cx.listener(|m, _, window, cx| m.open(Field::Status, window, cx)))
+            .child(status_icon(
+                status.map(|(c, _)| c),
+                status.map_or(theme.text_tertiary, |(_, c)| c),
+                16.0,
+            ));
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .text_size(px(13.0))
+                .text_color(theme.text_primary)
+                .cursor_pointer()
+                .when(primary, |b| b.border_1().border_color(theme.border_primary).bg(theme.bg_secondary))
+                .hover(|s| s.bg(theme.selection_bg))
+                .child(label)
+        };
+        let card = div()
+            .id("composer")
+            .w_full()
+            .mt(px(4.0))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border_primary)
+            .bg(theme.surface_bg())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(div().flex().flex_row().items_center().gap(px(10.0)).child(status_icon).child(title))
+            .child(div().min_h(px(20.0)).flex().child(body))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).flex_1().min_w_0().children(chips))
+                    .child(button("composer-cancel", "Cancel", false).on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))))
+                    .child(button("composer-create", "Create", true).on_click(cx.listener(|m, _, _, cx| m.create(cx)))),
+            );
+        // The pickers float over the whole window, not the card: it sits inside a scrolled page.
+        let overlay = self.render_overlay(cx).map(|o| {
+            let size = window.viewport_size();
+            deferred(anchored().position(point(px(0.0), px(0.0))).child(div().w(size.width).h(size.height).child(o)))
+                .with_priority(1)
+        });
+        div().relative().child(card).children(overlay).into_any_element()
+    }
+
+    /// The picker open over the draft, if any.
+    fn render_overlay(&self, cx: &App) -> Option<AnyElement> {
+        match &self.overlay {
+            Some(Overlay::Field(o)) => Some(o.render(cx)),
+            Some(Overlay::Repo(p) | Overlay::More(p)) => Some(Palette::new(p.clone()).into_any_element()),
+            None => None,
+        }
+    }
 }
 
 impl TextFieldHost for CreateModal {
@@ -245,7 +462,10 @@ impl Focusable for CreateModal {
 }
 
 impl Render for CreateModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.inline {
+            return self.render_inline(window, cx);
+        }
         let theme = theme(cx);
         let (repo, texts) = {
             let replica = &self.workspace.read(cx).replica;
@@ -355,11 +575,7 @@ impl Render for CreateModal {
                 .on_click(cx.listener(|m, _, _, cx| m.create(cx))),
             )
             .on_dismiss(cx.listener(|_, _, _, cx| cx.emit(Closed)));
-        let overlay = match &self.overlay {
-            Some(Overlay::Field(o)) => Some(o.render(cx)),
-            Some(Overlay::Repo(p)) => Some(Palette::new(p.clone()).into_any_element()),
-            None => None,
-        };
-        div().absolute().inset_0().child(modal).children(overlay)
+        let overlay = self.render_overlay(cx);
+        div().absolute().inset_0().child(modal).children(overlay).into_any_element()
     }
 }

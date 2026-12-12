@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use circular_client::Replica;
 use circular_types::history::{FieldEvent, FieldSource};
 use circular_types::{
-    BodyEdit, CreateIssue, IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
+    BodyEdit, IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
 };
 use gpui::{
     AnyElement, ClipboardItem, Focusable, Context, Entity, EventEmitter, FocusHandle, IntoElement,
@@ -27,6 +27,7 @@ use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
 use crate::views::common::{fill, icon_action, release_outside, label_pill, option_color, priority_icon, status_icon};
+use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::{Field, FieldOverlay, Values, open_for_issues, value_text};
 use crate::views::list::{issue_path, issue_route};
 use crate::workspace::WorkspaceState;
@@ -53,8 +54,6 @@ pub enum IssueEvent {
 enum Editing {
     Title(TextField),
     Body(BodyEditor),
-    /// A new sub-issue's title.
-    SubIssue(TextField),
 }
 
 /// The description editor's state (D23: in one place, for a richer editor to replace).
@@ -86,6 +85,8 @@ pub struct IssueView {
     home: FocusHandle,
     editing: Option<Editing>,
     edit_focus: FocusHandle,
+    /// The sub-issue composer, while open: the create draft drawn inline.
+    composer: Option<Entity<CreateModal>>,
     history: Vec<FieldEvent>,
     history_error: Option<String>,
     /// The issue's version the history was read at, to read it again after a change.
@@ -128,6 +129,7 @@ impl IssueView {
             home,
             editing: None,
             edit_focus: cx.focus_handle(),
+            composer: None,
             history: Vec::new(),
             history_error: None,
             history_at,
@@ -277,9 +279,26 @@ impl IssueView {
         self.start(Editing::Body(editor), window, cx);
     }
 
+    /// Opens the sub-issue composer, in the parent's repo.
     fn add_sub_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = TextField::new("Sub-issue title, then Enter", cx);
-        self.start(Editing::SubIssue(field), window, cx);
+        if self.composer.is_some() {
+            return;
+        }
+        let repo = self.workspace.read(cx).replica.issues.get(&self.issue).map(|i| i.spec.repo.clone());
+        let values = Values {
+            repo,
+            ..Values::default()
+        };
+        let (workspace, parent) = (self.workspace.clone(), self.issue.clone());
+        let composer = cx.new(|cx| CreateModal::new(workspace, values, Some(parent), window, cx).inline());
+        cx.subscribe_in(&composer, window, |view, _, _: &Closed, window, cx| {
+            view.composer = None;
+            view.home.focus(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.composer = Some(composer);
+        cx.notify();
     }
 
     /// Saves the description with its base (plan 05 §4.2). It closes at once and shows the new
@@ -327,29 +346,6 @@ impl IssueView {
         .detach();
     }
 
-    fn create_sub_issue(&mut self, title: String, cx: &mut Context<Self>) {
-        let w = self.workspace.read(cx);
-        let Some(head) = w.replica.issues.get(&self.issue) else {
-            return;
-        };
-        let create = CreateIssue {
-            repo: head.spec.repo.clone(),
-            title,
-            prose: String::new(),
-            patch: IssuePatch {
-                parent: Some(Some(self.issue.clone())),
-                ..Default::default()
-            },
-        };
-        let task = self.workspace.update(cx, |w, cx| w.create(create, cx));
-        cx.spawn(async move |_, cx| {
-            if let Err(Some(e)) = task.await {
-                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't create the sub-issue: {e}"), cx));
-            }
-        })
-        .detach();
-    }
-
     fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let ks = &event.keystroke;
@@ -368,17 +364,7 @@ impl IssueView {
                     );
                 }
             }
-            (Some(Editing::SubIssue(f)), "enter") => {
-                let title = f.text.trim().to_owned();
-                if title.is_empty() {
-                    self.stop(window, cx);
-                } else {
-                    f.clear();
-                    self.create_sub_issue(title, cx);
-                    cx.notify();
-                }
-            }
-            (Some(Editing::Title(_) | Editing::SubIssue(_)), "escape") => self.stop(window, cx),
+            (Some(Editing::Title(_)), "escape") => self.stop(window, cx),
             (Some(Editing::Body(_)), "enter") if primary => self.save_body(window, cx),
             (Some(Editing::Body(e)), "escape") => {
                 if e.field.text == e.base || e.discarding {
@@ -390,7 +376,7 @@ impl IssueView {
             }
             (Some(editing), _) => {
                 let field = match editing {
-                    Editing::Title(f) | Editing::SubIssue(f) => f,
+                    Editing::Title(f) => f,
                     Editing::Body(e) => {
                         e.discarding = false;
                         &mut e.field
@@ -909,21 +895,8 @@ impl IssueView {
         for (n, s) in subs.iter().enumerate() {
             col = col.child(self.issue_line(n, s, None, cx));
         }
-        if let Some(Editing::SubIssue(field)) = &self.editing {
-            col = col.child(
-                release_outside(div(), &self.edit_focus)
-                    .id("sub-issue-field")
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(theme.control_active)
-                    .track_focus(&self.edit_focus)
-                    .on_key_down(cx.listener(Self::on_edit_key))
-                    .child(field.input_element(&self.edit_focus, cx.entity().downgrade())),
-            );
+        if let Some(composer) = &self.composer {
+            col = col.child(composer.clone());
         } else {
             col = col.child(
                 add_button("add-sub-issue", "Add sub-issues", &theme)
@@ -1014,7 +987,7 @@ pub fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 impl TextFieldHost for IssueView {
     fn text_field(&mut self) -> Option<&mut TextField> {
         match self.editing.as_mut()? {
-            Editing::Title(f) | Editing::SubIssue(f) => Some(f),
+            Editing::Title(f) => Some(f),
             Editing::Body(e) => Some(&mut e.field),
         }
     }

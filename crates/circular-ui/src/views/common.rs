@@ -212,3 +212,72 @@ pub fn release_outside<E: InteractiveElement>(el: E, focus: &gpui::FocusHandle) 
         }
     })
 }
+
+/// Sub-issue progress as Linear shows it: a ring filled to `done` of `total`, and the count, in
+/// a pill.
+pub fn progress_pill(done: usize, total: usize, cx: &App) -> Div {
+    let theme = theme(cx);
+    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+    let (track, fill) = (Theme::dim(theme.text_tertiary, 0.35), theme.control_active);
+    let ring = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let radius = bounds.size.width.min(bounds.size.height) / 2.0 - px(1.5);
+            let arc = |from: f32, to: f32| {
+                let mut path = gpui::PathBuilder::stroke(px(2.0));
+                let steps = ((to - from) * 48.0).ceil().max(1.0) as usize;
+                for n in 0..=steps {
+                    let t = from + (to - from) * n as f32 / steps as f32;
+                    // From twelve o'clock, clockwise.
+                    let angle = std::f32::consts::TAU * t - std::f32::consts::FRAC_PI_2;
+                    let p = gpui::point(center.x + radius * angle.cos(), center.y + radius * angle.sin());
+                    if n == 0 {
+                        path.move_to(p);
+                    } else {
+                        path.line_to(p);
+                    }
+                }
+                path.build().ok()
+            };
+            if let Some(path) = arc(0.0, 1.0) {
+                window.paint_path(path, track);
+            }
+            if fraction > 0.0
+                && let Some(path) = arc(0.0, fraction)
+            {
+                window.paint_path(path, fill);
+            }
+        },
+    )
+    .size(px(14.0));
+    div()
+        .flex_none()
+        .h(px(22.0))
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded_full()
+        .border_1()
+        .border_color(theme.border_primary)
+        .text_size(px(12.0))
+        .text_color(theme.text_secondary)
+        .child(ring)
+        .child(format!("{done}/{total}"))
+}
+
+/// The elbow that joins a nested sub-issue to the parent above it, as Linear draws it.
+pub fn elbow(cx: &App) -> Div {
+    let theme = theme(cx);
+    div()
+        .flex_none()
+        .w(px(10.0))
+        .h(px(12.0))
+        .mb(px(10.0))
+        .border_l_1()
+        .border_b_1()
+        .rounded_bl(px(4.0))
+        .border_color(theme.border_primary)
+}
