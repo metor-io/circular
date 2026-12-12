@@ -76,6 +76,12 @@ test clock, so timers fire), and use `platform`'s in-memory history and storage 
   Ranges: 1xxx validation, 2xxx auth, 3xxx server and database, 4xxx GitHub and sync, 50xx
   client, 51xx–52xx CLI and config. Never renumber, remove or reuse a code. Messages are
   lowercase with no trailing period.
+- **GUI shapes are metor's (D102).** Rounded rectangles only, never circles or pill-shaped
+  (`rounded_full`) ends, including chips, buttons, badges, avatars and swatches. Use
+  metor-gpui's sizes: `CONTROL_HEIGHT` (28) for buttons, `CONTROL_HEIGHT - 4.0` for chips,
+  `CONTROL_RADIUS` (4) for controls, `PILL_RADIUS` (3) for pills and 6 for cards and popups.
+  Colors come from the theme. Circles drawn as data, such as the sub-issue progress ring,
+  are the exception.
 - **Wire stability:** `crates/circular-types/tests/wire.rs` pins every kind's JSON. If one
   changes unexpectedly, something broke.
 

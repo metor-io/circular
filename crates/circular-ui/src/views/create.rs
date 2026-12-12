@@ -7,7 +7,7 @@ use gpui::{
     prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, DialogButton, Icon, Modal, StateTone, TextField, TextFieldHost, Toasts, TooltipText,
+    Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, DialogButton, Icon, Modal, StateTone, TextField, TextFieldHost, Toasts, TooltipText,
     primary_modifier, theme,
 };
 
@@ -272,13 +272,13 @@ impl CreateModal {
         let chip = |id: ElementId, lead: Option<AnyElement>, text: Option<String>, set: bool| {
             div()
                 .id(id)
-                .h(px(26.0))
-                .px(px(10.0))
+                .h(px(CONTROL_HEIGHT - 4.0))
+                .px(px(8.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded_full()
+                .rounded(px(CONTROL_RADIUS))
                 .border_1()
                 .border_color(theme.border_primary)
                 .bg(theme.bg_secondary)
@@ -371,11 +371,11 @@ impl CreateModal {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
-                .h(px(28.0))
+                .h(px(CONTROL_HEIGHT))
                 .px(px(12.0))
                 .flex()
                 .items_center()
-                .rounded_full()
+                .rounded(px(CONTROL_RADIUS))
                 .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .cursor_pointer()

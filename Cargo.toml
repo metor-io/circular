@@ -71,7 +71,7 @@ gpui_platform = { git = "https://github.com/metor-io/gpui", rev = "2f9c11f7b72be
 circular-ui = { path = "crates/circular-ui" }
 # metor-gpui from metor-io/metor, pinned by rev on the widgets branch (D98,
 # `sphw/circular-widgets`). To work on both at once, point this at a local checkout with `path`.
-metor-gpui = { git = "https://github.com/metor-io/metor", rev = "617a9496cc11f558b68d1842bfa840c7f0931de5" }
+metor-gpui = { git = "https://github.com/metor-io/metor", rev = "b54a06762d060417727744b7013188d0c47ea7af" }
 
 # The web GUI bundle (`just web`): small over fast.
 [profile.wasm-release]

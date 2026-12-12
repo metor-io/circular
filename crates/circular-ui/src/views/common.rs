@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use gpui::{App, ElementId, InteractiveElement, SharedString, Stateful, Window};
 use metor_gpui::button::{icon_button, pressable};
-use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, row::accent_pill, theme};
+use metor_gpui::row::{PILL_RADIUS, accent_pill};
+use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, theme};
 
 /// A Project option color, by GitHub's name, as a color.
 pub fn option_color(name: &str) -> Hsla {
@@ -259,7 +260,7 @@ pub fn progress_pill(done: usize, total: usize, cx: &App) -> Div {
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded_full()
+        .rounded(px(PILL_RADIUS))
         .border_1()
         .border_color(theme.border_primary)
         .text_size(px(12.0))
