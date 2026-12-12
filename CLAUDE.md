@@ -90,6 +90,30 @@ test clock, so timers fire), and use `platform`'s in-memory history and storage 
 - **Wire stability:** `crates/circular-types/tests/wire.rs` pins every kind's JSON. If one
   changes unexpectedly, something broke.
 
+## GUI design rules
+
+Learned from browser passes on plan 07. They bind all GUI work, with the shape and type rules
+above.
+
+- **Edit in place, as Linear.** A title or description edits where it is shown. There is no
+  box or hint line, and the size, line height, wrapping and placeholder text match what is
+  shown. Entering or leaving an editor must not move anything on the page.
+- **Leaving an editor keeps what was typed.** A click elsewhere, Escape or ⌘Enter saves. Enter
+  starts a new line in prose and saves a one-line field. There are no discard prompts.
+- **A caret only while focused.** Idle fields draw with `TextField::static_element`.
+- **Every menu is metor's `Inspector`.** One opened by a click is anchored at the click, and
+  one opened by a key is centered. It closes, fading, where it was.
+- **Writes show at once (D103).** Nothing waits on GitHub before it appears.
+- **Fit to content, not fixed widths.** A column is as wide as its widest entry, with no dead
+  gaps. Group headers span the row. Hierarchy shows as Linear's: a nested row is indented
+  whole, with its connector.
+- **Check alignment by measuring.** Centered text and badges must look centered. Measure a
+  screenshot rather than trusting the layout code.
+- **Share widgets with metor-ci.** Use metor-gpui's widgets and style them as metor-ci does,
+  like the `selector`'s track and knob. Fix a shared widget in metor-gpui (the
+  `sphw/circular-widgets` branch), not with a local workaround, and keep that branch a
+  superset of the metor-gpui rev metor-ci pins.
+
 ## Storage rules
 
 - Everything is an object in one `objects` table (D53, D59), keyed by GitHub node id for mirrored
