@@ -14,17 +14,20 @@ pub enum Scope {
     Global,
     /// The issue list.
     List,
+    /// The board (plan 08 §10.1).
+    Board,
     /// The peek or the issue page.
     Issue,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 3] = [Self::Global, Self::List, Self::Issue];
+    pub const ALL: [Scope; 4] = [Self::Global, Self::List, Self::Board, Self::Issue];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Global => "Anywhere",
             Self::List => "Issue list",
+            Self::Board => "Board",
             Self::Issue => "Issue",
         }
     }
@@ -42,6 +45,14 @@ pub enum Action {
     GoTo,
     Next,
     Previous,
+    /// The neighbouring column on the board.
+    Left,
+    Right,
+    /// Moves the focused card past its neighbour, or to the neighbouring column.
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
     Mark,
     MarkRange,
     MarkAll,
@@ -60,6 +71,8 @@ pub enum Mod {
     Shift,
     /// ⌘ on macOS, Ctrl elsewhere.
     Primary,
+    /// ⌥ on macOS, Alt elsewhere.
+    Alt,
 }
 
 /// One key binding.
@@ -94,6 +107,7 @@ impl Binding {
             Mod::None => !primary && !m.alt && (!m.shift || shifted_char),
             Mod::Shift => m.shift && !primary && !m.alt,
             Mod::Primary => primary && !m.alt && !m.shift,
+            Mod::Alt => m.alt && !primary && !m.shift,
         };
         mods_ok && self.keys.contains(&ks.key.as_str())
     }
@@ -104,6 +118,8 @@ impl Binding {
         let key = |k: &str| match k {
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
             "enter" => "Enter".to_string(),
             "escape" => "Esc".to_string(),
             "space" => "Space".to_string(),
@@ -114,14 +130,15 @@ impl Binding {
             Mod::None => "",
             Mod::Shift => "⇧",
             Mod::Primary => primary,
+            Mod::Alt => if cfg!(target_os = "macos") { "⌥" } else { "Alt+" },
         };
         keys.iter().map(|k| format!("{prefix}{k}")).collect::<Vec<_>>().join(" / ")
     }
 }
 
 use Action as A;
-use Mod::{None as N, Primary as P, Shift as S};
-use Scope::{Global as G, Issue as I, List as L};
+use Mod::{Alt as O, None as N, Primary as P, Shift as S};
+use Scope::{Board as B, Global as G, Issue as I, List as L};
 
 /// Every binding, in the order the sheet lists them.
 pub const BINDINGS: &[Binding] = &[
@@ -147,6 +164,30 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["c"], S, L, "Cycle", A::Edit(Field::Cycle)),
     Binding::new(&["d"], S, L, "Target date", A::Edit(Field::Target)),
     Binding::new(&["s"], S, L, "Start date", A::Edit(Field::Start)),
+    Binding::new(&["/"], N, B, "Filter or search", A::FocusQuery),
+    Binding::new(&["j", "down"], N, B, "Next card", A::Next),
+    Binding::new(&["k", "up"], N, B, "Previous card", A::Previous),
+    Binding::new(&["left"], N, B, "Column to the left", A::Left),
+    Binding::new(&["right"], N, B, "Column to the right", A::Right),
+    Binding::new(&["up"], O, B, "Move the card up", A::MoveUp),
+    Binding::new(&["down"], O, B, "Move the card down", A::MoveDown),
+    Binding::new(&["left"], O, B, "Move the card left", A::MoveLeft),
+    Binding::new(&["right"], O, B, "Move the card right", A::MoveRight),
+    Binding::new(&["x"], N, B, "Select", A::Mark),
+    Binding::new(&["x"], S, B, "Select a range", A::MarkRange),
+    Binding::new(&["a"], P, B, "Select all", A::MarkAll),
+    Binding::new(&["escape"], N, B, "Clear the selection", A::ClearMarks),
+    Binding::new(&["space"], N, B, "Peek", A::Peek),
+    Binding::new(&["enter"], N, B, "Open", A::Open),
+    Binding::new(&["c"], N, B, "Create in this column", A::Create),
+    Binding::new(&["s"], N, B, "Status", A::Edit(Field::Status)),
+    Binding::new(&["p"], N, B, "Priority", A::Edit(Field::Priority)),
+    Binding::new(&["a"], N, B, "Assignees", A::Edit(Field::Assignees)),
+    Binding::new(&["l"], N, B, "Labels", A::Edit(Field::Labels)),
+    Binding::new(&["e"], N, B, "Estimate", A::Edit(Field::Estimate)),
+    Binding::new(&["c"], S, B, "Cycle", A::Edit(Field::Cycle)),
+    Binding::new(&["d"], S, B, "Target date", A::Edit(Field::Target)),
+    Binding::new(&["s"], S, B, "Start date", A::Edit(Field::Start)),
     Binding::new(&["e"], N, I, "Edit the description", A::EditDescription),
     Binding::new(&["s"], N, I, "Status", A::Edit(Field::Status)),
     Binding::new(&["p"], N, I, "Priority", A::Edit(Field::Priority)),
@@ -185,6 +226,9 @@ mod tests {
         assert_eq!(action(Scope::List, &ks("e")), Some(Action::Edit(Field::Estimate)));
         assert_eq!(action(Scope::Global, &ks("shift-?")), Some(Action::Shortcuts));
         assert_eq!(action(Scope::Global, &ks("alt-c")), None);
+        assert_eq!(action(Scope::Board, &ks("alt-down")), Some(Action::MoveDown));
+        assert_eq!(action(Scope::Board, &ks("down")), Some(Action::Next));
+        assert_eq!(action(Scope::Board, &ks("right")), Some(Action::Right));
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

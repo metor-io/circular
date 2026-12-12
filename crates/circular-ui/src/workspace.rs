@@ -217,6 +217,58 @@ impl WorkspaceState {
         })
     }
 
+    /// Writes a drop's patches (plan 08 §8.5). All of them show at once; they are sent one at a
+    /// time, in order, since each card is placed after the one before it. When one fails, it
+    /// and every later one are rolled back, and earlier ones stay.
+    pub fn move_cards(&mut self, moves: Vec<(IssueId, IssuePatch)>, cx: &mut Context<Self>) {
+        let applied: Vec<(PendingId, IssueId, IssuePatch)> = moves
+            .into_iter()
+            .filter_map(|(issue, patch)| {
+                let id = self.pending.apply(&self.replica, &issue, patch.clone())?;
+                Some((id, issue, patch))
+            })
+            .collect();
+        if applied.is_empty() {
+            return;
+        }
+        cx.notify();
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |this, cx| {
+            for (n, (pending, issue, patch)) in applied.iter().enumerate() {
+                let result = client.edit_issue(&ws, issue, patch).await;
+                if let Err(e) = &result
+                    && cx.update(|cx| Session::expire(e, cx))
+                {
+                    return;
+                }
+                let failed = result.as_ref().err().map(ToString::to_string);
+                let _ = this.update(cx, |w, cx| {
+                    w.pending.resolve(*pending, result.as_ref());
+                    if let Some(e) = &failed {
+                        for (later, ..) in &applied[n + 1..] {
+                            w.pending.discard(*later);
+                        }
+                        let key = w.key_of(issue).unwrap_or_else(|| "the card".into());
+                        Toasts::push(StateTone::Failure, format!("Couldn't move {key}: {e}"), cx);
+                    }
+                    w.pending.settle(&w.replica);
+                    cx.notify();
+                });
+                if failed.is_some() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// An issue's key as people write it, `repo#123`.
+    pub fn key_of(&self, issue: &IssueId) -> Option<String> {
+        let head = self.replica.issues.get(issue)?;
+        let repo = self.replica.repos.get(&head.spec.repo)?;
+        Some(format!("{}#{}", repo.spec.name, head.spec.number))
+    }
+
     /// Reads `issue`'s description, and its field history, for a view that shows them. The
     /// description stays in the replica, kept current by the watch, until [`forget`](Self::forget).
     pub fn load_issue(

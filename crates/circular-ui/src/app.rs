@@ -695,6 +695,14 @@ impl Root {
         let nodes = vec![
             go("i", "Issues", Route::issues(slug.clone())),
             go(
+                "b",
+                "Board",
+                Route::Board {
+                    ws: slug.clone(),
+                    q: String::new(),
+                },
+            ),
+            go(
                 "m",
                 "My issues",
                 Route::MyIssues {
