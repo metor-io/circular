@@ -4703,10 +4703,11 @@ dependencies = [
 [[package]]
 name = "metor-gpui"
 version = "0.14.2"
-source = "git+https://github.com/metor-io/metor?rev=9312c6afe0741643add2900b49275a2262241fec#9312c6afe0741643add2900b49275a2262241fec"
+source = "git+https://github.com/metor-io/metor?rev=ff546fd1778fa051ab4bd87989cb0f79fb8706aa#ff546fd1778fa051ab4bd87989cb0f79fb8706aa"
 dependencies = [
  "gpui",
  "jiff",
+ "nucleo-matcher",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -4976,6 +4977,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nucleo-matcher"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf33f538733d1a5a3494b836ba913207f14d9d4a1d3cd67030c5061bdd2cac85"
+dependencies = [
+ "memchr",
+ "unicode-segmentation",
 ]
 
 [[package]]

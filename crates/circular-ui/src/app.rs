@@ -1,6 +1,8 @@
 //! The root view (plan 07 §4): sign-in, the frame of sidebar, banner and page, navigation and
 //! the workspace the route names.
 
+use std::sync::Arc;
+
 use futures_util::StreamExt;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
@@ -9,8 +11,8 @@ use gpui::{
 };
 use metor_gpui::chord::{ChordNode, Transient};
 use metor_gpui::{
-    Banner, Leading, Palette, Picker, PickerEvent, PickerItem, SIDE_RAIL_WIDTH, StateTone, Toasts,
-    font_family, theme,
+    Banner, Inspector, InspectorMode, Leading, Picker, PickerEvent, PickerItem,
+    SIDE_RAIL_WIDTH, StateTone, Toasts, font_family, theme,
 };
 
 use crate::platform;
@@ -112,7 +114,7 @@ pub struct Root {
     /// The account, workspace settings or setup page, while the route is one.
     form_page: Option<FormPage>,
     /// The ⌘K palette, while open.
-    palette: Option<Entity<Picker>>,
+    palette: Option<Entity<Inspector>>,
     /// The `G` chord, while open.
     chord: Option<Entity<Transient>>,
     /// Whether the `?` sheet is open.
@@ -611,54 +613,40 @@ impl Root {
         }
     }
 
-    /// Opens the ⌘K palette.
+    /// Opens the ⌘K palette: metor-gpui's inspector, metor-panel's palette (D104).
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = Session::get(cx);
         let has_target = self.peek.is_some()
             || self.issue.is_some()
             || self.list.as_ref().is_some_and(|l| !l.read(cx).targets().is_empty());
-        let replica = self.workspace.as_ref().map(|w| &w.read(cx).replica);
-        let items = palette::items(&palette::Context {
-            slug: self.route.workspace(),
-            replica,
-            session,
-            has_target,
-            has_issue: self.peek.is_some() || self.issue.is_some(),
+        let root = cx.weak_entity();
+        let run: palette::Run = Arc::new(move |command, window, cx| {
+            root.update(cx, |root, cx| root.run(command, window, cx)).ok();
         });
-        let picker = cx.new(|cx| Picker::new("Type a command or search issues…", items, cx).width(560.0));
-        cx.subscribe_in(&picker, window, |root, picker, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Picked(id) => {
-                root.close_palette(window, cx);
-                if let Some(command) = Command::parse(id) {
-                    root.run(command, window, cx);
-                }
-            }
-            PickerEvent::Dismissed => root.close_palette(window, cx),
-            PickerEvent::QueryChanged(query) => {
-                let Some(workspace) = &root.workspace else {
-                    return;
-                };
-                let jump = palette::jump(query, &workspace.read(cx).replica);
-                picker.update(cx, |p, cx| {
-                    let mut items: Vec<PickerItem> =
-                        p.items().iter().filter(|i| !i.id.starts_with("jump:")).cloned().collect();
-                    if let Some(jump) = jump {
-                        items.insert(0, jump);
-                    }
-                    p.set_items(items, cx);
-                });
-            }
-            PickerEvent::Toggled { .. } => {}
+        let rows = palette::rows(
+            &palette::Context {
+                slug: self.route.workspace(),
+                workspace: self.workspace.as_ref(),
+                session: Session::get(cx),
+                has_target,
+                has_issue: self.peek.is_some() || self.issue.is_some(),
+            },
+            &run,
+            cx,
+        );
+        let focus = self.focus.clone();
+        let inspector = cx.new(|cx| {
+            let mut inspector = Inspector::new(rows, InspectorMode::Centered, cx);
+            inspector.set_parent_focus(focus);
+            inspector
+        });
+        // Closed comes after the fade, so the palette fades out before it goes.
+        cx.subscribe(&inspector, |root, _, _: &metor_gpui::motion::Closed, cx| {
+            root.palette = None;
+            cx.notify();
         })
         .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.palette = Some(picker);
-        cx.notify();
-    }
-
-    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
-        self.focus.focus(window, cx);
+        inspector.focus_handle(cx).focus(window, cx);
+        self.palette = Some(inspector);
         cx.notify();
     }
 
@@ -757,7 +745,7 @@ impl Root {
     }
 
     /// The palette, while open.
-    pub fn palette(&self) -> Option<&Entity<Picker>> {
+    pub fn palette(&self) -> Option<&Entity<Inspector>> {
         self.palette.as_ref()
     }
 
@@ -926,7 +914,7 @@ impl Render for Root {
         )
         .when_some(self.peek.clone(), |root, peek| root.child(peek_popup(peek, cx)))
         .children(self.create.clone())
-        .children(self.palette.clone().map(Palette::new))
+        .children(self.palette.clone())
         .children(self.chord.clone())
         .when(self.sheet, |root| root.child(views::shortcuts(cx)))
         .children(Toasts::render(window, cx))

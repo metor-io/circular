@@ -1,17 +1,25 @@
-//! The ⌘K palette's commands (plan 07 §7).
+//! The ⌘K palette's commands (plan 07 §7, D104).
 //!
-//! Items carry their command in their id, which [`Command::parse`] reads back when one is
-//! picked. Typing filters them all, the replica's issue titles included; text that names an
-//! issue as `repo#123` offers a jump to it.
+//! The palette is metor-gpui's [`Inspector`](metor_gpui::Inspector), metor-panel's command
+//! palette. Each command is a [`CommandRow`] under a section header. Typing filters them all,
+//! the replica's issue titles included; text that names an issue as `repo#123` shows a jump to
+//! it in their place.
+
+use std::sync::Arc;
 
 use circular_client::Replica;
 use circular_types::{IssueId, Slug};
-use metor_gpui::PickerItem;
+use gpui::{AnyElement, App, Entity, Window};
+use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
 
 use crate::route::{IssuesView, MyTab, Route, SettingsTab};
 use crate::session::Session;
 use crate::views::fields::Field;
 use crate::views::list::issue_path;
+use crate::workspace::WorkspaceState;
+
+/// What the search field shows before anything is typed.
+const PLACEHOLDER: &str = "Type a command or search issues…";
 
 /// What a palette item does.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,39 +33,13 @@ pub enum Command {
     Issue(IssueId),
 }
 
-impl Command {
-    /// The id an item for this command carries.
-    fn id(&self) -> String {
-        match self {
-            Self::Edit(f) => format!("edit:{}", Field::ALL.iter().position(|x| x == f).unwrap_or(0)),
-            Self::EditDescription => "description".into(),
-            Self::Create => "create".into(),
-            Self::Shortcuts => "shortcuts".into(),
-            Self::Go(route) => format!("go:{route}"),
-            Self::Issue(id) => format!("issue:{id}"),
-        }
-    }
-
-    /// The command an item's id names. Jumps carry a `jump:` prefix so their ids differ from
-    /// the same issue's item.
-    pub fn parse(id: &str) -> Option<Self> {
-        let (kind, rest) = id.split_once(':').unwrap_or((id, ""));
-        Some(match kind {
-            "edit" => Self::Edit(*Field::ALL.get(rest.parse::<usize>().ok()?)?),
-            "description" => Self::EditDescription,
-            "create" => Self::Create,
-            "shortcuts" => Self::Shortcuts,
-            "go" => Self::Go(Route::from(rest)),
-            "issue" | "jump" => Self::Issue(IssueId::from(rest.to_owned())),
-            _ => return None,
-        })
-    }
-}
+/// Runs a picked command. The palette has closed by the time it runs.
+pub type Run = Arc<dyn Fn(Command, &mut Window, &mut App)>;
 
 /// What the palette knows about where it was opened.
 pub struct Context<'a> {
     pub slug: Option<&'a Slug>,
-    pub replica: Option<&'a Replica>,
+    pub workspace: Option<&'a Entity<WorkspaceState>>,
     pub session: &'a Session,
     /// Whether there is a selection or an open issue for the property commands.
     pub has_target: bool,
@@ -65,70 +47,135 @@ pub struct Context<'a> {
     pub has_issue: bool,
 }
 
-/// The palette's items: actions on the selection, navigation, workspaces, create, then the
-/// replica's issues.
-pub fn items(c: &Context) -> Vec<PickerItem> {
-    let mut items = Vec::new();
-    let item = |cmd: Command, label: &str, section: &str| PickerItem::new(cmd.id(), label.to_string()).section(section.to_string());
+/// The palette's rows: actions on the selection, navigation, workspaces, create, then the
+/// replica's issues, each group under its header.
+pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let mut sections: Vec<(&str, Vec<CommandRow>)> = Vec::new();
+    let mut add = |section: &'static str, row: CommandRow| match sections.last_mut() {
+        Some((name, rows)) if *name == section => rows.push(row),
+        _ => sections.push((section, vec![row])),
+    };
+    let item = |cmd: Command, label: String| command(label, cmd, run);
     if c.has_target {
         for f in Field::ALL {
-            items.push(item(Command::Edit(f), &format!("Change {}…", f.label().to_lowercase()), "Selection"));
+            add("Selection", item(Command::Edit(f), format!("Change {}…", f.label().to_lowercase())));
         }
     }
     if c.has_issue {
-        items.push(item(Command::EditDescription, "Edit the description", "Selection"));
+        add("Selection", item(Command::EditDescription, "Edit the description".into()));
     }
     if let Some(slug) = c.slug {
-        items.push(item(Command::Create, "Create an issue", "Create"));
+        add("Create", item(Command::Create, "Create an issue".into()));
         for view in IssuesView::ALL {
             let route = Route::Issues {
                 ws: slug.clone(),
                 view,
                 q: String::new(),
             };
-            items.push(item(Command::Go(route), &format!("Go to issues: {}", view.label()), "Navigate"));
+            add("Navigate", item(Command::Go(route), format!("Go to issues: {}", view.label())));
         }
         let mine = Route::MyIssues {
             ws: slug.clone(),
             tab: MyTab::Assigned,
         };
-        items.push(item(Command::Go(mine), "Go to my issues", "Navigate"));
+        add("Navigate", item(Command::Go(mine), "Go to my issues".into()));
         let settings = Route::WorkspaceSettings {
             ws: slug.clone(),
             tab: SettingsTab::General,
         };
-        items.push(item(Command::Go(settings), "Go to workspace settings", "Navigate"));
+        add("Navigate", item(Command::Go(settings), "Go to workspace settings".into()));
     }
-    items.push(item(Command::Go(Route::Account), "Go to account settings", "Navigate"));
-    items.push(item(Command::Shortcuts, "Keyboard shortcuts", "Help"));
+    add("Navigate", item(Command::Go(Route::Account), "Go to account settings".into()));
+    add("Help", item(Command::Shortcuts, "Keyboard shortcuts".into()));
     if let Some(me) = &c.session.me {
         for w in &me.workspaces {
-            if Some(&w.slug) == c.slug {
-                continue;
+            if Some(&w.slug) != c.slug {
+                add("Workspaces", item(Command::Go(Route::issues(w.slug.clone())), format!("Switch to {}", w.name)));
             }
-            items.push(item(Command::Go(Route::issues(w.slug.clone())), &format!("Switch to {}", w.name), "Workspaces"));
         }
     }
-    if let Some(replica) = c.replica {
-        let mut issues: Vec<PickerItem> = replica
+    if let Some(workspace) = c.workspace {
+        let replica = &workspace.read(cx).replica;
+        let mut issues: Vec<(String, IssueId, String)> = replica
             .issues
             .values()
             .filter_map(|i| {
                 let path = issue_path(replica, &i.id)?;
-                Some(
-                    item(Command::Issue(i.id.clone()), &i.spec.title, "Issues")
-                        .hint(format!("{}#{}", path.repo, path.number)),
-                )
+                Some((format!("{}#{}", path.repo, path.number), i.id.clone(), i.spec.title.clone()))
             })
             .collect();
-        issues.sort_by(|a, b| a.hint.cmp(&b.hint));
-        items.extend(issues);
+        issues.sort();
+        for (key, id, title) in issues {
+            add("Issues", item(Command::Issue(id), title).with_tag(key));
+        }
     }
-    items
+    let workspace = c.workspace.cloned();
+    sections
+        .into_iter()
+        .flat_map(|(name, rows)| {
+            let header = Section {
+                header: HeaderRow::new(name),
+                jump: workspace.clone().map(|w| (w, run.clone())),
+            };
+            std::iter::once(Box::new(header) as Box<dyn InspectorRow>)
+                .chain(rows.into_iter().map(|r| Box::new(r) as Box<dyn InspectorRow>))
+        })
+        .collect()
 }
 
-/// A jump to the issue `query` names as `repo#123` or `owner/repo#123`, if the replica holds it.
-pub fn jump(query: &str, replica: &Replica) -> Option<PickerItem> {
+/// A row that closes the palette and then runs `cmd`. The run waits a frame, so the palette's
+/// dismissal hands focus back to the root before the command takes it.
+#[expect(clippy::arc_with_non_send_sync, reason = "CommandRow takes an Arc, on gpui's one thread")]
+fn command(label: String, cmd: Command, run: &Run) -> CommandRow {
+    let run = run.clone();
+    CommandRow::new(
+        label,
+        Arc::new(move |window: &mut Window, cx: &mut App| {
+            let (cmd, run) = (cmd.clone(), run.clone());
+            window.defer(cx, move |window, cx| run(cmd, window, cx));
+        }),
+    )
+}
+
+/// A section header that also sets the search's placeholder and, given the workspace, offers
+/// the jump to an issue the query names.
+struct Section {
+    header: HeaderRow,
+    jump: Option<(Entity<WorkspaceState>, Run)>,
+}
+
+impl InspectorRow for Section {
+    fn label(&self) -> &str {
+        self.header.label()
+    }
+
+    fn is_header(&self) -> bool {
+        true
+    }
+
+    fn query_placeholder(&self) -> Option<&str> {
+        Some(PLACEHOLDER)
+    }
+
+    fn render_row(&self, row_ix: usize, selected: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+        self.header.render_row(row_ix, selected, window, cx)
+    }
+
+    fn activate(&mut self, _window: &mut Window, _cx: &mut App) -> RowAction {
+        RowAction::Handled
+    }
+
+    fn query_rows(&self, query: &str, _cursor: usize, cx: &mut App) -> Option<Vec<Box<dyn InspectorRow>>> {
+        let (workspace, run) = self.jump.as_ref()?;
+        let (id, title) = jump(query, &workspace.read(cx).replica)?;
+        let row = command(format!("{} {title}", query.trim()), Command::Issue(id), run);
+        Some(vec![Box::new(HeaderRow::new("Jump")), Box::new(row)])
+    }
+}
+
+/// The issue `query` names as `repo#123` or `owner/repo#123`, if the replica holds it, with its
+/// title.
+pub fn jump(query: &str, replica: &Replica) -> Option<(IssueId, String)> {
     let (repo, number) = query.trim().split_once('#')?;
     let number: u64 = number.parse().ok()?;
     let (owner, repo) = match repo.split_once('/') {
@@ -142,9 +189,5 @@ pub fn jump(query: &str, replica: &Replica) -> Option<PickerItem> {
                     && owner.is_none_or(|o| r.spec.owner.eq_ignore_ascii_case(o))
             })
     })?;
-    Some(
-        PickerItem::new(format!("jump:{}", issue.id), format!("{query} {}", issue.spec.title))
-            .section("Jump"),
-    )
+    Some((issue.id.clone(), issue.spec.title.clone()))
 }
-

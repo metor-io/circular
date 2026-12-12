@@ -768,3 +768,15 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
   - A description save closes the editor at once. A 409 with `details.prose` reopens it
     with your text, GitHub's as the base and beside it, and a toast. If the view has closed
     by then, only the toast is left.
+- **The ⌘K palette is metor-panel's (D104).** metor-gpui's `Inspector` (metor `ff546fd1`) is
+  the panel's inspector, moved out of metor-panel.
+  - `views::palette::rows` builds a `HeaderRow` per section and a `CommandRow` per command.
+    An issue row carries its `repo#N` as a tag.
+  - Each section header is a provider row (`InspectorRow::query_rows`). When the query names
+    an issue (`repo#123`), the header replaces the list with the jump to it. Each header also
+    sets the search's placeholder.
+  - A command runs a frame after the palette closes, so the inspector's hand-back of focus
+    to the root happens first.
+  - The property pickers, the repo picker and the workspace switcher still use `Picker` in
+    its palette mode. They need checked rows, multi-select, avatars and the date picker,
+    which the inspector's rows don't have yet.
