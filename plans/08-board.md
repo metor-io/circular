@@ -164,7 +164,7 @@ virtualized layout, and no multi-line clamp.
 
 | Widget | What it is |
 | --- | --- |
-| `board::Board<D: BoardDelegate>` | A kanban layout. Fixed-width columns with sticky headers, scrolled horizontally; optional lanes, each a header band over its cells. Cards have one height, given by the delegate, so only cards in view are built: per column with no lanes (each column scrolls on its own, as Linear's), and per visible cell range with lanes (the board scrolls as one). Folded columns draw as 36px rails. Cards drag singly or as the marked set, with a preview (the card, plus a count when several). While dragging it computes the drop slot from the pointer, draws a 2px insertion line, tints the target cell, and asks the delegate `can_drop`. It emits `Drop { cards, lane, column, slot }`, `Click` and `ContextMenu`. A per-cell prefix of known height holds the quick-create composer. `reveal(lane, column, ix)` scrolls a card into view. |
+| `board::Board<D: BoardDelegate>` | A kanban layout. Fixed-width columns with sticky headers, scrolled horizontally; optional lanes, each a header band over its cells. Cards have one height, given by the delegate, so only cards in view are built: per column with no lanes (each column scrolls on its own, as Linear's), and per visible cell range with lanes (the board scrolls as one). Folded columns draw as 36px rails. Cards drag singly or as the marked set, with a preview (the card, plus a count when several). While dragging it lifts the dragged cards out of their cells, which close up, computes the drop slot from the pointer, opens a gap there with the cards sliding aside, tints the target cell, and asks the delegate `can_drop`. It emits `Drop { cards, lane, column, slot }`, `Click` and `ContextMenu`. A per-cell prefix of known height holds the quick-create composer. `reveal(lane, column, ix)` scrolls a card into view. |
 | `drag::EdgeScroll` | Scrolls a `ScrollHandle` or `UniformListScrollHandle` while a drag holds the pointer within 48px of an edge, faster nearer the edge, driven by `request_animation_frame`. `Board` uses it on both axes; `Table` and `List` can adopt it. |
 | `ClampedText` | Text wrapped to at most n lines, the last ending in an ellipsis. gpui at the pinned rev has `text_ellipsis` for one line only. |
 
@@ -258,7 +258,8 @@ metor's (D102, CLAUDE.md): rounded rectangles only.
   - *focused, after keys moved it* (the list's `lit` rule): the border in `control_active`.
   - *marked:* a `selection_bg` fill and a check box in the key row's place. While any card is
     marked, every card shows its check box, as list rows do.
-  - *dragged:* the source cards stay in place at 40% opacity, so nothing reflows mid-drag.
+  - *dragged:* the source cards lift out and their cells close up; the target cell opens a
+    gap at the drop slot, its cards sliding 150ms aside (gap-fill 10).
   - *draft* (D103): the key reads `repo#…` in `text_tertiary`; it can't be dragged, marked
     or peeked.
 - **No status tint.** The list's card style tints by status. On the board the column already
@@ -355,7 +356,7 @@ hides keep their order relative to everything but `D`.
 
 **Refused drops:** a cross-lane drop between repo lanes; a parent lane whose parent is one of
 `D`, or a descendant of one (a cycle, D49); a draft. `can_drop` answers false, so the
-`Board` draws no insertion line and the cursor shows `OperationNotAllowed`.
+`Board` opens no gap and the cursor shows `OperationNotAllowed`.
 
 ### 8.3 Nested cards
 
@@ -540,8 +541,10 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
    these.
 8. **`C` on the board opens the column's composer.** ⌘K "Create issue" still opens the modal.
 9. **A drop on a folded column or an empty cell writes no position.**
-10. **The drag sources stay in place, dimmed,** rather than collapsing, so nothing reflows
-    under the pointer.
+10. **Cards make room for a drag,** as Linear's do (the user's call, replacing an insertion
+    line over dimmed sources): the sources lift out and close up, the target opens a gap,
+    and cards slide 150ms to their places. Slots are read against the closed-up stack, so the
+    gap doesn't move under a still pointer.
 11. **Assignee lanes use the first assignee,** as the list's assignee groups do.
 
 ## 15. Tests
@@ -674,3 +677,14 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
   the No status column the draft starts in the first unstarted status, as the modal does.
   `db_ui_board_moves_and_keys` covers C, Enter, the issue landing on top in Todo, and
   Escape.
+
+- **Dragging on the web (2026-12-12).**
+  - **metor-gpui `8cdd5840`:** gpui draws a drag preview as its own root, so it inherited no
+    font and fell back to `.SystemUIFont`, which the web lacks. Resolving it panicked
+    mid-frame, and since wasm can't unwind, gpui's borrow stayed held and every later input
+    failed. The card preview and the table's drag chip now set `font_family`.
+    `db_ui_board_mouse_drag` drives a real mouse drag (it can't catch the font, which exists
+    natively).
+  - **metor-gpui `6501755c`:** cards make room for a drag (gap-fill 10). Each card's slide is
+    keyed by card and cell and kept for the cards drawn last frame only; a card new to its
+    cell, such as one just dropped, appears at its place at once.
