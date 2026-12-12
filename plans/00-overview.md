@@ -154,6 +154,17 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D85 | Streams | **One WebSocket per workspace** (`/workspaces/{ws}/watch`). Switching workspaces swaps the socket. Losing membership closes the stream with CIR-2003. |
 | D86 | Event retention | **7 days.** Older `events` rows are pruned; D44's `field_events` stay forever. A resume from before the oldest kept event gets a `resync` message, and the client reloads the snapshot. |
 
+### Plan 05 round: writes
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D87 | Write API | **REST with one typed `IssuePatch`.** `PATCH …/issues/{id}` edits one issue, `PATCH …/issues` with `{ids, patch}` edits many, `POST …/issues` creates, and comments nest under the issue. Fields on the issue and on its Project item look the same to the client. The same type drives the inline write, the queued job, the client's optimistic apply and undo. |
+| D88 | Execution | **Inline single, queue bulk.** A request for one issue runs inline: re-read from GitHub, write, answer with the result or an error, so the client can roll back. Bulk edits and every system write (status sync, reassertion, auto-add, field creation, later schedule pushes) are durable jobs (D45). |
+| D89 | Body edits | **Refuse if changed.** A prose edit carries the prose it was based on. If GitHub's prose differs at write time, the server refuses with `edit_conflict` and returns the current text. Every other field stays last-write-wins (D15). |
+| D90 | Reopen status | **The previous status.** An issue reopened on GitHub gets its last status outside `done` and `canceled`, from the field-event log (D44), else the workspace's first `unstarted` option. |
+| D91 | Plan 05 scope | **All writes:** issue fields, create, close and reopen, board moves, auto-add (D6); relations (sub-issues, native blocked-by, TOML predecessors); comments; and creating unmapped fields at setup (D30, D83). The UI plans then only add UI. |
+| D92 | Job visibility | **On the workspace stream.** `write_job` objects join the replica, so every member sees progress and failures live. Finished jobs are pruned after 7 days. |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
@@ -162,7 +173,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 02 | [GitHub client and sync](02-github-sync.md) | 01 |
 | 03 | [Auth: sign-in, sessions, membership and user tokens](03-auth.md) | 01, 02 |
 | 04 | [API server, watch stream and typed client](04-api.md) | 01–03 |
-| 05 | Write path: optimistic edits, body splicing, durable queue, status sync and reassertion | 04 |
+| 05 | [Write path: optimistic edits, body splicing, durable queue, status sync and reassertion](05-writes.md) | 04 |
 | 06 | Search: full-text, bge-small with candle, pgvector, fusion, filter syntax | 02, 04 |
 | 07 | GUI shell: web and native, routing, sidebar, palette and shortcuts, list, peek and issue page | 04, 05 |
 | 08 | Board | 07 |
