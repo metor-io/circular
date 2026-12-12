@@ -2,7 +2,7 @@
 //! the account. Collapsed (`[`), it is a rail of icons.
 
 use gpui::{Entity, IntoElement, div, prelude::*, px};
-use metor_gpui::{Avatar, Icon, side_tab, side_tabs, theme};
+use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, side_tab, side_tabs, theme};
 
 use crate::app::{Root, navigate};
 use crate::settings::Settings;
@@ -33,9 +33,10 @@ pub fn sidebar(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .h(px(32.0))
-        .px(px(6.0))
-        .rounded(px(4.0))
+        .rounded(px(CONTROL_RADIUS))
+        // Collapsed, a square the size of the rail's tabs, the badge in its middle.
+        .when(compact, |h| h.justify_center().size(px(CONTROL_HEIGHT)))
+        .when(!compact, |h| h.h(px(32.0)).px(px(6.0)))
         .cursor_pointer()
         .hover(|s| s.bg(theme.selection_bg))
         .on_click(cx.listener(|root, e: &gpui::ClickEvent, window, cx| root.open_switcher(e.position(), window, cx)))
@@ -67,7 +68,8 @@ pub fn sidebar(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(header.flex_1().min_w_0())
+        .when(compact, |row| row.justify_center())
+        .child(if compact { header } else { header.flex_1().min_w_0() })
         .when(!compact, |row| row.child(toggle()));
 
     let page = |id: &'static str, label: &'static str, icon: Icon, active: bool, to: Option<Route>| {
