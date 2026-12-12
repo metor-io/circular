@@ -193,6 +193,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D109 | Lane drops | **A drop into another swimlane writes the lane's value** (priority, cycle, parent, or a swapped assignee). Repo lanes refuse cross-lane drops (plan 08 decision 5). |
 | D110 | Board display | **The list's `Display` gains the board's fields**, saved under the key `board` with folds in `Settings.folded` (plan 08 decision 7). |
 | D111 | Move positions | **Sync stores a confirmed move's key**: once GitHub accepts a move, the item's key goes between its new neighbours (source `circular`). A coalesced order pass per workspace, at most every 10 minutes, corrects drift. `reordered` deliveries start a pass debounced by 30 s. This is the one exception to "writes never store what they sent" (plan 08 decision 8). |
+| D112 | Token mode | **For testing, a server can run without the GitHub App**: `[github] token_path` names a personal access token that sync and system writes use, across the whole server. People sign in through a plain OAuth App (`repo`, `project` scopes) and write as themselves. Changes made on GitHub arrive by polling, through the incremental reconciliation on a short interval. D65 stands. See `plans/investigations/github-app-optional.md`. |
 
 ## Plan index and ordering (D51)
 
