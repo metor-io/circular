@@ -569,3 +569,24 @@ As metor-ci (D66):
    - **GUI tests** live in `circular-server/tests/ui.rs` beside the `support` harness rather
      than in `circular-ui`, which would need the harness exported. They are `db_ui_` and run in
      the serial `api` group. `Session::with_client` builds a signed-in session for them.
+6. **Step 6: the list.** `layout` (pure, unit-tested) and `views::list::IssueList`.
+   - **Grouping by assignee or label uses the first** (by login, by name), so each issue is one
+     row and `uniform_list` indexes rows directly. Linear repeats an issue under every group;
+     that can come with saved views.
+   - **No status** counts as backlog when open and done when closed, so the board's unsorted
+     column shows in Backlog and All rather than nowhere.
+   - Status groups fold by status id, cycle groups by iteration id, so folds survive reordering.
+   - **Assignee choices** are the workspace's members plus the targets' current assignees, from
+     the replica. `lookup/assignees` joins when the picker learns to look up as you type.
+   - **Label choices** are the focused issue's repo's labels: labels belong to a repo, so a
+     bulk label edit applies to targets in that repo.
+   - **Bulk progress** is a toast when the job is queued and another when it ends, read from
+     `replica.jobs`. metor-gpui's toasts have no buttons, so "Retry" isn't there yet.
+   - **Not yet:** inline key-value chips and completion in the query field (§5.4). The field
+     underlines a query error's range and shows its message under it.
+   - Today is UTC (`platform::today`), for overdue marks and date filters.
+   - Search results show the snippet inline after the title, since rows are one height.
+   - Clicking a row focuses it and asks the root to show it (the peek comes in step 7).
+   - GUI test `db_ui_list_edits_filters_and_searches`: an optimistic status edit, a local
+     filter, server search, a bulk edit followed to its end, and a refused edit rolling back.
+     GUI tests advance the test executor's clock while waiting, so timers fire.

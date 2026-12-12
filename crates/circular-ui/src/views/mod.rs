@@ -1,6 +1,8 @@
 //! The pages and the pieces they share. The issue list, issue page, settings and setup are
 //! later steps of plan 07; until then their routes show what the replica holds in plain form.
 
+pub mod common;
+pub mod list;
 pub mod sidebar;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
@@ -65,7 +67,14 @@ pub fn sign_in(notice: Option<String>, return_to: String, cx: &App) -> AnyElemen
 }
 
 /// The page for `route` in `workspace`.
-pub fn page(route: &Route, workspace: Option<&Entity<WorkspaceState>>, cx: &App) -> AnyElement {
+pub fn page(
+    route: &Route,
+    workspace: Option<&Entity<WorkspaceState>>,
+    list: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let mut list = list;
+    let mut body = || list.take().unwrap_or_else(|| message("Loading…", cx));
     match route {
         Route::Home => home(cx),
         Route::SignIn => message("Signing in…", cx),
@@ -88,7 +97,7 @@ pub fn page(route: &Route, workspace: Option<&Entity<WorkspaceState>>, cx: &App)
                     navigate_with(route, History::Replace, cx);
                 }
             });
-            with_header("Issues", Some(tabs.into_any_element()), issues(workspace, None, cx), cx)
+            with_header("Issues", Some(tabs.into_any_element()), body(), cx)
         }
         Route::MyIssues { ws, tab } => {
             let tabs = Tabs::new(
@@ -106,7 +115,7 @@ pub fn page(route: &Route, workspace: Option<&Entity<WorkspaceState>>, cx: &App)
             with_header(
                 "My issues",
                 Some(tabs.into_any_element()),
-                issues(workspace, Some(*tab), cx),
+                body(),
                 cx,
             )
         }
@@ -230,61 +239,3 @@ fn account(cx: &App) -> AnyElement {
     with_header("Settings", None, body, cx)
 }
 
-/// Issue titles in the workspace, or the user's when `mine` says which. The list proper is
-/// step 6.
-fn issues(workspace: Option<&Entity<WorkspaceState>>, mine: Option<MyTab>, cx: &App) -> AnyElement {
-    let Some(w) = workspace.map(|w| w.read(cx)) else {
-        return message("Loading…", cx);
-    };
-    if w.status == Status::Loading {
-        return message("Loading…", cx);
-    }
-    let theme = theme(cx);
-    let mut rows: Vec<_> = w
-        .replica
-        .issues
-        .values()
-        .filter(|i| match mine {
-            None => true,
-            Some(MyTab::Assigned) => i.spec.assignees.contains(&w.me),
-            Some(MyTab::Created) => i.spec.author.as_ref() == Some(&w.me),
-        })
-        .collect();
-    rows.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
-    if rows.is_empty() {
-        return message("No issues.", cx);
-    }
-    let count = rows.len();
-    div()
-        .id("issue-titles")
-        .size_full()
-        .overflow_y_scroll()
-        .p(px(12.0))
-        .child(
-            div()
-                .pb(px(8.0))
-                .text_color(theme.text_tertiary)
-                .child(format!("{count} issues")),
-        )
-        .children(rows.into_iter().take(500).map(|i| {
-            let repo = w
-                .replica
-                .repos
-                .get(&i.spec.repo)
-                .map_or("?", |r| r.spec.name.as_str());
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(12.0))
-                .h(px(28.0))
-                .items_center()
-                .child(
-                    div()
-                        .w(px(120.0))
-                        .text_color(theme.text_tertiary)
-                        .child(format!("{repo}#{}", i.spec.number)),
-                )
-                .child(div().text_color(theme.text_primary).child(i.spec.title.clone()))
-        }))
-        .into_any_element()
-}

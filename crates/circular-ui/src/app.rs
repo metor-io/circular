@@ -17,6 +17,7 @@ use crate::route::Route;
 use crate::session::{Handoff, Session};
 use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
+use crate::views::list::{IssueList, ListEvent, scope_of};
 use crate::workspace::WorkspaceState;
 
 /// How a navigation changes the history.
@@ -56,6 +57,8 @@ pub struct Root {
     route: Route,
     /// The workspace the route names, live.
     workspace: Option<Entity<WorkspaceState>>,
+    /// The issue list, while the route shows one.
+    list: Option<Entity<IssueList>>,
     focus: FocusHandle,
     /// The workspace switcher, while open.
     switcher: Option<Entity<Picker>>,
@@ -85,6 +88,7 @@ impl Root {
         let mut root = Self {
             route: Route::Home,
             workspace: None,
+            list: None,
             focus,
             switcher: None,
             resizing: None,
@@ -113,6 +117,11 @@ impl Root {
     /// The open workspace.
     pub fn workspace(&self) -> Option<&Entity<WorkspaceState>> {
         self.workspace.as_ref()
+    }
+
+    /// The issue list, while one is shown.
+    pub fn list(&self) -> Option<&Entity<IssueList>> {
+        self.list.as_ref()
     }
 
     /// Finishes a sign-in the server sent the browser back from.
@@ -147,6 +156,7 @@ impl Root {
         let session = Session::get(cx);
         if !session.is_signed_in() {
             self.workspace = None;
+            self.list = None;
             self.me_task = None;
             self.switcher = None;
         } else if session.me.is_none() && self.me_task.is_none() {
@@ -251,9 +261,11 @@ impl Root {
         platform::set_title(&title);
         let Some((id, _)) = current else {
             self.workspace = None;
+            self.list = None;
             return;
         };
         if self.workspace.as_ref().is_some_and(|w| w.read(cx).id == id) {
+            self.sync_list(cx);
             return;
         }
         let (Some(client), user) = (session.client().cloned(), me.user.clone()) else {
@@ -262,7 +274,40 @@ impl Root {
         let workspace = cx.new(|cx| WorkspaceState::new(client, id.clone(), user, cx));
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         self.workspace = Some(workspace);
+        self.list = None;
+        self.sync_list(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
+    }
+
+    /// Keeps the list in step with the route: created for a list route, told of a new view or
+    /// query, dropped elsewhere.
+    fn sync_list(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Some((scope, q))) = (self.workspace.clone(), scope_of(&self.route)) else {
+            self.list = None;
+            return;
+        };
+        let Some(slug) = self.route.workspace().cloned() else {
+            return;
+        };
+        if let Some(list) = &self.list
+            && list.read(cx).slug() == &slug
+        {
+            let q = q.to_string();
+            list.update(cx, |l, cx| l.set_route(scope, &q, cx));
+            return;
+        }
+        let home = self.focus.clone();
+        let q = q.to_string();
+        let list = cx.new(|cx| IssueList::new(workspace, slug, scope, &q, home, cx));
+        cx.subscribe(&list, |_, list, event: &ListEvent, cx| match event {
+            ListEvent::Peek(issue) => {
+                if let Some(route) = list.read(cx).route_of(issue, cx) {
+                    navigate(route, cx);
+                }
+            }
+        })
+        .detach();
+        self.list = Some(list);
     }
 
     /// Opens the workspace switcher under the sidebar's header.
@@ -306,7 +351,17 @@ impl Root {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into a field or an overlay stay there (§7).
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        if let Some(list) = self.list.clone()
+            && list.update(cx, |l, cx| l.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         let mods = &event.keystroke.modifiers;
         if mods.control || mods.platform || mods.alt {
             return;
@@ -327,7 +382,8 @@ impl Root {
                 cx,
             );
         }
-        views::page(&self.route, self.workspace.as_ref(), cx)
+        let list = self.list.clone().map(IntoElement::into_any_element);
+        views::page(&self.route, self.workspace.as_ref(), list, cx)
     }
 }
 

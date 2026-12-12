@@ -9,6 +9,7 @@
 //! the pages.
 
 pub mod app;
+pub mod layout;
 pub mod platform;
 pub mod route;
 pub mod session;

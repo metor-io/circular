@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use circular_client::{Client, Pending, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
-use circular_types::{UserId, WorkspaceId};
+use circular_types::{BulkPatch, IssueId, IssuePatch, JobState, UserId, WorkspaceId, WriteJobId};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
+use metor_gpui::{StateTone, Toasts};
 
 use crate::session::Session;
 
@@ -36,6 +37,7 @@ pub enum Status {
 pub struct WorkspaceState {
     pub id: WorkspaceId,
     pub me: UserId,
+    pub client: Client,
     pub replica: Replica,
     pub pending: Pending,
     pub status: Status,
@@ -47,11 +49,13 @@ impl WorkspaceState {
     pub fn new(client: Client, id: WorkspaceId, me: UserId, cx: &mut Context<Self>) -> Self {
         let feed = cx.spawn({
             let id = id.clone();
+            let client = client.clone();
             async move |this, cx| Self::feed(this, client, id, cx).await
         });
         Self {
             id,
             me,
+            client,
             replica: Replica::default(),
             pending: Pending::default(),
             status: Status::Loading,
@@ -161,6 +165,93 @@ impl WorkspaceState {
             Status::Resyncing => Some("Catching up…"),
             Status::Failed(_) => Some("Couldn't load the workspace. Retrying…"),
             Status::Loading | Status::Live => None,
+        }
+    }
+}
+
+impl WorkspaceState {
+    /// Writes `patch` to `issue`, showing it at once through the overlay (plan 05 §7). A failure
+    /// rolls the view back and says why in a toast.
+    pub fn edit(&mut self, issue: &IssueId, patch: IssuePatch, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending.apply(&self.replica, issue, patch.clone()) else {
+            return;
+        };
+        cx.notify();
+        let (client, ws, issue) = (self.client.clone(), self.id.clone(), issue.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.edit_issue(&ws, &issue, &patch).await;
+            if let Err(e) = &result
+                && cx.update(|cx| Session::expire(e, cx))
+            {
+                return;
+            }
+            let _ = this.update(cx, |w, cx| {
+                w.pending.resolve(pending, result.as_ref());
+                w.pending.settle(&w.replica);
+                if let Err(e) = result {
+                    Toasts::push(StateTone::Failure, format!("Couldn't save: {e}"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes `patch` to every issue in `issues`: one edit for one issue, otherwise a bulk job
+    /// whose progress a toast follows from the replica's jobs (D92).
+    pub fn edit_all(&mut self, issues: Vec<IssueId>, patch: IssuePatch, cx: &mut Context<Self>) {
+        if let [issue] = issues.as_slice() {
+            self.edit(issue, patch, cx);
+            return;
+        }
+        if issues.is_empty() {
+            return;
+        }
+        let n = issues.len();
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |this, cx| {
+            let job = match client.bulk_edit(&ws, &BulkPatch { issues, patch }).await {
+                Ok(job) => job.id,
+                Err(e) => {
+                    if !cx.update(|cx| Session::expire(&e, cx)) {
+                        cx.update(|cx| {
+                            Toasts::push(StateTone::Failure, format!("Couldn't update {n} issues: {e}"), cx)
+                        });
+                    }
+                    return;
+                }
+            };
+            cx.update(|cx| Toasts::push(StateTone::Active, format!("Updating {n} issues…"), cx));
+            Self::follow(this, job, n, cx).await;
+        })
+        .detach();
+    }
+
+    /// Waits for job `id` to finish in the replica, then says how it went.
+    async fn follow(this: WeakEntity<Self>, id: WriteJobId, n: usize, cx: &mut AsyncApp) {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let state = this.update(cx, |w, _| {
+                w.replica
+                    .jobs
+                    .get(&id)
+                    .map(|j| (j.spec.state, j.spec.failures.len()))
+            });
+            let Ok(state) = state else { return };
+            let (message, tone) = match state {
+                Some((JobState::Done, 0)) => (format!("Updated {n} issues"), StateTone::Success),
+                Some((JobState::Done | JobState::Failed, failed)) => (
+                    format!("{failed} of {n} issues couldn't be updated"),
+                    StateTone::Failure,
+                ),
+                Some((JobState::Canceled, _)) => (
+                    format!("The update of {n} issues was canceled"),
+                    StateTone::Cancelled,
+                ),
+                _ => continue,
+            };
+            cx.update(|cx| Toasts::push(tone, message, cx));
+            return;
         }
     }
 }

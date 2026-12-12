@@ -14,7 +14,10 @@ use circular_ui::app::{Root, navigate};
 use circular_ui::platform;
 use circular_ui::route::Route;
 use circular_ui::session::Session;
+use circular_ui::layout::Row;
 use circular_ui::workspace::Status;
+use circular_types::IssueId;
+use metor_gpui::Toasts;
 use gpui::{BorrowAppContext, TestAppContext, WindowHandle};
 use sqlx::PgPool;
 use support::*;
@@ -77,6 +80,8 @@ impl Ui {
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
+            // Timers run on the test executor's clock, which moves only when told.
+            self.cx.executor().advance_clock(Duration::from_millis(50));
         }
     }
 
@@ -230,6 +235,130 @@ async fn db_ui_sign_in_and_expiry(pool: PgPool) {
         let notice = ui.cx.read(|cx| Session::get(cx).notice.clone());
         assert_eq!(notice.as_deref(), Some("Your session ended. Sign in again."));
         assert_eq!(ui.route(w2).to_string(), "/metor/issues");
+    })
+    .await;
+}
+
+impl Ui {
+    /// The list's rows: `# label count` for headers, the issue id for items.
+    fn rows(&mut self, w: WindowHandle<Root>) -> Vec<String> {
+        w.read_with(&self.cx, |root, cx| {
+            let Some(list) = root.list() else {
+                return Vec::new();
+            };
+            list.read(cx)
+                .rows()
+                .iter()
+                .map(|r| match r {
+                    Row::Header { label, count, .. } => format!("# {label} {count}"),
+                    Row::Item { issue, .. } => issue.to_string(),
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn wait_rows(&mut self, w: WindowHandle<Root>, want: &[&str]) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            let last = self.rows(w);
+            if last == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "rows stayed {last:?}, wanted {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
+    fn keys(&mut self, w: WindowHandle<Root>, keys: &str) {
+        self.cx.simulate_keystrokes(w.into(), keys);
+    }
+
+    fn toast(&mut self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            let shown: Vec<String> =
+                self.cx.read(|cx| Toasts::items(cx).iter().map(|t| t.message.to_string()).collect());
+            if shown.iter().any(|m| m.contains(text)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no toast saying {text:?} among {shown:?}");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
+    fn pending_empty(&mut self, w: WindowHandle<Root>) -> bool {
+        w.read_with(&self.cx, |root, cx| root.workspace().unwrap().read(cx).pending.is_empty())
+            .unwrap()
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_list_edits_filters_and_searches(pool: PgPool) {
+    Ui::run(pool, "/metor/issues?view=all", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+
+        // S on the focused row: the row moves at once, then the replica confirms.
+        ui.keys(w, "s");
+        ui.keys(w, "enter");
+        ui.wait_rows(w, &["# No status 1", &i2, "# Todo 1", &i1]);
+        ui.wait("the edit to land", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                let item = ws.replica.item_of(&IssueId::from(i1.clone())).unwrap();
+                item.spec.status.is_some() && ws.pending.is_empty()
+            })
+            .unwrap()
+        });
+
+        // A filter narrows the list locally.
+        ui.cx.update(|cx| {
+            navigate(
+                Route::from("/metor/issues?view=all&q=status%3Atodo"),
+                cx,
+            )
+        });
+        ui.wait_rows(w, &["# Todo 1", &i1]);
+
+        // Text goes to the server's search, and shows its order in one group.
+        let runtime = ui.runtime.clone();
+        runtime.block_on(ui.env.search.index_now()).unwrap();
+        ui.cx.update(|cx| navigate(Route::from("/metor/issues?view=all&q=Second"), cx));
+        ui.wait_rows(w, &["# Results 1", &i2]);
+
+        // Marking both and setting a status is one bulk job, which a toast follows.
+        ui.cx.update(|cx| navigate(Route::from("/metor/issues?view=all"), cx));
+        ui.wait_rows(w, &["# No status 1", &i2, "# Todo 1", &i1]);
+        ui.keys(w, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+        ui.keys(w, "s");
+        ui.keys(w, "down enter");
+        ui.toast("Updating 2 issues");
+        runtime.block_on(async {
+            let config = circular_server::sync::JobConfig {
+                workers: 1,
+                batch: 20,
+                pause: Duration::ZERO,
+            };
+            ui.env.sync.drain_jobs(&ui.env.auth, config).await.unwrap();
+        });
+        ui.toast("Updated 2 issues");
+        ui.wait_rows(w, &["# In Progress 2", &i1, &i2]);
+
+        // A refused edit rolls back and says why.
+        ui.env.gh.deny_writes(&ui.env.alice_id);
+        ui.keys(w, "escape");
+        ui.keys(w, "s");
+        ui.keys(w, "enter");
+        ui.toast("Couldn't save");
+        assert!(ui.pending_empty(w));
+        ui.wait_rows(w, &["# In Progress 2", &i1, &i2]);
     })
     .await;
 }

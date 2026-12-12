@@ -1,10 +1,13 @@
 //! Per-browser preferences, kept in `localStorage` as one JSON value (gap-fill 5).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use circular_types::WorkspaceId;
 use gpui::{App, Global};
 use metor_gpui::{MotionPreference, ThemeRegistry, UiSettings};
 use serde::{Deserialize, Serialize};
 
+use crate::layout::Display;
 use crate::platform::{self, Store};
 
 const KEY: &str = "circular.settings";
@@ -25,6 +28,10 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// The workspace `/` opens.
     pub last_workspace: Option<WorkspaceId>,
+    /// Each list view's display options, by view (§5.3, gap-fill 5).
+    pub displays: BTreeMap<String, Display>,
+    /// Each list view's folded groups, by view.
+    pub folded: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for Settings {
@@ -35,6 +42,8 @@ impl Default for Settings {
             sidebar_width: 220.0,
             sidebar_collapsed: false,
             last_workspace: None,
+            displays: BTreeMap::new(),
+            folded: BTreeMap::new(),
         }
     }
 }

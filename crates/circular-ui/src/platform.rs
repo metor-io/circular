@@ -83,6 +83,10 @@ mod imp {
         let _ = window().location().assign(url);
     }
 
+    pub fn open_tab(url: &str) {
+        let _ = window().open_with_url_and_target(url, "_blank");
+    }
+
     pub fn on_pop(tx: mpsc::UnboundedSender<String>) {
         let handler = Closure::<dyn FnMut(web_sys::PopStateEvent)>::new(move |_| {
             let _ = tx.unbounded_send(location());
@@ -157,6 +161,10 @@ mod imp {
         OPENED.with_borrow_mut(|o| o.push(url.to_string()));
     }
 
+    pub fn open_tab(url: &str) {
+        open(url);
+    }
+
     pub fn opened() -> Vec<String> {
         OPENED.with_borrow(Clone::clone)
     }
@@ -217,6 +225,11 @@ pub fn open(url: &str) {
     imp::open(url);
 }
 
+/// Opens `url` in a new browser tab, such as an issue on GitHub.
+pub fn open_tab(url: &str) {
+    imp::open_tab(url);
+}
+
 /// The URLs [`open`] was asked for, in tests.
 #[cfg(not(target_family = "wasm"))]
 pub fn opened() -> Vec<String> {
@@ -246,4 +259,14 @@ pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
     imp::random(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Today in UTC, for date filters and overdue marks.
+pub fn today() -> chrono::NaiveDate {
+    let since_epoch = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default();
+    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, 0)
+        .unwrap_or_default()
+        .date_naive()
 }

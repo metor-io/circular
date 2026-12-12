@@ -1433,6 +1433,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "http",
+ "metor-gpui",
  "miette",
  "rand 0.10.5",
  "reqwest",
@@ -1475,12 +1476,14 @@ name = "circular-ui"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "circular-client",
  "circular-types",
  "futures-channel",
  "futures-util",
  "gpui",
  "gpui_platform",
+ "jiff",
  "js-sys",
  "metor-gpui",
  "rand 0.10.5",
@@ -1490,6 +1493,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]
