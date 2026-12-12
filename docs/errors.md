@@ -25,6 +25,8 @@
 | CIR-1017 | `query_invalid` | 422 | the search query has a term that doesn't parse or names nothing in this workspace; see the message |
 | CIR-1018 | `slug_invalid` | 422 | a workspace slug is 2 to 40 lowercase letters, digits and single dashes, and not a reserved path |
 | CIR-1019 | `slug_taken` | 409 | another workspace uses that slug; pick another |
+| CIR-1020 | `schedule_cycle` | 422 | the link would make an issue wait on itself through its successors; remove a link on the path first |
+| CIR-1021 | `link_self` | 422 | an issue can't be linked to itself |
 
 ## Auth (2000–2999)
 

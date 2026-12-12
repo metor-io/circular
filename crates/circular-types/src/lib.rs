@@ -1,8 +1,9 @@
 //! Shared domain types and pure logic for Circular.
 //!
 //! This crate holds the serde models of every stored object, the issue-body metadata block and
-//! its codec ([`meta`]), the field-change log rules ([`history`]) and the global error-code
-//! registry ([`codes`]). It is wasm-safe: no I/O, no clock, no randomness and no async.
+//! its codec ([`meta`]), the field-change log rules ([`history`]), the auto-scheduler
+//! ([`schedule`]) and the global error-code registry ([`codes`]). It is wasm-safe: no I/O, no
+//! clock, no randomness and no async.
 #![forbid(unsafe_code)]
 
 #[doc(hidden)]
@@ -22,6 +23,7 @@ pub mod position;
 pub mod project;
 pub mod query;
 pub mod reserved;
+pub mod schedule;
 pub mod slug;
 pub mod workspace;
 pub mod write;

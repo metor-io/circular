@@ -323,3 +323,21 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
 4. **The confirm bar cancels** on any other edit or on leaving the page.
 5. **`G T`** opens the timeline; charts have no chord.
 6. **Folds and display** are saved per view in `Settings`, as the list and board save theirs.
+
+## Implementation notes
+
+1. **`schedule` (step 1).** A move is `Shift`, since `write::Move` exists. A `Link` change
+   replaces every link its pair holds, and `Unlink` removes them all; a pair carries one link
+   in the editor. Codes: `schedule_cycle` (CIR-1020) and `link_self` (CIR-1021).
+2. **The changed issue is taken at its new dates** even when it is closed or undated: the edit
+   is the caller's, so its successors are pushed from there. Its own incoming links aren't
+   enforced on it; a date edit that breaks them shows as a violated link.
+3. **A fixed issue is listed as skipped** only when the push reaches it: a predecessor whose
+   dates changed, or the new link, leads into it. Undated predecessors constrain through the
+   date they have.
+4. **A change naming an issue outside the graph** moves nothing and lists that issue as `Stub`.
+   A blocked-by id outside the graph is a stub too, and a meta FS entry for it sets its lag.
+5. **Cycles already in the data** (made on GitHub) don't hang a push: the topological walk
+   breaks them at the lowest-indexed waiting issue. `Cycle`'s path runs from the new link's
+   successor to its predecessor along existing links.
+6. **`state` and `links`** call a link `Met` when a date it needs is missing.
