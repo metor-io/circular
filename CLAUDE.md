@@ -123,6 +123,7 @@ above.
 - `session` and `user_token` are private: their events carry no payload, enforced by a CHECK.
 - Writes to GitHub never store what they sent: they refetch through sync's writers with source
   `circular` and the acting user (plan 05 §1), so the store holds only what GitHub holds.
+  The one exception is a move's position key, stored once GitHub accepts the move (D111).
 - `search_docs` and `search_dirty` are derived from `objects` and can be rebuilt at will. `Tx`
   marks an issue dirty whenever it or one of its comments is written.
 - The metadata codec must keep `MetaState::split(join(p, m)) == (p, Valid(m))`. A proptest runs
