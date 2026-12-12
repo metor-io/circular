@@ -165,6 +165,15 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D91 | Plan 05 scope | **All writes:** issue fields, create, close and reopen, board moves, auto-add (D6); relations (sub-issues, native blocked-by, TOML predecessors); comments; and creating unmapped fields at setup (D30, D83). The UI plans then only add UI. |
 | D92 | Job visibility | **On the workspace stream.** `write_job` objects join the replica, so every member sees progress and failures live. Finished jobs are pruned after 7 days. |
 
+### Plan 06 round: search
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D93 | Model files | **A file at a configured path, never in the binary.** `[server.search] model_dir` names a directory holding bge-small-en-v1.5's `model.safetensors`, `tokenizer.json` and `config.json`. The flake pins them by hash for development and copies them into the server's container image. Without `model_dir` the server searches by full text only; with an unreadable one it refuses to start. |
+| D94 | Where filters run | **One parser and evaluator, on both sides.** The query language is parsed and evaluated in `circular-types` (wasm). The GUI filters its replica as the user types; the server applies the same filters to ranked text results, and serves filter-only queries for the CLI. Text terms always go to the server. |
+| D95 | Test embedder | **A deterministic stub in tests.** candle is always compiled in. Tests embed with a small hashing embedder, so the index pipeline and fusion run without the model file. One test loads the real model when the files are present. |
+| D96 | Search hits | **Issues, matched anywhere.** Results are issues. Full text covers the title, body and every comment, weighted in that order. A hit carries a highlighted snippet from where it matched, a comment included. The vector stays one per issue (D35). |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
@@ -174,7 +183,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 03 | [Auth: sign-in, sessions, membership and user tokens](03-auth.md) | 01, 02 |
 | 04 | [API server, watch stream and typed client](04-api.md) | 01–03 |
 | 05 | [Write path: optimistic edits, body splicing, durable queue, status sync and reassertion](05-writes.md) | 04 |
-| 06 | Search: full-text, bge-small with candle, pgvector, fusion, filter syntax | 02, 04 |
+| 06 | [Search: full-text, bge-small with candle, pgvector, fusion, filter syntax](06-search.md) | 02, 04 |
 | 07 | GUI shell: web and native, routing, sidebar, palette and shortcuts, list, peek and issue page | 04, 05 |
 | 08 | Board | 07 |
 | 09 | metor-gpui planning Gantt (in the metor repo) | — |
