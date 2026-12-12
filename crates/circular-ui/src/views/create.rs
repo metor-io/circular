@@ -115,7 +115,11 @@ impl CreateModal {
     }
 
     /// The compact card's height, which stays fixed while it is open.
-    pub const COMPACT_HEIGHT: f32 = 12.0 * 2.0 + TEXT * 4.0 / 3.0 + 8.0 + CONTROL_HEIGHT - 4.0 + 2.0;
+    pub const COMPACT_HEIGHT: f32 = 12.0 * 2.0 + Self::COMPACT_LINE + 8.0 + CONTROL_HEIGHT - 4.0 + 2.0;
+
+    /// The compact card's title line: set on the row, so the card's height holds whatever
+    /// line height the text field would choose.
+    const COMPACT_LINE: f32 = 18.0;
 
     /// The modal's width, unless the window is narrower.
     const MODAL_WIDTH: f32 = 640.0;
@@ -313,6 +317,29 @@ impl CreateModal {
             .child(text)
     }
 
+    /// A chip that shows only its icon and names itself in a tooltip, for the compact card,
+    /// which is a column wide: too narrow for the chips' text. A set value's chip has a
+    /// brighter outline.
+    fn icon_chip(id: impl Into<ElementId>, lead: AnyElement, tip: String, set: bool, theme: &Theme) -> Stateful<Div> {
+        let hover = theme.selection_bg;
+        let tip = gpui::SharedString::from(tip);
+        div()
+            .id(id)
+            .flex_none()
+            .size(px(CONTROL_HEIGHT - 4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(if set { theme.text_tertiary } else { theme.border_primary })
+            .bg(theme.bg_secondary)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .tooltip(move |_, cx| TooltipText::build(tip.clone(), cx))
+            .child(lead)
+    }
+
     /// A button in the draft's last row: Create is outlined on the secondary surface, Cancel
     /// is bare.
     fn button(id: &'static str, label: &'static str, primary: bool, theme: &Theme) -> Stateful<Div> {
@@ -346,8 +373,13 @@ impl CreateModal {
         };
         let set = repo.is_some();
         let lead = Icon::Entity.svg(12.0, theme.text_tertiary).into_any_element();
-        Self::chip("composer-repo", Some(lead), repo.unwrap_or_else(|| "Repository".into()), set, &theme)
-            .on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open_repos(Some(e.position()), window, cx)))
+        let chip = if self.compact {
+            let tip = repo.map_or_else(|| "Repository".to_string(), |r| format!("Repository: {r}"));
+            Self::icon_chip("composer-repo", lead, tip, set, &theme)
+        } else {
+            Self::chip("composer-repo", Some(lead), repo.unwrap_or_else(|| "Repository".into()), set, &theme)
+        };
+        chip.on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open_repos(Some(e.position()), window, cx)))
             .into_any_element()
     }
 
@@ -388,8 +420,13 @@ impl CreateModal {
                 Field::Status | Field::Target => Icon::JumpToEnd.svg(12.0, theme.text_tertiary).into_any_element(),
             };
             chips.push(
-                Self::chip(("composer-field", ix), Some(lead), text.unwrap_or_else(|| field.label().to_string()), set, &theme)
-                    .on_click(cx.listener(move |m, e: &ClickEvent, window, cx| m.open(field, Some(e.position()), window, cx)))
+                if self.compact {
+                    let tip = text.map_or_else(|| field.label().to_string(), |t| format!("{}: {t}", field.label()));
+                    Self::icon_chip(("composer-field", ix), lead, tip, set, &theme)
+                } else {
+                    Self::chip(("composer-field", ix), Some(lead), text.unwrap_or_else(|| field.label().to_string()), set, &theme)
+                }
+                .on_click(cx.listener(move |m, e: &ClickEvent, window, cx| m.open(field, Some(e.position()), window, cx)))
                     .into_any_element(),
             );
         }
@@ -476,8 +513,8 @@ impl CreateModal {
                     cx.emit(Closed);
                 }
             }))
-            .child(div().flex().child(title))
-            .child(div().flex().flex_row().gap(px(6.0)).overflow_hidden().children(chips));
+            .child(div().flex().h(px(Self::COMPACT_LINE)).line_height(px(Self::COMPACT_LINE)).overflow_hidden().child(title))
+            .child(div().flex().flex_row().flex_none().gap(px(6.0)).overflow_hidden().children(chips));
         let overlay = self.render_overlay(window);
         div().relative().child(card).children(overlay).into_any_element()
     }

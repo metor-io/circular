@@ -744,3 +744,8 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
     ⌘↵". It no longer uses metor's `Modal`, whose 520px cap the 620px fields overflowed.
     The board's quick-create card shares its parts and draws its border in
     `Theme::focus_ring()` instead of `control_active`.
+11. **Second design pass, after the browser look.** With lanes, a folded column's header is its
+    icon over its count with no box until hovered, and its strip in each lane is faint. Each
+    column's `+` moves from the header into every lane's band, at the column's right edge. A
+    folded column is 44 px: its 36 px rail and a gutter either side. The quick-create card's
+    chips are icons only, named in tooltips, since the card is a column wide.

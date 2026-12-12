@@ -13,7 +13,7 @@ use gpui::{
 };
 use metor_gpui::board::{Board, BoardDelegate, BoardEvent};
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
-use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, TooltipText, theme};
+use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, Icon, StateTone, Theme, TooltipText, theme};
 
 use crate::app::{History, navigate, navigate_with};
 use crate::board::{Card, Cells, Column, Direction, Drop, Focus, Inputs, Lane, cells, default_folds, place};
@@ -294,10 +294,13 @@ pub fn rail(w: &WorkspaceState, ix: usize, column: &Column, lanes: bool, cx: &Ap
         .child(column_icon(w, column, &theme));
     let count = div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(column.count.to_string());
     if lanes {
+        // In the header row, beside the unfolded columns' headers: no box until hovered, and
+        // centred in the row as their titles are.
         let name = gpui::SharedString::from(column.label.clone());
         return base
+            .bg(gpui::transparent_black())
             .justify_center()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .tooltip(move |_, cx| TooltipText::build(name.clone(), cx))
             .child(count);
     }
@@ -451,7 +454,7 @@ impl BoardDelegate for Cards {
                 cx.stop_propagation();
                 let _ = view.update(cx, |v, cx| v.quick_create(lane, column, window, cx));
             });
-        Some(div().rounded(px(CONTROL_RADIUS)).bg(theme(cx).bg_primary).child(add).into_any_element())
+        Some(add.into_any_element())
     }
 
     fn prefix_height(&self, lane: usize, column: usize) -> Pixels {
@@ -503,7 +506,9 @@ impl BoardDelegate for Cards {
                 fold(e, window, cx);
             })
             .into_any_element();
-        column_header(w, c, &self.display, vec![add, button], cx).into_any_element()
+        // With lanes, each lane's band carries the column's add button instead (`render_cell_action`).
+        let actions = if self.cells.lanes.is_empty() { vec![add, button] } else { vec![button] };
+        column_header(w, c, &self.display, actions, cx).into_any_element()
     }
 
     fn render_lane(&mut self, lane: usize, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
