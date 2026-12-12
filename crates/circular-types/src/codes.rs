@@ -90,6 +90,7 @@ codes! {
     BadRequest = 1014, "bad_request", 400, "the request was malformed; see the message";
     MappingInvalid = 1015, "mapping_invalid", 422, "a mapped field is missing from the Project or has the wrong type for its role";
     PatchInvalid = 1016, "patch_invalid", 422, "the edit names a field, option or value this workspace doesn't have; see the message";
+    QueryInvalid = 1017, "query_invalid", 422, "the search query has a term that doesn't parse or names nothing in this workspace; see the message";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
@@ -118,6 +119,7 @@ codes! {
     ServerConfig = 3011, "server_config", -, "fix the server configuration file; see the message";
     ServerIo = 3012, "server_io", -, "the server could not bind or serve its socket; check the listen address";
     EditConflict = 3013, "edit_conflict", 409, "the description changed on GitHub since you started editing; merge your text into the current version and save again";
+    ModelInvalid = 3014, "model_invalid", -, "the embedding model directory must hold bge-small-en-v1.5's model.safetensors, tokenizer.json and config.json";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";

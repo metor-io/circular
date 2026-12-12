@@ -290,3 +290,41 @@ an issue titled "Can't sign in" with no shared words.
 8. **The container image is part of this plan** because it is where `model_dir` lives (D93).
 
 ## Implementation notes
+
+1. **The query language** is `circular_types::query`. `Query::parse` keeps every term that
+   isn't a filter as text, quotes included, and collects `#12`, `repo#12` and `owner/repo#12`
+   among them as `refs`. A `word:value` term with an unknown key is an error unless its value
+   is empty or starts with `/`, so URLs and prose colons stay text. `Context` borrows the
+   replica's tables (`query::Map<T>` is the replica's `Table<T>`), so the client and server
+   pass the same maps. `is:blocked` means a blocker that is open or not in the replica.
+   Relative cycles (`current`, `next`, `previous`) that don't exist match nothing instead of
+   failing. Name lookups ignore case. A short reference must name one workspace issue.
+2. **`StatusCategory::ALL` and `as_str`** were added for `status:<category>`.
+3. **Dirty marking** is `Tx::mark_search`, called by `insert`, `update` and `delete` for issues
+   and comments. The migration marks every stored issue dirty, so an existing database is
+   indexed on first start.
+4. **The indexer** (`search::Search::run`) polls every second for issues dirty at least 2s,
+   32 at a time. It removes a dirty mark only if it hasn't moved since it was claimed, so an
+   edit during indexing is indexed again. An issue whose embedded text hashes the same keeps
+   its vector; only its `tsv` is rewritten. `index_now` ignores the debounce, for tests.
+   Documents of deleted issues go in the same round.
+5. **The embedder** loads `model.safetensors` with a buffered read, not a memory map, since the
+   crate has no `unsafe`. The tokenizer uses `fancy-regex` instead of the C oniguruma.
+   `[server.search] threads` was left out: candle's CPU kernels already honour
+   `RAYON_NUM_THREADS`, so an environment variable does the job.
+6. **Snippet highlights are `[start, end]` pairs**, not `Range<u32>`, which serde writes as
+   `{"start", "end"}` objects.
+7. **`MatchedBy::Filter`** marks hits from a filter-only query. A reference's score is 1.0,
+   above any fused score (at most 2/61).
+8. **Filter-only paging** is `after=<position>`, the last hit's board position (gap-fill 6).
+9. **Text results apply the filters before fusion,** so ranks count only issues that pass.
+   Snippets come from one SQL query that ranks title, prose and each comment per issue and
+   keeps the best, with `ts_headline` markers turned into byte ranges.
+10. **Tests.** `circular-types/tests/query.rs` covers parsing and every key over a small world.
+    `circular-server/tests/search.rs` runs over the API with the hash embedder:
+    text, stemming, comment snippets, filters, references, meaning-only hits, reindexing,
+    model changes, no model, and `db_api_search_bge` with the real model when
+    `CIRCULAR_MODEL_DIR` is set. The dev shell sets it, so the real model runs in `just test`.
+    `api_wire.rs` pins `SearchResults`.
+11. **Nix.** `packages.bge-small` (revision `5c38ec7c`), `packages.circular`, and on Linux
+    `packages.container`. The container hasn't been built or run yet.

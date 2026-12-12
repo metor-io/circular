@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::NaiveDate;
 use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
+use circular_types::query::{Context, Resolved};
 use circular_types::{
     Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, OptionId,
-    ProjectItem, ProjectItemId, Repo, Spec, User, Workspace, WorkspaceId, WriteJob,
+    ProjectItem, ProjectItemId, Repo, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
 };
 
 use crate::{Error, Result};
@@ -150,6 +152,37 @@ impl Replica {
             .into_iter()
             .flatten()
             .filter_map(|(_, id)| self.items.get(id))
+    }
+
+    /// What the query language resolves against (D94), or `None` before the header.
+    pub fn context<'a>(&'a self, me: Option<&'a UserId>, today: NaiveDate) -> Option<Context<'a>> {
+        Some(Context {
+            workspace: &self.workspace.as_ref()?.spec,
+            issues: &self.issues,
+            items: &self.items,
+            repos: &self.repos,
+            users: &self.users,
+            labels: &self.labels,
+            milestones: &self.milestones,
+            me,
+            today,
+        })
+    }
+
+    /// The items whose issues pass `query`, in board order. Archived items are left out.
+    pub fn filter(&self, query: &Resolved) -> Vec<&Object<ProjectItem>> {
+        let mut out: Vec<&Object<ProjectItem>> = self
+            .items
+            .values()
+            .filter(|i| !i.spec.archived)
+            .filter(|i| {
+                self.issues
+                    .get(&i.spec.issue)
+                    .is_some_and(|issue| query.matches(&i.spec.issue, &issue.spec, &i.spec))
+            })
+            .collect();
+        out.sort_by(|a, b| a.spec.position.cmp(&b.spec.position));
+        out
     }
 
     /// The item that holds `issue` in this workspace.

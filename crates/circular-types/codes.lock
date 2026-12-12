@@ -15,6 +15,7 @@
 1014 bad_request
 1015 mapping_invalid
 1016 patch_invalid
+1017 query_invalid
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -41,6 +42,7 @@
 3011 server_config
 3012 server_io
 3013 edit_conflict
+3014 model_invalid
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited

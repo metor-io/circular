@@ -12,10 +12,9 @@ use circular_server::auth::{Auth, AuthConfig};
 use circular_server::db::migrate;
 use circular_server::http::{AppState, router};
 use circular_server::hub::Hub;
+use circular_server::search::{Embedder, Search};
 use circular_server::sync::{SyncConfig, SyncEngine};
-use circular_types::api::{
-    AnyEvent, CreateWorkspace, FindProject, Invite, SetTeams, WatchFrame,
-};
+use circular_types::api::{AnyEvent, CreateWorkspace, FindProject, Invite, SetTeams, WatchFrame};
 
 use circular_types::*;
 use serde_json::{Value, json};
@@ -33,6 +32,8 @@ pub struct Env {
     pub gh: FakeGitHub,
     pub sync: SyncEngine,
     pub auth: std::sync::Arc<Auth>,
+    /// Search with the hash embedder (D95); tests index with `index_now`.
+    pub search: Search,
     pub pool: PgPool,
     pub base: Url,
     pub project: String,
@@ -107,7 +108,10 @@ impl Env {
             config,
         );
         let hub = Hub::new(pool.clone()).with_heartbeat(Duration::from_millis(300));
-        let state = AppState::new(pool.clone(), auth, sync.clone()).with_hub(hub.clone());
+        let search = Search::new(pool.clone(), Some(Embedder::Hash));
+        let state = AppState::new(pool.clone(), auth, sync.clone())
+            .with_hub(hub.clone())
+            .with_search(search.clone());
         let auth = state.auth.clone();
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
@@ -158,6 +162,7 @@ impl Env {
             gh,
             sync,
             auth,
+            search,
             pool,
             base,
             project,
@@ -234,15 +239,19 @@ impl Env {
         if payload.get("sender").is_none() {
             payload["sender"] = json!({"node_id": "U_sender", "login": "sender"});
         }
-        let (headers, body) = FakeGitHub::delivery(&format!("d-{}", self.deliveries), event, &payload);
+        let (headers, body) =
+            FakeGitHub::delivery(&format!("d-{}", self.deliveries), event, &payload);
         let status = self.sync.receive(&headers, &body).await;
         assert_eq!(status, http::StatusCode::ACCEPTED);
         self.sync.drain().await.unwrap();
     }
 
     pub async fn edit_issue(&mut self, issue: &str) {
-        self.deliver("issues", json!({"action": "edited", "issue": {"node_id": issue}}))
-            .await;
+        self.deliver(
+            "issues",
+            json!({"action": "edited", "issue": {"node_id": issue}}),
+        )
+        .await;
     }
 
     pub async fn item_event(&mut self, action: &str, item: &str) {
@@ -284,7 +293,11 @@ pub async fn sign_in(gh: &FakeGitHub, base: &Url, user: &str) -> Client {
     let r = http.get(callback).send().await.unwrap();
     assert!(r.status().is_redirection(), "{}", r.status());
     let back = location(&r);
-    assert!(back.as_str().starts_with("https://circular.test/board?code="), "{back}");
+    assert!(
+        back.as_str()
+            .starts_with("https://circular.test/board?code="),
+        "{back}"
+    );
     let client = Client::new(base.clone());
     let token = client
         .exchange(&circular_types::api::Exchange {
@@ -310,7 +323,10 @@ pub async fn frames_until(
                 WatchEvent::Frame(f) => {
                     let f = *f;
                     let stop = done(&f);
-                    if !matches!(f, WatchFrame::Heartbeat { .. } | WatchFrame::CaughtUp { .. }) {
+                    if !matches!(
+                        f,
+                        WatchFrame::Heartbeat { .. } | WatchFrame::CaughtUp { .. }
+                    ) {
                         out.push(f);
                     }
                     if stop {
@@ -346,4 +362,3 @@ pub fn issue_event(f: &WatchFrame, id: &str) -> bool {
         _ => false,
     }
 }
-

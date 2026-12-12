@@ -9,4 +9,5 @@ pub mod error;
 pub mod http;
 pub mod hub;
 pub mod replica;
+pub mod search;
 pub mod sync;

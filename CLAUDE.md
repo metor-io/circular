@@ -21,14 +21,14 @@ built.
 
 | Crate | What it is |
 | --- | --- |
-| `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. Builds for wasm. |
+| `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. The query language (`query`), shared by the replica and the server. Builds for wasm. |
 | `circular-auth` | Session keys, biscuit minting and the policy, AES-GCM sealing of stored tokens, PKCE. Adapted from metor-ci-auth. |
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, aliased mutation batches, webhook verification. `FakeGitHub` behind the `testing` feature. |
-| `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup, and writes to GitHub: inline edits, the write-job queue, status sync), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci) and `replica` (what a workspace snapshot holds). |
+| `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup, and writes to GitHub: inline edits, the write-job queue, status sync), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci), `replica` (what a workspace snapshot holds) and `search` (the index of issue text and vectors, the indexer, hybrid queries). |
 | `circular-client` | The typed HTTP client, the reconnecting workspace `Watch`, `Replica`, the pure reducer the GUI wraps, and `Pending`, the optimistic overlay beside it. Builds for wasm. |
 | `circular` | The binary: `serve`, `migrate` and `auth init`. |
 
-Plans 01–05 built these. Later plans add the GUI and the rest of the CLI (D50).
+Plans 01–06 built these. Later plans add the GUI and the rest of the CLI (D50).
 
 ## Commands
 
@@ -45,10 +45,14 @@ just migrate        # runs `circular migrate` (up by default)
 cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCULAR_LIVE_* are set (plan 02 §8.2)
 ```
 
+The dev shell sets `CIRCULAR_MODEL_DIR` to the pinned bge-small model (D93), which
+`db_api_search_bge` uses. Other tests use the hash embedder (D95).
+
 Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. Their names start
 with `db_`, which `.config/nextest.toml` limits to 4 at a time; `db_api_` tests run one at a time.
-`tests/support` serves the real API over `FakeGitHub` for the `api` and `writes` suites; write tests
-run queued jobs with `SyncEngine::drain_jobs`.
+`tests/support` serves the real API over `FakeGitHub` for the `api`, `writes` and `search`
+suites; write tests run queued jobs with `SyncEngine::drain_jobs`, and search tests index with
+`Search::index_now`.
 
 ## Code style
 
@@ -78,5 +82,7 @@ run queued jobs with `SyncEngine::drain_jobs`.
 - `session` and `user_token` are private: their events carry no payload, enforced by a CHECK.
 - Writes to GitHub never store what they sent: they refetch through sync's writers with source
   `circular` and the acting user (plan 05 §1), so the store holds only what GitHub holds.
+- `search_docs` and `search_dirty` are derived from `objects` and can be rebuilt at will. `Tx`
+  marks an issue dirty whenever it or one of its comments is written.
 - The metadata codec must keep `MetaState::split(join(p, m)) == (p, Valid(m))`. A proptest runs
   10,000 cases of it.

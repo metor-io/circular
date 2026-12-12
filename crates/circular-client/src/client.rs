@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use circular_types::api::{
     CreateWorkspace, Exchange, FindProject, Invite, LoginParams, Me, ProjectCandidate,
-    SessionInfo, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
+    SearchResults, SessionInfo, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
 use circular_types::{
     BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
@@ -364,6 +364,27 @@ impl Client {
     /// The Project's workflows, for settings (D43).
     pub async fn workflows(&self, ws: &WorkspaceId) -> Result<Vec<Workflow>> {
         self.get(&format!("api/v1/workspaces/{ws}/workflows")).await
+    }
+
+    /// Searches `ws` (plan 06 §4). A query with no text returns its filters' matches in board
+    /// order; `after` continues such a list from a position.
+    pub async fn search(
+        &self,
+        ws: &WorkspaceId,
+        q: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<SearchResults> {
+        let mut req = self
+            .request(Method::GET, &format!("api/v1/workspaces/{ws}/search"))?
+            .query(&[("q", q)]);
+        if let Some(l) = limit {
+            req = req.query(&[("limit", l)]);
+        }
+        if let Some(a) = after {
+            req = req.query(&[("after", a)]);
+        }
+        Self::json(req).await
     }
 
     /// Watches `ws`, resuming after `since` (a snapshot's version), or live from now.

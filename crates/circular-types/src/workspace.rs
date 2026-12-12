@@ -119,6 +119,26 @@ pub enum StatusCategory {
 }
 
 impl StatusCategory {
+    /// Every category, in workflow order.
+    pub const ALL: [StatusCategory; 5] = [
+        Self::Backlog,
+        Self::Unstarted,
+        Self::Started,
+        Self::Done,
+        Self::Canceled,
+    ];
+
+    /// The category as written in queries and on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backlog => "backlog",
+            Self::Unstarted => "unstarted",
+            Self::Started => "started",
+            Self::Done => "done",
+            Self::Canceled => "canceled",
+        }
+    }
+
     /// Whether issues in this category are closed on GitHub.
     pub const fn is_closed(self) -> bool {
         matches!(self, Self::Done | Self::Canceled)

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::search::SearchConfig;
 use crate::auth::AuthConfig;
 use crate::error::{Result, ServerError};
 use crate::sync::{JobConfig, SyncConfig};
@@ -36,6 +37,9 @@ pub struct ServerConfig {
     /// Mutations per request in a bulk job.
     #[serde(default = "default_write_batch")]
     pub write_batch: usize,
+    /// `[server.search]` (plan 06 §6).
+    #[serde(default)]
+    pub search: SearchConfig,
     pub github: SyncConfig,
     pub auth: AuthConfig,
 }
@@ -97,6 +101,7 @@ impl ServerConfig {
             max_body_bytes: default_body(),
             write_workers: default_write_workers(),
             write_batch: default_write_batch(),
+            search: SearchConfig::default(),
             github,
             auth,
         }

@@ -50,7 +50,50 @@
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
       # pgvector ships with the dev Postgres so search (plan 06) needs no tooling change.
       postgres = pkgs.postgresql_17.withPackages (p: [p.pgvector]);
+      # bge-small-en-v1.5 (D34, D93), pinned to a Hugging Face revision. A file beside the binary,
+      # never inside it: the dev shell points CIRCULAR_MODEL_DIR at it and the image carries it.
+      modelRev = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a";
+      modelFile = name: hash:
+        pkgs.fetchurl {
+          url = "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/${modelRev}/${name}";
+          inherit hash;
+        };
+      bgeSmall = pkgs.runCommand "bge-small-en-v1.5" {} ''
+        dir=$out/share/circular/bge-small-en-v1.5
+        mkdir -p $dir
+        ln -s ${modelFile "config.json" "sha256-CU+OiRuTLyAAySz8ZjusTGIGn12K9bUnjEMGrvMIR1A="} $dir/config.json
+        ln -s ${modelFile "tokenizer.json" "sha256-0kGmDV6PBMwbKz6e96SSGye/Um2fYFCrkPkmeh+eXGY="} $dir/tokenizer.json
+        ln -s ${modelFile "model.safetensors" "sha256-PJ8xZlRHyJEVF2IHYiANIkWiUY1ucgisx4zZ2zF+Ia0="} $dir/model.safetensors
+      '';
+      modelDir = "${bgeSmall}/share/circular/bge-small-en-v1.5";
+      circular = craneLib.buildPackage (commonArgs
+        // {
+          inherit cargoArtifacts;
+          pname = "circular";
+          cargoExtraArgs = "-p circular";
+          doCheck = false;
+        });
     in {
+      packages =
+        {
+          default = circular;
+          inherit circular;
+          bge-small = bgeSmall;
+        }
+        // lib.optionalAttrs pkgs.stdenv.isLinux {
+          # The server image. Set `[server.search] model_dir = "/share/circular/bge-small-en-v1.5"`.
+          container = pkgs.dockerTools.buildLayeredImage {
+            name = "circular";
+            tag = "latest";
+            contents = [circular bgeSmall pkgs.cacert];
+            config = {
+              Entrypoint = ["/bin/circular"];
+              Cmd = ["serve"];
+              Env = ["SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"];
+            };
+          };
+        };
+
       checks = {
         clippy = craneLib.cargoClippy (commonArgs
           // {
@@ -75,6 +118,8 @@
         ];
         # Port 54339, so Circular's dev database runs next to metor-ci's on 54329.
         DATABASE_URL = "postgres://circular@127.0.0.1:54339/circular";
+        # The real embedding model, for `db_api_search_bge` and local servers.
+        CIRCULAR_MODEL_DIR = modelDir;
       };
     });
 }

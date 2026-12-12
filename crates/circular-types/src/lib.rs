@@ -20,6 +20,7 @@ pub mod meta;
 pub mod object;
 pub mod position;
 pub mod project;
+pub mod query;
 pub mod reserved;
 pub mod workspace;
 pub mod write;

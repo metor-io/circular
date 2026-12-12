@@ -4,6 +4,7 @@ mod error;
 mod extract;
 mod me;
 mod setup;
+mod search;
 mod signin;
 mod watch;
 mod workspaces;
@@ -33,6 +34,7 @@ use crate::config::{Limits, ServerConfig};
 use crate::db;
 use crate::error::Result;
 use crate::hub::Hub;
+use crate::search::Search;
 use crate::sync::SyncEngine;
 
 pub use extract::Caller;
@@ -45,6 +47,7 @@ pub struct AppState {
     pub sync: SyncEngine,
     pub hub: Hub,
     pub limits: Limits,
+    pub search: Search,
 }
 
 impl AppState {
@@ -52,6 +55,7 @@ impl AppState {
     pub fn new(pool: PgPool, auth: Auth, sync: SyncEngine) -> Self {
         Self {
             hub: Hub::new(pool.clone()),
+            search: Search::new(pool.clone(), None),
             pool,
             auth: Arc::new(auth),
             sync,
@@ -64,12 +68,22 @@ impl AppState {
     pub fn from_config(pool: PgPool, config: &ServerConfig) -> Result<Self> {
         let sync = SyncEngine::from_config(pool.clone(), config.github.clone())?;
         let auth = Auth::from_config(pool.clone(), sync.github().clone(), config.auth.clone())?;
-        Ok(Self::new(pool, auth, sync).with_limits(config.limits()))
+        let search = Search::from_config(pool.clone(), &config.search)?;
+        Ok(Self::new(pool, auth, sync)
+            .with_limits(config.limits())
+            .with_search(search))
     }
 
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Replaces search, to give it a model.
+    #[must_use]
+    pub fn with_search(mut self, search: Search) -> Self {
+        self.search = search;
         self
     }
 
@@ -88,6 +102,7 @@ impl AppState {
         self.hub.start(shutdown.clone(), &tracker);
         let workers = self.sync.spawn();
         let jobs = self.sync.spawn_jobs(self.auth.clone(), self.limits.jobs);
+        tracker.spawn(self.search.clone().run(shutdown.clone()));
         tracker.spawn(prune_loop(
             self.pool.clone(),
             self.sync.clone(),
@@ -149,6 +164,7 @@ pub fn router(state: AppState) -> Router {
             get(workspaces::get).patch(setup::update).delete(setup::remove),
         )
         .route("/workspaces/{ws}/snapshot", get(workspaces::snapshot))
+        .route("/workspaces/{ws}/search", get(search::search))
         .route("/workspaces/{ws}/watch", get(watch::watch))
         .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
         .route(

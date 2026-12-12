@@ -56,6 +56,9 @@ pub enum ServerError {
     },
     #[error("configuration: {0}")]
     Config(String),
+    /// The embedding model couldn't be loaded or run.
+    #[error("embedding model: {0}")]
+    Model(String),
     #[error("serving http: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -83,6 +86,7 @@ impl ServerError {
             Self::UserTokenMissing { .. } => Code::UserTokenMissing,
             Self::Api { code, .. } => *code,
             Self::Config(_) => Code::ServerConfig,
+            Self::Model(_) => Code::ModelInvalid,
             Self::Io(_) => Code::ServerIo,
         }
     }

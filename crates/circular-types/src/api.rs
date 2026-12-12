@@ -8,7 +8,8 @@ use crate::codes::Code;
 use crate::event::Event;
 use crate::github::{Comment, Label, Milestone, Repo, User};
 use crate::ids::{
-    FieldId, IssueId, LabelId, MilestoneId, OptionId, RepoId, SessionId, UserId, WorkspaceId,
+    CommentId, FieldId, IssueId, LabelId, MilestoneId, OptionId, RepoId, SessionId, UserId,
+    WorkspaceId,
 };
 use crate::issue::{Issue, IssueState};
 use crate::meta::MetaState;
@@ -437,4 +438,55 @@ pub(crate) mod double_option {
     ) -> Result<Option<Option<T>>, D::Error> {
         Option::<T>::deserialize(d).map(Some)
     }
+}
+
+/// `GET /api/v1/workspaces/{ws}/search`'s answer (plan 06 §4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    /// Whether meaning-based results were possible: the server has a model.
+    pub semantic: bool,
+}
+
+/// One issue found. Clients look the issue up in their replica.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub issue: IssueId,
+    /// The fused score; only the order means anything.
+    pub score: f64,
+    pub matched: MatchedBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<Snippet>,
+}
+
+/// Why an issue is a hit.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedBy {
+    /// Its words matched.
+    Text,
+    /// Its meaning was near the query's.
+    Meaning,
+    Both,
+    /// The query named it (`repo#123`).
+    Reference,
+    /// A filter-only query: it passed the filters.
+    Filter,
+}
+
+/// Where a hit matched, with the matched words as byte ranges into `text` (gap-fill 3).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Snippet {
+    pub source: SnippetSource,
+    pub text: String,
+    pub highlights: Vec<[u32; 2]>,
+}
+
+/// The part of an issue a snippet comes from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "in", rename_all = "snake_case")]
+pub enum SnippetSource {
+    Title,
+    Body,
+    Comment { id: CommentId },
 }

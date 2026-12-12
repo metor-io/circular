@@ -167,6 +167,7 @@ impl Tx {
             event_payload(&row),
         )
         .await?;
+        self.mark_search(T::TYPE, &row.id, &payload).await?;
         let changes = FieldChange::diff(T::TYPE, None, Some(&payload));
         self.field_events(
             seq,
@@ -212,6 +213,7 @@ impl Tx {
             event_payload(&row),
         )
         .await?;
+        self.mark_search(T::TYPE, &row.id, &payload).await?;
         let changes = FieldChange::diff(T::TYPE, Some(&before), Some(&payload));
         self.field_events(
             seq,
@@ -242,9 +244,29 @@ impl Tx {
             .await?;
         self.event(seq, T::TYPE, id, workspace.as_deref(), "delete", None)
             .await?;
+        self.mark_search(T::TYPE, id, &before).await?;
         let changes = FieldChange::diff(T::TYPE, Some(&before), None);
         self.field_events(seq, T::TYPE, id, workspace.as_deref(), &changes, provenance)
             .await
+    }
+
+    /// Marks the issue behind an issue or comment write for reindexing (plan 06 §3.2), in this
+    /// transaction, so no write can skip the index. The indexer deletes documents of issues
+    /// that are gone.
+    async fn mark_search(&mut self, ty: ObjectType, id: &str, payload: &Value) -> Result<()> {
+        let issue = match ty {
+            ObjectType::Issue => id,
+            ObjectType::Comment => match payload.get("issue").and_then(Value::as_str) {
+                Some(i) => i,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        sqlx::query("INSERT INTO search_dirty (issue) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(issue)
+            .execute(&mut *self.txn)
+            .await?;
+        Ok(())
     }
 
     /// Allocates the next version and event sequence number.

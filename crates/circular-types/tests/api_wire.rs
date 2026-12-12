@@ -193,3 +193,41 @@ fn secrets_are_redacted() {
     let t = TokenResponse { token: "tok".into() };
     assert!(!format!("{t:?}").contains("tok"));
 }
+
+#[test]
+fn search_results() {
+    golden(
+        SearchResults {
+            hits: vec![
+                SearchHit {
+                    issue: node("I_1"),
+                    score: 0.5,
+                    matched: MatchedBy::Both,
+                    snippet: Some(Snippet {
+                        source: SnippetSource::Comment { id: node("IC_1") },
+                        text: "the crash again".into(),
+                        highlights: vec![[4, 9]],
+                    }),
+                },
+                SearchHit {
+                    issue: node("I_2"),
+                    score: 1.0,
+                    matched: MatchedBy::Reference,
+                    snippet: None,
+                },
+            ],
+            semantic: true,
+        },
+        json!({
+            "hits": [
+                {"issue": "I_1", "score": 0.5, "matched": "both", "snippet": {
+                    "source": {"in": "comment", "id": "IC_1"},
+                    "text": "the crash again",
+                    "highlights": [[4, 9]]}},
+                {"issue": "I_2", "score": 1.0, "matched": "reference"}
+            ],
+            "semantic": true
+        }),
+    );
+    golden(SnippetSource::Title, json!({"in": "title"}));
+}

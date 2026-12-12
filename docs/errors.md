@@ -22,6 +22,7 @@
 | CIR-1014 | `bad_request` | 400 | the request was malformed; see the message |
 | CIR-1015 | `mapping_invalid` | 422 | a mapped field is missing from the Project or has the wrong type for its role |
 | CIR-1016 | `patch_invalid` | 422 | the edit names a field, option or value this workspace doesn't have; see the message |
+| CIR-1017 | `query_invalid` | 422 | the search query has a term that doesn't parse or names nothing in this workspace; see the message |
 
 ## Auth (2000–2999)
 
@@ -58,6 +59,7 @@
 | CIR-3011 | `server_config` | – | fix the server configuration file; see the message |
 | CIR-3012 | `server_io` | – | the server could not bind or serve its socket; check the listen address |
 | CIR-3013 | `edit_conflict` | 409 | the description changed on GitHub since you started editing; merge your text into the current version and save again |
+| CIR-3014 | `model_invalid` | – | the embedding model directory must hold bge-small-en-v1.5's model.safetensors, tokenizer.json and config.json |
 
 ## GitHub and sync (4000–4999)
 

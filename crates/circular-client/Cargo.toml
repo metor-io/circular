@@ -19,6 +19,7 @@ tracing.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 futures-util.workspace = true
 url.workspace = true
+chrono.workspace = true
 
 # The WebSocket transport, timers and randomness differ by target (D50), as in metor-ci.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
