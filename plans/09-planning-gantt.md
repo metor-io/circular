@@ -249,3 +249,28 @@ preview runs at most a few times a second.
 3. **The extent** reaches 8 weeks before the first bar and 26 weeks after the last.
 4. **Ghosts for rows not shown** are only counted, by the owner, in the plot's corner.
 5. **A link dropped on its own bar** cancels.
+
+## Implementation notes
+
+Built in metor `a545339c` (`libs/metor-gpui/src/plan/`), pinned in Circular.
+
+1. **Scrolling is the widget's own.** It keeps `left`, a fractional day at the plot's left edge,
+   and `top` in pixels, rather than using a scroll container. Rows are one height and days one
+   width, so every hit test is arithmetic. The view is clamped to the extent in gap-fill 3.
+2. **A press becomes a drag after 4 px.** While a drag is under way the widget listens at the
+   window for moves, the release and Escape, so a drag that leaves the plot keeps going. Bar drags
+   scroll at the left and right edges, label drags at the top and bottom, and link drags at all
+   four, using `EdgeScroll::speed`.
+3. **Moves snap by the day under the pointer; resizes by the nearest day boundary.** A drawn bar
+   runs from the day pressed to the day under the pointer. `Moving` fires as the drag starts and
+   again each time the days change, so an owner recomputes ghosts once per day, not per frame.
+4. **Link handles** are 8 px squares 4 px past each end of a hovered bar. A link drag snaps to
+   whichever end of the bar under the pointer is nearer, and a drop on the bar it started from
+   cancels (gap-fill 5).
+5. **Reordering asks `can_reorder` for each target.** A refused target draws nothing and shows
+   the not-allowed cursor. A row is dropped Before, After or Into another by the upper, lower or
+   middle third of its height.
+6. **The wheel**: horizontal travel, or vertical with Shift, pans; with ⌘ or Ctrl, every 40 px
+   steps the scale, keeping the day under the pointer in place; otherwise it scrolls rows.
+7. **Not yet measured:** gallery page (28 tasks in four epics) hasn't been timed at 200 rows in a
+   browser. That's for the browser pass with plan 10's first screen.
