@@ -523,3 +523,28 @@ As metor-ci (D66):
      drops expired ones on each access. `AppState.lookups` holds it.
    - Client: `lookup_repos`, `lookup_labels`, `lookup_milestones`, `lookup_assignees`,
      `lookup_issues`. Test: `tests/lookup.rs`.
+4. **Step 4: metor-gpui widgets.** Branch `sphw/circular-widgets` in a worktree at
+   `~/code/metor-circular-widgets`, cut from `origin/sphw/official-gpui` (b42cc038, a little
+   past the ec690bff pin). Pushed, and the workspace pins `metor-gpui` to its rev
+   (c59b2416).
+   - **`Toast` already existed** on that base (`Toasts`, failures sticky, four at most), so it
+     needed nothing.
+   - **`fuzzy::FuzzyMatch`**: in-order, case-insensitive matching that prefers word starts and
+     runs, unless a word start would strand the rest of the query. Byte positions for
+     highlighting.
+   - **`Picker`** (an entity): a text field over a virtualized list of `PickerItem`s grouped by
+     section, ranked within each section. Single choice emits `Picked`; `.multiple()` toggles
+     and stays open. `QueryChanged` lets the host run lookups and `set_items` keeps the
+     highlight; `set_loading` shows "Searching…". ↑↓, ctrl-n/p, page keys, Enter, Escape.
+   - **`Palette`**: a `Picker` centered over a scrim, so the palette and every picker are one
+     widget (§8).
+   - **`DatePicker`** (an entity): a Monday-first month grid; arrows, page keys, Home, Enter,
+     Backspace clears, and typed `2026-12-31` or `12/31` picks without walking the grid.
+   - **`Avatar`**: initials on a theme line color chosen by FNV-1a of the lowercased name,
+     with the image drawn over them when it loads.
+   - **`Tabs`**: an underlined row with optional counts, for `PageHeader::tabs`.
+   - The web gallery has a Pickers page and a command palette.
+   - Metor's flake can't provide Rust 1.100 yet (its rust-overlay lock is older), so the branch
+     is built and tested in Circular's dev shell. Its tests need `gpui_platform`'s native font
+     and windowing libraries, which that shell lacks; they were run with those added by
+     `nix shell` (70 pass). Clippy and a wasm check are clean.
