@@ -2,18 +2,20 @@
 
 use circular_types::{CreateIssue, IssueId, RepoId, StatusCategory};
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Render, Window, anchored, deferred, div, point, prelude::*, px,
+    AnyElement, App, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Render, Window, anchored, deferred, div, point,
+    prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, DialogButton, Icon, Modal, Palette, Picker, PickerEvent, PickerItem, StateTone,
-    TextField, TextFieldHost, Toasts, TooltipText, primary_modifier, theme,
+    Avatar, DialogButton, Icon, Modal, StateTone, TextField, TextFieldHost, Toasts, TooltipText,
+    primary_modifier, theme,
 };
 
 use crate::layout::ordered_statuses;
 use crate::settings::Settings;
 use crate::views::common::{option_color, priority_icon, status_icon};
-use crate::views::fields::{Field, FieldOverlay, Values, value_text};
+use crate::views::fields::{self, Field, Values, value_text};
+use crate::views::menu::{self, Choice, Kind, Overlay, Pick};
 use crate::views::list::issue_path;
 use crate::workspace::WorkspaceState;
 
@@ -26,13 +28,6 @@ pub struct Closed;
 enum Part {
     Title,
     Body,
-}
-
-enum Overlay {
-    Field(FieldOverlay),
-    Repo(Entity<Picker>),
-    /// The properties the inline shape keeps behind its "…" chip.
-    More(Entity<Picker>),
 }
 
 /// A draft issue, created with ⌘Enter.
@@ -102,14 +97,15 @@ impl CreateModal {
         self
     }
 
-    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        self.focus.focus(window, cx);
-        cx.notify();
+    fn close_overlay(&mut self, id: EntityId, _window: &mut Window, cx: &mut Context<Self>) {
+        if Overlay::is(&self.overlay, id) {
+            self.overlay = None;
+            cx.notify();
+        }
     }
 
     fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
-        let choices = FieldOverlay::choices(field, &self.workspace.read(cx).replica, std::slice::from_ref(&self.values));
+        let choices = fields::choices(field, &self.workspace.read(cx).replica, std::slice::from_ref(&self.values));
         let this = cx.entity().downgrade();
         let apply = move |patch: circular_types::IssuePatch, cx: &mut App| {
             let _ = this.update(cx, |m, cx| {
@@ -117,41 +113,37 @@ impl CreateModal {
                 cx.notify();
             });
         };
-        let o = FieldOverlay::open(field, choices, apply, Self::close_overlay, window, cx);
-        self.overlay = Some(Overlay::Field(o));
+        self.overlay = Some(fields::open(field, choices, apply, Self::close_overlay, window, cx));
         cx.notify();
     }
 
     fn open_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let w = self.workspace.read(cx);
-        let mut items: Vec<PickerItem> = w
+        let mut items: Vec<Choice> = w
             .replica
             .repos
             .values()
             .filter(|r| !r.spec.archived)
             .map(|r| {
-                PickerItem::new(r.id.to_string(), format!("{}/{}", r.spec.owner, r.spec.name))
+                Choice::new(r.id.to_string(), format!("{}/{}", r.spec.owner, r.spec.name))
                     .checked(self.values.repo.as_ref() == Some(&r.id))
             })
             .collect();
         items.sort_by(|a, b| a.label.cmp(&b.label));
-        let picker = cx.new(|cx| Picker::new("Repository…", items, cx).width(420.0));
-        cx.subscribe_in(&picker, window, |m, _, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Picked(id) => {
-                let repo = RepoId::from(id.to_string());
-                if m.values.repo.as_ref() != Some(&repo) {
-                    // Labels belong to a repo.
-                    m.values.labels.clear();
-                }
-                m.values.repo = Some(repo);
-                m.close_overlay(window, cx);
+        let on_pick = |m: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Chose(id) = pick else {
+                return;
+            };
+            let repo = RepoId::from(id.to_string());
+            if m.values.repo.as_ref() != Some(&repo) {
+                // Labels belong to a repo.
+                m.values.labels.clear();
             }
-            PickerEvent::Dismissed => m.close_overlay(window, cx),
-            _ => {}
-        })
-        .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.overlay = Some(Overlay::Repo(picker));
+            m.values.repo = Some(repo);
+            cx.notify();
+        };
+        let menu = menu::open(items, Kind::One, "Repository…", on_pick, Self::close_overlay, window, cx);
+        self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
 
@@ -241,29 +233,23 @@ impl CreateModal {
     /// set, and wait behind "…" until then.
     const CHIPS: [Field; 3] = [Field::Priority, Field::Assignees, Field::Labels];
 
-    /// Opens the picker of the properties behind the inline shape's "…" chip.
+    /// The properties behind the inline shape's "…" chip.
+    fn more() -> impl Iterator<Item = Field> {
+        Field::ALL.into_iter().filter(|f| *f != Field::Status && !Self::CHIPS.contains(f))
+    }
+
+    /// Opens the menu of the properties behind the inline shape's "…" chip.
     fn open_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = Field::ALL
-            .into_iter()
-            .filter(|f| *f != Field::Status && !Self::CHIPS.contains(f))
-            .enumerate()
-            .map(|(ix, f)| PickerItem::new(ix.to_string(), f.label()))
-            .collect();
-        let picker = cx.new(|cx| Picker::new("Set a property…", items, cx).width(300.0));
-        cx.subscribe_in(&picker, window, |m, _, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Picked(id) => {
-                let more = Field::ALL.into_iter().filter(|f| *f != Field::Status && !Self::CHIPS.contains(f));
-                match id.parse::<usize>().ok().and_then(|ix| more.into_iter().nth(ix)) {
-                    Some(field) => m.open(field, window, cx),
-                    None => m.close_overlay(window, cx),
-                }
+        let items = Self::more().enumerate().map(|(ix, f)| Choice::new(ix.to_string(), f.label())).collect();
+        let on_pick = |m: &mut Self, pick: Pick, window: &mut Window, cx: &mut Context<Self>| {
+            if let Pick::Chose(id) = pick
+                && let Some(field) = id.parse::<usize>().ok().and_then(|ix| Self::more().nth(ix))
+            {
+                m.open(field, window, cx);
             }
-            PickerEvent::Dismissed => m.close_overlay(window, cx),
-            _ => {}
-        })
-        .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.overlay = Some(Overlay::More(picker));
+        };
+        let menu = menu::open(items, Kind::One, "Set a property…", on_pick, Self::close_overlay, window, cx);
+        self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
 
@@ -424,7 +410,7 @@ impl CreateModal {
                     .child(button("composer-create", "Create", true).on_click(cx.listener(|m, _, _, cx| m.create(cx)))),
             );
         // The pickers float over the whole window, not the card: it sits inside a scrolled page.
-        let overlay = self.render_overlay(cx).map(|o| {
+        let overlay = self.render_overlay().map(|o| {
             let size = window.viewport_size();
             deferred(anchored().position(point(px(0.0), px(0.0))).child(div().w(size.width).h(size.height).child(o)))
                 .with_priority(1)
@@ -433,12 +419,8 @@ impl CreateModal {
     }
 
     /// The picker open over the draft, if any.
-    fn render_overlay(&self, cx: &App) -> Option<AnyElement> {
-        match &self.overlay {
-            Some(Overlay::Field(o)) => Some(o.render(cx)),
-            Some(Overlay::Repo(p) | Overlay::More(p)) => Some(Palette::new(p.clone()).into_any_element()),
-            None => None,
-        }
+    fn render_overlay(&self) -> Option<AnyElement> {
+        self.overlay.as_ref().map(Overlay::render)
     }
 }
 
@@ -575,7 +557,7 @@ impl Render for CreateModal {
                 .on_click(cx.listener(|m, _, _, cx| m.create(cx))),
             )
             .on_dismiss(cx.listener(|_, _, _, cx| cx.emit(Closed)));
-        let overlay = self.render_overlay(cx);
+        let overlay = self.render_overlay();
         div().absolute().inset_0().child(modal).children(overlay).into_any_element()
     }
 }

@@ -10,13 +10,12 @@ use circular_types::{
     IssueId, IssuePatch, IterationId, LabelId, OptionId, Priority, RepoId, SetEdit,
     StatusCategory, UserId,
 };
-use gpui::{AnyElement, App, Context, Entity, Focusable, IntoElement, Styled, Window, div, prelude::*, px};
-use metor_gpui::{
-    Avatar, DatePicker, DatePickerEvent, Leading, Palette, Picker, PickerEvent, PickerItem, theme,
-};
+use gpui::{App, AppContext, Context, Entity, EntityId, Focusable, Window};
+use metor_gpui::{Avatar, DatePicker, DatePickerEvent, Leading};
 
 use crate::layout::{ordered_statuses, priority_label};
 use crate::views::common::{from_jiff, hex_color, option_color, to_jiff};
+use crate::views::menu::{self, Choice, Kind, Overlay, Pick};
 use crate::workspace::WorkspaceState;
 
 /// A property a picker edits.
@@ -172,93 +171,71 @@ impl Values {
     }
 }
 
-/// A picker open over something, for its owner to draw.
-pub enum FieldOverlay {
-    Picker(Entity<Picker>),
-    Date(Entity<DatePicker>),
-}
-
-impl FieldOverlay {
-    /// Opens the picker for `field` and focuses it: the choices [`Self::choices`] gives. A
-    /// pick becomes a patch for `apply`; `close` runs when the picker is done.
-    pub fn open<T: 'static>(
-        field: Field,
-        (items, date): (Vec<PickerItem>, Option<NaiveDate>),
-        apply: impl Fn(IssuePatch, &mut App) + 'static,
-        close: fn(&mut T, &mut Window, &mut Context<T>),
-        window: &mut Window,
-        cx: &mut Context<T>,
-    ) -> Self {
-        if field.is_date() {
-            let value = date.map(to_jiff);
-            let picker = cx.new(|cx| DatePicker::new(value, cx));
-            cx.subscribe_in(&picker, window, move |this, _, event: &DatePickerEvent, window, cx| {
-                if let DatePickerEvent::Picked(date) = event {
-                    let date = date.map(from_jiff);
-                    let patch = match field {
-                        Field::Start => IssuePatch {
-                            start: Some(date),
-                            ..Default::default()
-                        },
-                        _ => IssuePatch {
-                            target: Some(date),
-                            ..Default::default()
-                        },
-                    };
-                    apply(patch, cx);
-                }
-                close(this, window, cx);
-            })
-            .detach();
-            picker.read(cx).focus_handle(cx).focus(window, cx);
-            return Self::Date(picker);
-        }
-        let picker = cx.new(|cx| {
-            let p = Picker::new(field.placeholder(), items, cx).width(360.0);
-            if field.multiple() { p.multiple() } else { p }
-        });
-        cx.subscribe_in(&picker, window, move |this, _, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Picked(id) => {
-                if let Some(patch) = patch_for(field, id) {
-                    apply(patch, cx);
-                }
-                close(this, window, cx);
+/// Opens the picker for `field` and focuses it: the choices [`choices`] gives, as a menu, or
+/// the date picker. A pick becomes a patch for `apply`; `close` runs with the overlay's id
+/// when it is done.
+pub fn open<T: 'static>(
+    field: Field,
+    (items, date): (Vec<Choice>, Option<NaiveDate>),
+    apply: impl Fn(IssuePatch, &mut App) + 'static,
+    close: fn(&mut T, EntityId, &mut Window, &mut Context<T>),
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Overlay {
+    if field.is_date() {
+        let value = date.map(to_jiff);
+        let picker = cx.new(|cx| DatePicker::new(value, cx));
+        let parent = window.focused(cx);
+        cx.subscribe_in(&picker, window, move |this, picker, event: &DatePickerEvent, window, cx| {
+            if let DatePickerEvent::Picked(date) = event {
+                let date = date.map(from_jiff);
+                let patch = match field {
+                    Field::Start => IssuePatch {
+                        start: Some(date),
+                        ..Default::default()
+                    },
+                    _ => IssuePatch {
+                        target: Some(date),
+                        ..Default::default()
+                    },
+                };
+                apply(patch, cx);
             }
-            PickerEvent::Toggled { id, checked } => {
-                if let Some(patch) = toggle_patch(field, id, *checked) {
-                    apply(patch, cx);
-                }
+            if let Some(parent) = &parent {
+                parent.focus(window, cx);
             }
-            PickerEvent::Dismissed => close(this, window, cx),
-            PickerEvent::QueryChanged(_) => {}
+            close(this, picker.entity_id(), window, cx);
         })
         .detach();
         picker.read(cx).focus_handle(cx).focus(window, cx);
-        Self::Picker(picker)
+        return Overlay::Date(picker);
     }
+    let kind = if field.multiple() { Kind::Several } else { Kind::One };
+    let menu = menu::open(
+        items,
+        kind,
+        field.placeholder(),
+        move |_, pick, _, cx| {
+            let patch = match pick {
+                Pick::Chose(id) => patch_for(field, &id),
+                Pick::Toggled(id, on) => toggle_patch(field, &id, on),
+            };
+            if let Some(patch) = patch {
+                apply(patch, cx);
+            }
+        },
+        close,
+        window,
+        cx,
+    );
+    Overlay::Menu(menu)
+}
 
-    /// The choices for `field` over `values`: picker items, or the date a date picker starts at.
-    pub fn choices(field: Field, replica: &Replica, values: &[Values]) -> (Vec<PickerItem>, Option<NaiveDate>) {
-        let date = values.first().and_then(|v| v.date(field));
-        let items = if field.is_date() { Vec::new() } else { picker_items(field, replica, values) };
-        (items, date)
-    }
-
-    /// The picker, floating over its owner.
-    pub fn render(&self, cx: &App) -> AnyElement {
-        match self {
-            Self::Picker(p) => Palette::new(p.clone()).into_any_element(),
-            Self::Date(p) => div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .justify_center()
-                .pt(px(120.0))
-                .bg(theme(cx).scrim())
-                .child(p.clone())
-                .into_any_element(),
-        }
-    }
+/// The choices for `field` over `values`: menu choices, or the date a date picker starts at.
+pub fn choices(field: Field, replica: &Replica, values: &[Values]) -> (Vec<Choice>, Option<NaiveDate>) {
+    let date = values.first().and_then(|v| v.date(field));
+    let items = if field.is_date() { Vec::new() } else { picker_items(field, replica, values) };
+    (items, date)
 }
 
 /// Opens `field` for `issues` with edits going to the workspace: one issue's edit, or a
@@ -267,26 +244,26 @@ pub fn open_for_issues<T: 'static>(
     field: Field,
     workspace: &Entity<WorkspaceState>,
     issues: Vec<IssueId>,
-    close: fn(&mut T, &mut Window, &mut Context<T>),
+    close: fn(&mut T, EntityId, &mut Window, &mut Context<T>),
     window: &mut Window,
     cx: &mut Context<T>,
-) -> Option<FieldOverlay> {
+) -> Option<Overlay> {
     let w = workspace.read(cx);
     let values = Values::of_all(&w.replica, &w.pending, &issues);
     if values.is_empty() {
         return None;
     }
-    let choices = FieldOverlay::choices(field, &w.replica, &values);
+    let choices = choices(field, &w.replica, &values);
     let workspace = workspace.clone();
     let apply = move |patch: IssuePatch, cx: &mut App| {
         let issues = issues.clone();
         workspace.update(cx, |w, cx| w.edit_all(issues, patch, cx));
     };
-    Some(FieldOverlay::open(field, choices, apply, close, window, cx))
+    Some(open(field, choices, apply, close, window, cx))
 }
 
 /// The choices for `field`, checked where every one of `values` already has them.
-pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<PickerItem> {
+pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<Choice> {
     let all = |f: &dyn Fn(&Values) -> bool| !values.is_empty() && values.iter().all(f);
     let ws = replica.workspace.as_ref().map(|w| &w.spec);
     match field {
@@ -297,7 +274,7 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<P
                     .and_then(|w| w.statuses.iter().find(|s| s.id.as_ref() == id))
                     .map_or(gpui::rgb(0x8b949e).into(), |s| option_color(&s.color));
                 let checked = all(&|v| v.status.as_ref().is_some_and(|s| s.as_ref() == id));
-                PickerItem::new(id.clone(), name)
+                Choice::new(id.clone(), name)
                     .leading(Leading::Swatch(color))
                     .hint(category_label(category))
                     .checked(checked)
@@ -308,7 +285,7 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<P
             .map(|p| {
                 let id = p.map_or("none".to_string(), |p| priority_label(p).to_lowercase());
                 let label = p.map_or("No priority", priority_label);
-                PickerItem::new(id, label).checked(all(&|v| v.priority == p))
+                Choice::new(id, label).checked(all(&|v| v.priority == p))
             })
             .collect(),
         Field::Assignees => {
@@ -328,7 +305,7 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<P
             users
                 .into_iter()
                 .map(|u| {
-                    PickerItem::new(u.id.to_string(), u.spec.login.clone())
+                    Choice::new(u.id.to_string(), u.spec.login.clone())
                         .leading(Leading::Avatar(
                             Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone()),
                         ))
@@ -348,7 +325,7 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<P
             labels
                 .into_iter()
                 .map(|l| {
-                    PickerItem::new(l.id.to_string(), l.spec.name.clone())
+                    Choice::new(l.id.to_string(), l.spec.name.clone())
                         .leading(Leading::Swatch(hex_color(&l.spec.color)))
                         .checked(all(&|v| v.labels.contains(&l.id)))
                 })
@@ -356,18 +333,18 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<P
         }
         Field::Estimate => {
             let scale = ws.map(|w| w.estimate_scale).unwrap_or_default();
-            std::iter::once(PickerItem::new("none", "No estimate").checked(all(&|v| v.estimate.is_none())))
+            std::iter::once(Choice::new("none", "No estimate").checked(all(&|v| v.estimate.is_none())))
                 .chain(scale.values().iter().map(|e| {
-                    PickerItem::new(e.to_string(), scale.label(*e))
+                    Choice::new(e.to_string(), scale.label(*e))
                         .checked(all(&|v| v.estimate == Some(*e)))
                 }))
                 .collect()
         }
         Field::Cycle => {
             let iterations = ws.map(|w| w.iterations.as_slice()).unwrap_or_default();
-            std::iter::once(PickerItem::new("none", "No cycle").checked(all(&|v| v.cycle.is_none())))
+            std::iter::once(Choice::new("none", "No cycle").checked(all(&|v| v.cycle.is_none())))
                 .chain(iterations.iter().rev().map(|it| {
-                    PickerItem::new(it.id.to_string(), it.title.clone())
+                    Choice::new(it.id.to_string(), it.title.clone())
                         .hint(it.start.format("%b %-d").to_string())
                         .checked(all(&|v| v.cycle.as_ref() == Some(&it.id)))
                 }))

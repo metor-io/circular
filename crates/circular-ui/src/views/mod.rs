@@ -8,6 +8,7 @@ pub mod fields;
 pub mod form;
 pub mod issue;
 pub mod list;
+pub mod menu;
 pub mod palette;
 pub mod setup;
 pub mod sidebar;

@@ -14,11 +14,11 @@ use circular_types::{
     BodyEdit, IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Focusable, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    AnyElement, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Icon, Markdown, Palette, Picker, PickerEvent, PickerItem, StateTone,
+    Avatar, CONTROL_RADIUS, Icon, Markdown, StateTone,
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
@@ -28,7 +28,8 @@ use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
 use crate::views::common::{fill, icon_action, release_outside, label_pill, option_color, priority_icon, status_icon};
 use crate::views::create::{Closed, CreateModal};
-use crate::views::fields::{Field, FieldOverlay, Values, open_for_issues, value_text};
+use crate::views::fields::{Field, Values, open_for_issues, value_text};
+use crate::views::menu::{self, Choice, Kind, Overlay, Pick};
 use crate::views::list::{issue_path, issue_route};
 use crate::workspace::WorkspaceState;
 
@@ -69,12 +70,6 @@ struct BodyEditor {
 }
 
 /// What floats over the view.
-enum Overlay {
-    Field(FieldOverlay),
-    /// A picker of issues for a relation.
-    Relation(Entity<Picker>),
-}
-
 /// An issue's view.
 pub struct IssueView {
     workspace: Entity<WorkspaceState>,
@@ -224,15 +219,16 @@ impl IssueView {
     pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         if let Some(o) = open_for_issues(field, &workspace, vec![self.issue.clone()], Self::close, window, cx) {
-            self.overlay = Some(Overlay::Field(o));
+            self.overlay = Some(o);
             cx.notify();
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        self.home.focus(window, cx);
-        cx.notify();
+    fn close(&mut self, id: EntityId, _window: &mut Window, cx: &mut Context<Self>) {
+        if Overlay::is(&self.overlay, id) {
+            self.overlay = None;
+            cx.notify();
+        }
     }
 
     fn save(&mut self, patch: IssuePatch, cx: &mut Context<Self>) {
@@ -396,7 +392,7 @@ impl IssueView {
         let Some(view) = w.pending.view(&w.replica, &self.issue) else {
             return;
         };
-        let mut items: Vec<PickerItem> = w
+        let mut items: Vec<Choice> = w
             .replica
             .issues
             .values()
@@ -404,15 +400,16 @@ impl IssueView {
             .filter_map(|i| {
                 let path = issue_path(&w.replica, &i.id)?;
                 Some(
-                    PickerItem::new(i.id.to_string(), i.spec.title.clone())
+                    Choice::new(i.id.to_string(), i.spec.title.clone())
                         .hint(format!("{}#{}", path.repo, path.number)),
                 )
             })
             .collect();
         items.sort_by(|a, b| a.label.cmp(&b.label));
-        let picker = cx.new(|cx| Picker::new("Blocked by…", items, cx).width(480.0));
-        cx.subscribe_in(&picker, window, |view, _, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Picked(id) => {
+        let on_pick = |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Chose(id) = pick else {
+                return;
+            };
                 view.save(
                     IssuePatch {
                         blocked_by: Some(SetEdit::Change {
@@ -423,14 +420,9 @@ impl IssueView {
                     },
                     cx,
                 );
-                view.close(window, cx);
-            }
-            PickerEvent::Dismissed => view.close(window, cx),
-            _ => {}
-        })
-        .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.overlay = Some(Overlay::Relation(picker));
+        };
+        let menu = menu::open(items, Kind::One, "Blocked by…", on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
 
@@ -1096,11 +1088,7 @@ impl Render for IssueView {
                 .p(px(12.0))
                 .child(self.render_properties(&values, cx))
         });
-        let overlay = match &self.overlay {
-            Some(Overlay::Field(o)) => Some(o.render(cx)),
-            Some(Overlay::Relation(p)) => Some(Palette::new(p.clone()).into_any_element()),
-            None => None,
-        };
+        let overlay = self.overlay.as_ref().map(Overlay::render);
         div()
             .relative()
             .size_full()

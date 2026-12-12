@@ -14,14 +14,14 @@ use circular_types::{
     IssueId, IssueState, Slug,
 };
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render,
     Subscription, Task, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Icon, Palette, Picker, PickerEvent, PickerItem, Table,
+    Avatar, CONTROL_RADIUS, Icon, Table,
     StateTone, TextField, TextFieldHost, Theme, theme,
 };
 
@@ -33,7 +33,8 @@ use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
-use crate::views::fields::{Field, FieldOverlay, open_for_issues};
+use crate::views::fields::{Field, open_for_issues};
+use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::table::IssueRows;
 use crate::views::common::{
     elbow, progress_pill,
@@ -52,8 +53,8 @@ type MenuAction = Box<dyn Fn(&mut IssueList, &mut Window, &mut Context<IssueList
 
 /// What floats over the list.
 enum Overlay {
-    Field(FieldOverlay),
-    Display(Entity<Picker>),
+    /// A property picker or the display options.
+    Picker(menu::Overlay),
     /// The right-click menu, at a point in the window.
     Menu(Point<Pixels>),
 }
@@ -451,12 +452,20 @@ impl IssueList {
     pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.targets();
         if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, Self::close, window, cx) {
-            self.overlay = Some(Overlay::Field(o));
+            self.overlay = Some(Overlay::Picker(o));
             cx.notify();
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, id: EntityId, _window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.overlay, Some(Overlay::Picker(o)) if o.id() == id) {
+            self.overlay = None;
+            cx.notify();
+        }
+    }
+
+    /// Closes the right-click menu and gives the keys back.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
         self.home.focus(window, cx);
         cx.notify();
@@ -464,28 +473,28 @@ impl IssueList {
 
     /// Opens the display options (§5.3).
     pub fn open_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = cx.new(|cx| {
-            Picker::new("Display options…", display_items(&self.display(cx)), cx)
-                .multiple()
-                .width(300.0)
-        });
-        cx.subscribe_in(&picker, window, |list, picker, event: &PickerEvent, window, cx| match event {
-            PickerEvent::Toggled { id, .. } => {
-                let view = list.view_key();
-                Settings::update(cx, |s| {
-                    let d = s.displays.entry(view).or_default();
-                    change_display(d, id);
-                });
-                let items = display_items(&list.display(cx));
-                picker.update(cx, |p, cx| p.set_items(items, cx));
-                list.relayout(cx);
+        // A pick can change others (one grouping at a time), so the choices follow the display.
+        let list = cx.weak_entity();
+        let mut shown: Option<Display> = None;
+        let live: menu::Live = Box::new(move |cx| {
+            let display = list.upgrade()?.read(cx).display(cx);
+            if shown.as_ref() == Some(&display) {
+                return None;
             }
-            PickerEvent::Dismissed | PickerEvent::Picked(_) => list.close(window, cx),
-            PickerEvent::QueryChanged(_) => {}
-        })
-        .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.overlay = Some(Overlay::Display(picker));
+            let choices = display_items(&display);
+            shown = Some(display);
+            Some(choices)
+        });
+        let on_pick = |list: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Toggled(id, _) = pick else {
+                return;
+            };
+            let view = list.view_key();
+            Settings::update(cx, |s| change_display(s.displays.entry(view).or_default(), &id));
+            list.relayout(cx);
+        };
+        let menu = menu::open_live(live, Kind::Several, "Display options…", on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));
         cx.notify();
     }
 
@@ -522,7 +531,7 @@ impl IssueList {
         let card = menu_card(cx)
             .id("row-menu")
             .occlude()
-            .on_mouse_down_out(cx.listener(|list, _, window, cx| list.close(window, cx)))
+            .on_mouse_down_out(cx.listener(|list, _, window, cx| list.close_menu(window, cx)))
             .child(item(0, "Status…", cx, field(Field::Status)))
             .child(item(1, "Priority…", cx, field(Field::Priority)))
             .child(item(2, "Assignees…", cx, field(Field::Assignees)))
@@ -539,7 +548,7 @@ impl IssueList {
                     if let Some(url) = &github {
                         platform::open_tab(url);
                     }
-                    list.close(window, cx);
+                    list.close_menu(window, cx);
                 }),
             ))
             .child(item(
@@ -550,7 +559,7 @@ impl IssueList {
                     if let Some(link) = &link {
                         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                     }
-                    list.close(window, cx);
+                    list.close_menu(window, cx);
                 }),
             ))
             .child(item(
@@ -561,7 +570,7 @@ impl IssueList {
                     if let Some(key) = &key {
                         cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
                     }
-                    list.close(window, cx);
+                    list.close_menu(window, cx);
                 }),
             ));
         floating("row-menu", Some(at), Anchor::TopLeft, card, cx)
@@ -961,32 +970,32 @@ pub fn issue_path(replica: &circular_client::Replica, issue: &IssueId) -> Option
     })
 }
 
-fn display_items(d: &Display) -> Vec<PickerItem> {
-    let mut items: Vec<PickerItem> = Grouping::ALL
+fn display_items(d: &Display) -> Vec<Choice> {
+    let mut items: Vec<Choice> = Grouping::ALL
         .iter()
         .map(|g| {
-            PickerItem::new(format!("group:{g:?}"), g.label())
+            Choice::new(format!("group:{g:?}"), g.label())
                 .section("Grouping")
                 .checked(d.grouping == *g)
         })
         .collect();
     items.extend(Order::ALL.iter().map(|o| {
-        PickerItem::new(format!("order:{o:?}"), o.label())
+        Choice::new(format!("order:{o:?}"), o.label())
             .section("Ordering")
             .checked(d.order == *o)
     }));
     items.push(
-        PickerItem::new("nested", "Show sub-issues nested")
+        Choice::new("nested", "Show sub-issues nested")
             .section("Options")
             .checked(d.nested),
     );
     items.push(
-        PickerItem::new("closed", "Show done and canceled in Active")
+        Choice::new("closed", "Show done and canceled in Active")
             .section("Options")
             .checked(d.show_closed),
     );
     items.extend(Prop::ALL.iter().map(|p| {
-        PickerItem::new(format!("prop:{p:?}"), p.label())
+        Choice::new(format!("prop:{p:?}"), p.label())
             .section("Properties")
             .checked(d.shows(*p))
     }));
@@ -1139,8 +1148,7 @@ impl Render for IssueList {
         };
         let marked = self.marked.len();
         let overlay = match &self.overlay {
-            Some(Overlay::Display(p)) => Some(Palette::new(p.clone()).into_any_element()),
-            Some(Overlay::Field(o)) => Some(o.render(cx)),
+            Some(Overlay::Picker(o)) => Some(o.render()),
             Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
             None => None,
         };

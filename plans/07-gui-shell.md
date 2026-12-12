@@ -777,9 +777,17 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
     sets the search's placeholder.
   - A command runs a frame after the palette closes, so the inspector's hand-back of focus
     to the root happens first.
-  - The property pickers, the repo picker and the workspace switcher still use `Picker` in
-    its palette mode. They need checked rows, multi-select, avatars and the date picker,
-    which the inspector's rows don't have yet.
+  - Every other menu is the inspector too (`views::menu`, metor `617a9496`): the property
+    pickers, the repo picker, the "…" properties, "Blocked by", the display options and the
+    workspace switcher. `menu::Choice` is the plain data a menu lists; `menu::open` makes
+    `CommandRow`s of it, with a leading icon, dot or avatar, a check, and `toggle` rows for
+    choices of several. The display options follow the display (`open_live`), since
+    picking one grouping unchecks the others. metor-gpui's `Picker` is gone.
+  - The workspace switcher is a centered menu now, not a dropdown under the sidebar header.
+  - The date picker stays its own menu card, placed where the menus are; inside the
+    inspector's view page it would be a card in a card.
+  - A menu's close names it (`EntityId`), so a menu opened from another (the "…" chip)
+    isn't closed when the first one finishes fading.
 - **Sub-issues as Linear shows them.**
   - "Add sub-issues" opens the create draft inline (`CreateModal::inline`): a card with
     the status icon and title, the description, and pill chips for repo, priority,

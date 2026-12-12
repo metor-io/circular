@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable, Global, IntoElement,
     KeyDownEvent, MouseButton, MouseMoveEvent, Render, Subscription, Task, WeakEntity, Window,
     div, prelude::*, px, relative,
 };
 use metor_gpui::chord::{ChordNode, Transient};
 use metor_gpui::{
-    Banner, Inspector, InspectorMode, Leading, Picker, PickerEvent, PickerItem,
-    SIDE_RAIL_WIDTH, StateTone, Toasts, font_family, theme,
+    Banner, Inspector, InspectorMode, Leading, SIDE_RAIL_WIDTH, StateTone, Toasts, font_family, theme,
 };
 
 use crate::platform;
@@ -22,6 +21,7 @@ use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
 use crate::keys::{self, Action, Scope};
 use crate::views::palette::{self, Command};
+use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::account::AccountPage;
 use crate::views::setup::SetupPage;
 use crate::views::workspace_settings::WorkspaceSettingsPage;
@@ -121,7 +121,7 @@ pub struct Root {
     sheet: bool,
     focus: FocusHandle,
     /// The workspace switcher, while open.
-    switcher: Option<Entity<Picker>>,
+    switcher: Option<Entity<Inspector>>,
     /// The sidebar width while its edge is dragged.
     resizing: Option<f32>,
     /// Why `/me` couldn't be loaded, shown with a retry.
@@ -515,44 +515,43 @@ impl Root {
         self.list = Some(list);
     }
 
-    /// Opens the workspace switcher under the sidebar's header.
+    /// Opens the workspace switcher.
     pub fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = Session::get(cx);
         let Some(me) = session.me.as_ref() else {
             return;
         };
         let current = self.workspace.as_ref().map(|w| w.read(cx).id.clone());
-        let mut items: Vec<PickerItem> = me
+        let mut items: Vec<Choice> = me
             .workspaces
             .iter()
             .map(|w| {
-                PickerItem::new(w.slug.to_string(), w.name.clone())
+                Choice::new(w.slug.to_string(), w.name.clone())
                     .leading(Leading::Avatar(metor_gpui::Avatar::new(w.name.clone())))
                     .hint(w.slug.to_string())
                     .checked(Some(&w.id) == current.as_ref())
             })
             .collect();
         if me.server_admin {
-            items.push(PickerItem::new("", "Create a workspace…").section("Admin"));
+            items.push(Choice::new("", "Create a workspace…").section("Admin"));
         }
-        let picker = cx.new(|cx| Picker::new("Switch workspace…", items, cx));
-        cx.subscribe(&picker, |root, _, event: &PickerEvent, cx| {
-            match event {
-                PickerEvent::Picked(slug) if slug.is_empty() => navigate(Route::Setup, cx),
-                PickerEvent::Picked(slug) => {
-                    if let Ok(slug) = slug.parse() {
-                        navigate(Route::issues(slug), cx);
-                    }
+        let on_pick = |_: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| match pick {
+            Pick::Chose(slug) if slug.is_empty() => navigate(Route::Setup, cx),
+            Pick::Chose(slug) => {
+                if let Ok(slug) = slug.parse() {
+                    navigate(Route::issues(slug), cx);
                 }
-                PickerEvent::Dismissed => {}
-                _ => return,
             }
-            root.switcher = None;
-            cx.notify();
-        })
-        .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.switcher = Some(picker);
+            Pick::Toggled(..) => {}
+        };
+        let on_close = |root: &mut Self, id: EntityId, _: &mut Window, cx: &mut Context<Self>| {
+            if root.switcher.as_ref().is_some_and(|s| s.entity_id() == id) {
+                root.switcher = None;
+                cx.notify();
+            }
+        };
+        let switcher = menu::open(items, Kind::One, "Switch workspace…", on_pick, on_close, window, cx);
+        self.switcher = Some(switcher);
         cx.notify();
     }
 
@@ -849,7 +848,6 @@ impl Render for Root {
             &self.route,
             self.workspace.as_ref(),
             collapsed,
-            self.switcher.clone(),
             cx,
         );
         root.on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _, cx| {
@@ -915,6 +913,7 @@ impl Render for Root {
         .when_some(self.peek.clone(), |root, peek| root.child(peek_popup(peek, cx)))
         .children(self.create.clone())
         .children(self.palette.clone())
+        .children(self.switcher.clone())
         .children(self.chord.clone())
         .when(self.sheet, |root| root.child(views::shortcuts(cx)))
         .children(Toasts::render(window, cx))

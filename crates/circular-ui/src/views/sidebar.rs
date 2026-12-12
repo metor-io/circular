@@ -1,9 +1,8 @@
 //! The sidebar (plan 07 §4.3): the workspace switcher, the workspace's views, then settings and
 //! the account. Collapsed (`[`), it is a rail of icons.
 
-use gpui::{Anchor, Entity, IntoElement, div, prelude::*, px};
-use metor_gpui::menu::floating;
-use metor_gpui::{Avatar, Icon, Picker, side_tab, side_tabs, theme};
+use gpui::{Entity, IntoElement, div, prelude::*, px};
+use metor_gpui::{Avatar, Icon, side_tab, side_tabs, theme};
 
 use crate::app::{Root, navigate};
 use crate::settings::Settings;
@@ -12,12 +11,11 @@ use crate::route::{MyTab, Route, Section, SettingsTab};
 use crate::session::Session;
 use crate::workspace::WorkspaceState;
 
-/// The sidebar for `route`. `switcher` is the open workspace switcher, drawn under the header.
+/// The sidebar for `route`.
 pub fn sidebar(
     route: &Route,
     workspace: Option<&Entity<WorkspaceState>>,
     compact: bool,
-    switcher: Option<Entity<Picker>>,
     cx: &mut gpui::Context<Root>,
 ) -> impl IntoElement + use<> {
     let theme = theme(cx);
@@ -54,9 +52,6 @@ pub fn sidebar(
                     .child(name),
             )
             .child(Icon::ChevronDown.svg(10.0, theme.text_tertiary))
-        })
-        .when_some(switcher, |h, picker| {
-            h.child(floating("workspace-switcher-menu", None, Anchor::TopLeft, div().mt(px(34.0)).child(picker), cx))
         });
     let toggle = || {
         let (icon, label) = if compact {
