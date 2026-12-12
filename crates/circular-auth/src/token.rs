@@ -132,7 +132,10 @@ impl SessionKey {
 
     /// Checks `token`'s signature and reads its claims. Anything wrong is `unauthenticated`.
     pub fn verify(&self, token: &str) -> Result<VerifiedToken, AuthError> {
-        let biscuit = Biscuit::from_base64(token.trim(), self.0.public()).map_err(unauth)?;
+        // Browsers send the token unpadded in a WebSocket subprotocol, where `=` isn't allowed.
+        let mut token = token.trim().to_owned();
+        token.extend(std::iter::repeat_n('=', (4 - token.len() % 4) % 4));
+        let biscuit = Biscuit::from_base64(&token, self.0.public()).map_err(unauth)?;
         let mut authorizer = AuthorizerBuilder::new()
             .set_limits(limits())
             .build(&biscuit)

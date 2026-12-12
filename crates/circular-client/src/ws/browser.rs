@@ -34,7 +34,9 @@ impl Socket {
     pub(crate) async fn connect(url: Url, token: Option<&str>) -> Result<Self> {
         let protocols = js_sys::Array::of1(&SUBPROTOCOL.into());
         if let Some(t) = token {
-            protocols.push(&format!("bearer.{t}").into());
+            // `=` isn't allowed in a subprotocol, and the constructor throws on it; the server
+            // pads the token again.
+            protocols.push(&format!("bearer.{}", t.trim_end_matches('=')).into());
         }
         let ws = WebSocket::new_with_str_sequence(url.as_str(), &protocols)
             .map_err(|e| Error::Transport(format!("cannot open {url}: {e:?}")))?;

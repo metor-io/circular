@@ -27,6 +27,24 @@ fn mint_verify_roundtrip() {
     assert_eq!(key.verify(&token).unwrap().claims, claims());
 }
 
+/// Browsers send the token without `=` padding, which a WebSocket subprotocol can't hold.
+#[test]
+fn unpadded_tokens_verify() {
+    let key = SessionKey::generate();
+    // Claims of different lengths, so some tokens are padded.
+    let mut padded = false;
+    for n in 0..3 {
+        let c = SessionClaims {
+            user: format!("U_{}", "x".repeat(n)).into(),
+            ..claims()
+        };
+        let token = key.mint(&c, SystemTime::now()).unwrap();
+        padded |= token.ends_with('=');
+        assert_eq!(key.verify(token.trim_end_matches('=')).unwrap().claims, c);
+    }
+    assert!(padded);
+}
+
 #[test]
 fn foreign_tampered_and_malformed_tokens_are_unauthenticated() {
     let key = SessionKey::generate();
