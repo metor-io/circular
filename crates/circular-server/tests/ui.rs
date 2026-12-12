@@ -786,26 +786,251 @@ async fn db_ui_board_mouse_drag(pool: PgPool) {
         let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
         let both = format!("No status: {i1} {i2}");
         ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
-        let mut vcx = gpui::VisualTestContext::from_window(w.into(), &ui.cx);
+        ui.mouse_drag(w, &i1, 310.0);
+        let todo = format!("Todo: {i1}");
+        let rest = format!("No status: {i2}");
+        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
+    })
+    .await;
+}
+
+/// Columns follow GitHub, lanes split them, the query filters, and folds stay.
+#[sqlx::test(migrations = false)]
+async fn db_ui_board_columns_and_lanes(pool: PgPool) {
+    Ui::run(pool, "/metor/board", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let runtime = ui.runtime.clone();
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let both = format!("No status: {i1} {i2}");
+        ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
+
+        // A move on GitHub's own board shows without a reload.
+        let project = ui.env.project.clone();
+        let status = ui.env.gh.field(&project, "Status");
+        let todo = ui.env.gh.option(&project, "Status", "Todo");
+        ui.env.gh.set_select(&ui.env.i1.1, &status, &todo);
+        let item = ui.env.i1.1.clone();
+        runtime.block_on(ui.env.item_event("edited", &item));
+        let rest = format!("No status: {i2}");
+        let in_todo = format!("Todo: {i1}");
+        ui.wait_columns(w, &[&rest, &in_todo, "In Progress: ", "Done: "]);
+
+        // Lanes by assignee: Alice's first, then No assignee. Empty lanes hide.
+        let alice = ui.env.alice_id.clone();
+        ui.env.gh.set_people_and_labels(&i2, None, &[&alice], &[], None);
+        runtime.block_on(ui.env.edit_issue(&i2));
+        ui.board_display(w, "lanes:Assignee");
+        assert_eq!(ui.lanes(w), ["alice", "No assignee"]);
+        let rest = format!("No status: {i2} | ");
+        let in_todo = format!("Todo:  | {i1}");
+        ui.wait_columns(w, &[&rest, &in_todo, "In Progress:  | ", "Done:  | "]);
+
+        // The query filters cards; lanes left empty hide.
+        ui.cx.update(|cx| navigate(Route::from("/metor/board?q=assignee:alice"), cx));
+        let only = format!("No status: {i2}");
+        ui.wait_columns(w, &[&only, "Todo: ", "In Progress: ", "Done: "]);
+        ui.cx.update(|cx| navigate(Route::from("/metor/board"), cx));
+        ui.wait_columns(w, &[&rest, &in_todo, "In Progress:  | ", "Done:  | "]);
+
+        // Quick-create in Alice's lane, as its cell's `+` opens it, assigns her and sets Todo.
+        w.update(&mut ui.cx, |root, window, cx| {
+            root.board().unwrap().clone().update(cx, |b, cx| b.quick_create(0, 1, window, cx));
+        })
+        .unwrap();
+        let composer = w
+            .read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).composer(cx))
+            .unwrap()
+            .expect("the quick-create card");
+        ui.cx.update(|cx| composer.update(cx, |m, _| m.set_title("In a lane")));
+        ui.keys(w, if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
+        ui.wait("the issue created in the lane", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                let Some(created) = ws.replica.issues.values().find(|i| i.spec.title == "In a lane") else {
+                    return false;
+                };
+                let status = ws.replica.item_of(&created.id).and_then(|i| i.spec.status.clone());
+                ws.pending.is_empty()
+                    && created.spec.assignees.iter().any(|a| a.to_string() == alice)
+                    && status.is_some_and(|s| ws.replica.workspace.as_ref().unwrap().spec.status(&s).unwrap().name == "Todo")
+            })
+            .unwrap()
+        });
+        let created = w
+            .read_with(&ui.cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.issues.values().find(|i| i.spec.title == "In a lane").unwrap().id.to_string()
+            })
+            .unwrap();
+        let rest = format!("No status: {i2} | ");
+        let in_todo = format!("Todo: {created} | {i1}");
+        ui.wait_columns(w, &[&rest, &in_todo, "In Progress:  | ", "Done:  | "]);
+
+        // A drop into Alice's lane assigns her.
+        let drop = circular_ui::board::Drop { cards: vec![IssueId::from(i1.clone())], lane: 0, column: 1, slot: 0 };
+        w.update(&mut ui.cx, |root, _, cx| {
+            root.board().unwrap().clone().update(cx, |b, cx| b.drop(&drop, false, cx));
+        })
+        .unwrap();
+        let lane_moved = format!("Todo: {i1} {created}");
+        ui.wait_columns(w, &[&format!("No status: {i2}"), &lane_moved, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        assert_eq!(ui.env.gh.issue_json(&i1)["assignees"]["nodes"][0]["id"], alice.as_str());
+        ui.board_display(w, "lanes:None");
+
+        // A folded column stays folded after leaving the board and coming back.
+        let done = w
+            .read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).cells(cx).columns[3].fold_key())
+            .unwrap();
+        w.update(&mut ui.cx, |root, _, cx| root.board().unwrap().clone().update(cx, |b, cx| b.fold(done, cx)))
+            .unwrap();
+        ui.cx.update(|cx| navigate(Route::from("/metor/issues"), cx));
+        ui.cx.run_until_parked();
+        ui.cx.update(|cx| navigate(Route::from("/metor/board"), cx));
+        ui.cx.run_until_parked();
+        let folded = w
+            .read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).cells(cx).columns.iter().map(|c| c.folded).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(folded, [false, false, false, true]);
+    })
+    .await;
+}
+
+/// Marked cards drag together and keep their order; a picker on them is one bulk job.
+#[sqlx::test(migrations = false)]
+async fn db_ui_board_bulk_move(pool: PgPool) {
+    Ui::run(pool, "/metor/board", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let both = format!("No status: {i1} {i2}");
+        ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
+
+        ui.keys(w, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+        assert_eq!(ui.board_targets(w).len(), 2);
+        ui.mouse_drag(w, &i2, 320.0);
+        let moved = format!("Todo: {i1} {i2}");
+        ui.wait_columns(w, &[&moved, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        ui.wait_columns(w, &[&moved, "In Progress: ", "Done: "]);
+        let order = ui.env.gh.order(&ui.env.project);
+        let (a, b) = (ui.env.i1.1.clone(), ui.env.i2.1.clone());
+        let at = |item: &str| order.iter().position(|o| o == item).unwrap();
+        assert!(at(&a) < at(&b), "the fake's order keeps i1 before i2: {order:?}");
+
+        // Both still marked: S moves both in one job.
+        ui.keys(w, "s");
+        ui.keys(w, "down enter");
+        let moved = format!("In Progress: {i1} {i2}");
+        ui.wait_columns(w, &["Todo: ", &moved, "Done: "]);
+        ui.wait_job(w);
+    })
+    .await;
+}
+
+/// Focus by key, a status change the focus follows, a reorder, peek, open and back.
+#[sqlx::test(migrations = false)]
+async fn db_ui_board_keys_and_peek(pool: PgPool) {
+    Ui::run(pool, "/metor/board", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let both = format!("No status: {i1} {i2}");
+        ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
+
+        // J and K move down and up a column.
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+        ui.keys(w, "j");
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i2.as_str()));
+        ui.keys(w, "k");
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+
+        // S sends the card to Todo and the focus goes with it.
+        ui.keys(w, "s");
+        ui.keys(w, "enter");
+        let rest = format!("No status: {i2}");
+        let todo = format!("Todo: {i1}");
+        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+        ui.wait_settled(w);
+
+        // ← and → move between columns.
+        ui.keys(w, "left");
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i2.as_str()));
+        ui.keys(w, "right");
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+
+        // ⌥↓ reorders within the column.
+        ui.keys(w, "left s enter");
+        let todo = format!("Todo: {i1} {i2}");
+        ui.wait_columns(w, &[&todo, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        ui.keys(w, "k");
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+        ui.keys(w, "alt-down");
+        let todo = format!("Todo: {i2} {i1}");
+        ui.wait_columns(w, &[&todo, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+
+        // Space peeks; J moves the peek along the column.
+        ui.keys(w, "k space");
+        assert_eq!(ui.peek(w), Some(i2.clone()));
+        ui.keys(w, "j");
+        assert_eq!(ui.peek(w), Some(i1.clone()));
+        ui.keys(w, "space");
+        assert_eq!(ui.peek(w), None);
+
+        // Enter opens the page, and Back returns to the board with the focus kept.
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/issue/metor-io/ci/1");
+        platform::back();
+        ui.wait_columns(w, &[&todo, "In Progress: ", "Done: "]);
+        assert_eq!(ui.board_focus(w).as_deref(), Some(i1.as_str()));
+    })
+    .await;
+}
+
+impl Ui {
+    /// Applies a board display choice, as the display menu does.
+    fn board_display(&mut self, w: WindowHandle<Root>, id: &str) {
+        w.update(&mut self.cx, |root, _, cx| root.board().unwrap().clone().update(cx, |b, cx| b.change_display(id, cx)))
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// The board's lane labels.
+    fn lanes(&mut self, w: WindowHandle<Root>) -> Vec<String> {
+        w.read_with(&self.cx, |root, cx| root.board().unwrap().read(cx).cells(cx).lanes.iter().map(|l| l.label.clone()).collect())
+            .unwrap()
+    }
+
+    fn board_focus(&mut self, w: WindowHandle<Root>) -> Option<String> {
+        self.cx.run_until_parked();
+        w.read_with(&self.cx, |root, cx| root.board().unwrap().read(cx).focused().map(ToString::to_string))
+            .unwrap()
+    }
+
+    fn board_targets(&mut self, w: WindowHandle<Root>) -> Vec<IssueId> {
+        w.read_with(&self.cx, |root, cx| root.board().unwrap().read(cx).targets()).unwrap()
+    }
+
+    /// Drags `issue`'s card `dx` pixels right with the mouse, past gpui's threshold, and drops it.
+    fn mouse_drag(&mut self, w: WindowHandle<Root>, issue: &str, dx: f32) {
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), &self.cx);
         vcx.run_until_parked();
-        let selector: &'static str = Box::leak(format!("card {i1}").into_boxed_str());
-        let bounds = vcx.debug_bounds(selector).expect("the card's bounds");
-        let start = bounds.center();
-        let over = gpui::point(start.x + gpui::px(310.0), start.y);
+        let selector: &'static str = Box::leak(format!("card {issue}").into_boxed_str());
+        let start = vcx.debug_bounds(selector).expect("the card's bounds").center();
+        let over = gpui::point(start.x + gpui::px(dx), start.y);
         let mods = gpui::Modifiers::default();
         vcx.simulate_mouse_down(start, gpui::MouseButton::Left, mods);
         for step in 1..=10 {
             let x = start.x + (over.x - start.x) * (step as f32 / 10.0);
             vcx.simulate_mouse_move(gpui::point(x, start.y), Some(gpui::MouseButton::Left), mods);
         }
-        let dragging = w
-            .read_with(&vcx, |root, cx| root.board().unwrap().read(cx).dragging(cx))
-            .unwrap();
+        let dragging = w.read_with(&vcx, |root, cx| root.board().unwrap().read(cx).dragging(cx)).unwrap();
         assert!(dragging, "the drag didn't start");
         vcx.simulate_mouse_up(over, gpui::MouseButton::Left, mods);
-        let todo = format!("Todo: {i1}");
-        let rest = format!("No status: {i2}");
-        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
-    })
-    .await;
+    }
 }

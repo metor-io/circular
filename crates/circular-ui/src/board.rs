@@ -260,8 +260,12 @@ pub fn cells(i: &Inputs) -> Cells {
         });
     }
 
-    // Lanes, in the list's group order; parents by their own board position.
-    let by_issue: BTreeMap<&IssueId, &Entry> = shown.iter().map(|e| (e.id, e)).collect();
+    // Lanes, in the list's group order; parents by their own board position. Only parent
+    // lanes need the map, which at 50,000 items is worth skipping (§13).
+    let by_issue: BTreeMap<&IssueId, &Entry> = match i.display.lanes {
+        Lanes::Parent => shown.iter().map(|e| (e.id, e)).collect(),
+        _ => BTreeMap::new(),
+    };
     let lane_of = |e: &Entry| -> Option<GroupValue> {
         match i.display.lanes {
             Lanes::None => None,
@@ -278,7 +282,9 @@ pub fn cells(i: &Inputs) -> Cells {
         };
         (group_rank(v, i.replica), position, v.clone())
     };
-    let mut lane_values: Vec<GroupValue> = shown.iter().filter_map(lane_of).collect::<BTreeSet<_>>().into_iter().collect();
+    // Each card's lane value, worked out once.
+    let values: Vec<Option<GroupValue>> = shown.iter().map(lane_of).collect();
+    let mut lane_values: Vec<GroupValue> = values.iter().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
     lane_values.sort_by_cached_key(lane_sort);
     let lane_ix: BTreeMap<&GroupValue, usize> = lane_values.iter().enumerate().map(|(ix, v)| (v, ix)).collect();
     let mut lanes: Vec<Lane> = lane_values
@@ -297,9 +303,9 @@ pub fn cells(i: &Inputs) -> Cells {
 
     // Fill each cell, then order and nest it.
     let mut grid: Vec<Vec<Vec<&Entry>>> = vec![vec![Vec::new(); columns.len()]; lanes.len().max(1)];
-    for e in &shown {
+    for (e, value) in shown.iter().zip(&values) {
         let column = column_of(e).map_or(0, |c| c + offset);
-        let lane = lane_of(e).map_or(0, |v| lane_ix[&v]);
+        let lane = value.as_ref().map_or(0, |v| lane_ix[v]);
         grid[lane][column].push(e);
     }
     let nested = i.display.nested && i.display.lanes != Lanes::Parent;
@@ -409,22 +415,42 @@ pub fn place(i: &Inputs, cells: &Cells, drop: &Drop) -> Vec<(IssueId, IssuePatch
     let Some(column) = cells.columns.get(drop.column) else {
         return Vec::new();
     };
-    let mut all = entries(i.replica, i.pending);
-    all.sort_by(|a, b| a.item.position.cmp(&b.item.position));
-    let global: Vec<&IssueId> = all.iter().map(|e| e.id).collect();
-    let by_issue: BTreeMap<&IssueId, &Entry> = all.iter().map(|e| (e.id, e)).collect();
-    let rank: BTreeMap<&IssueId, usize> = global.iter().enumerate().map(|(ix, id)| (*id, ix)).collect();
-    let mut dragged: Vec<&IssueId> = drop.cards.iter().filter(|c| rank.contains_key(c)).collect();
-    dragged.sort_by_key(|c| rank[c]);
-    let dragged_set: HashSet<&IssueId> = dragged.iter().copied().collect();
+    // The global order is every card's key, sorted; only the dragged cards need whole
+    // entries. At 50,000 items this is one sort of borrowed keys (§13).
+    let overlaid: Vec<Entry> = i
+        .replica
+        .items
+        .values()
+        .filter(|item| i.pending.touches(&item.spec.issue))
+        .filter_map(|item| Entry::of(i.replica, i.pending, &item.spec.issue))
+        .chain(i.pending.drafts().filter_map(|(id, ..)| Entry::of(i.replica, i.pending, id)))
+        .collect();
+    let mut global: Vec<(&str, &IssueId)> = i
+        .replica
+        .items
+        .values()
+        .filter(|item| !item.spec.archived && !i.pending.touches(&item.spec.issue))
+        .map(|item| (item.spec.position.as_str(), &item.spec.issue))
+        .chain(overlaid.iter().map(|e| (e.item.position.as_str(), e.id)))
+        .collect();
+    global.sort_unstable();
+    let rank = |e: &Entry| global.binary_search(&(e.item.position.as_str(), e.id)).ok();
+    let mut dragged: Vec<Entry> = drop
+        .cards
+        .iter()
+        .filter_map(|c| Entry::of(i.replica, i.pending, c))
+        .filter(|e| rank(e).is_some())
+        .collect();
+    dragged.sort_by_key(rank);
+    let dragged_set: HashSet<&IssueId> = dragged.iter().map(|e| e.id).collect();
 
     // Where the first card goes; `None` inside means the top.
     let rest = remaining(cells, drop);
     let positioned = i.display.order == Order::Manual && !column.folded && !rest.is_empty();
     let first_after: Option<Option<&IssueId>> = positioned.then(|| {
         if drop.slot == 0 {
-            let t0 = &rest[0].issue;
-            global[..rank[t0]].iter().rev().find(|id| !dragged_set.contains(*id)).copied()
+            let t0 = Entry::of(i.replica, i.pending, &rest[0].issue).and_then(|e| rank(&e)).unwrap_or(0);
+            global[..t0].iter().rev().map(|(_, id)| *id).find(|id| !dragged_set.contains(id))
         } else {
             // A nested card's group starts at its top-level card.
             let before = rest[..drop.slot.min(rest.len())].iter().rev().find(|c| c.depth == 0);
@@ -438,8 +464,8 @@ pub fn place(i: &Inputs, cells: &Cells, drop: &Drop) -> Vec<(IssueId, IssuePatch
     // Once one card moves, those after it in the chain follow, even where they already sat
     // behind their predecessor: it is no longer there.
     let mut moved = false;
-    for card in dragged {
-        let e = by_issue[card];
+    for e in &dragged {
+        let card = e.id;
         let mut patch = IssuePatch::default();
         if e.item.status.as_ref() != column.status.as_ref() {
             patch.status = Some(column.status.clone());
@@ -448,7 +474,7 @@ pub fn place(i: &Inputs, cells: &Cells, drop: &Drop) -> Vec<(IssueId, IssuePatch
             lane_patch(i, e, value, &mut patch);
         }
         if let Some(target) = after {
-            let current = rank[card].checked_sub(1).map(|ix| global[ix]);
+            let current = rank(e).and_then(|r| r.checked_sub(1)).map(|ix| global[ix].1);
             if moved || current != target {
                 patch.position = Some(Move { after: target.cloned() });
                 moved = true;
@@ -819,5 +845,50 @@ mod tests {
         let down = c.step(Focus { lane: 0, column: 1, ix: 0 }, Direction::Down);
         assert_eq!(down, Some(Focus { lane: 1, column: 1, ix: 0 }));
         assert_eq!(c.step(down.unwrap(), Direction::Up), Some(Focus { lane: 0, column: 1, ix: 0 }));
+    }
+
+    /// Plan 08 §13's measurement: `cells` and a drop's `place` on a 50,000-item Project,
+    /// 10,000 of them open. Run with `--release --run-ignored only` and read the output.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn cells_at_fifty_thousand_items() {
+        let statuses = ["later", "todo", "doing"];
+        let issues: Vec<Issue_> = (0..50_000)
+            .map(|n| {
+                let id: &'static str = Box::leak(format!("I{n:05}").into_boxed_str());
+                let position: &'static str = Box::leak(format!("a{n:05}").into_boxed_str());
+                let open = n % 5 == 0;
+                Issue_ {
+                    status: Some(if open { statuses[n / 5 % 3] } else { "done" }),
+                    assignee: [Some("alice"), Some("bob"), None][n % 3],
+                    closed: (!open).then_some(1),
+                    ..issue(id, None, position)
+                }
+            })
+            .collect();
+        let mut b = Board::new(&issues);
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            f();
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                f();
+            }
+            println!("{what}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0 / 5.0);
+        };
+        time("cells, no lanes, all 40,000 closed in the Done window", &mut || drop(b.cells()));
+        let later = Inputs { now: t(23) + Duration::days(30), ..b.inputs() };
+        time("cells, no lanes, the closed ones past the window", &mut || drop(cells(&later)));
+        let cells = b.cells();
+        let todo = cells.columns.iter().position(|c| c.label == "Todo").unwrap();
+        let first = cells.cell(0, todo)[0].issue.clone();
+        let card = cells.cell(0, 0)[3].issue.clone();
+        // A drop at a column's top scans the global order for the item before it.
+        let top = Drop { cards: vec![card.clone()], lane: 0, column: todo, slot: 0 };
+        time("place, top of a column", &mut || drop(place(&b.inputs(), &cells, &top)));
+        let mid = Drop { cards: vec![card], lane: 0, column: todo, slot: 500 };
+        time("place, middle of a column", &mut || drop(place(&b.inputs(), &cells, &mid)));
+        assert!(!place(&b.inputs(), &cells, &top).is_empty(), "{first} moved past");
+        b.display.lanes = Lanes::Assignee;
+        time("cells, lanes by assignee, all in the window", &mut || drop(b.cells()));
     }
 }

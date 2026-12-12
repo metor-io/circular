@@ -23,7 +23,7 @@ use crate::route::Route;
 use crate::settings::Settings;
 use crate::views::PageEvent;
 use crate::views::create::{Closed as CreateClosed, CreateModal};
-use crate::views::fields::{Field, Values, open_for_issues};
+use crate::views::fields::{Field, Values, category_label, open_for_issues};
 use crate::views::list::{change_display, issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
@@ -38,7 +38,8 @@ use crate::workspace::{Status, WorkspaceState};
 pub const COLUMN_WIDTH: f32 = 300.0;
 /// A folded column's rail.
 pub const RAIL_WIDTH: f32 = 36.0;
-/// Space between columns of one category, and between categories (gap-fill 2).
+/// Space between columns of one category, which the board's gutters make, and between
+/// categories (gap-fill 2).
 pub const COLUMN_GAP: f32 = 8.0;
 pub const CATEGORY_GAP: f32 = 24.0;
 /// The column headers' and lane bands' height.
@@ -374,6 +375,12 @@ impl Cards {
         &self.cells
     }
 
+    /// Whether `column` is the first of its category, counting No status with the backlog.
+    fn starts_category(&self, column: usize) -> bool {
+        let category = |c: usize| self.cells.columns.get(c).map(|c| if c.status.is_none() { StatusCategory::Backlog } else { c.category });
+        column == 0 || category(column) != category(column - 1)
+    }
+
     fn as_drop(cards: &[Card], lane: usize, column: usize, slot: usize) -> Drop {
         Drop { cards: cards.iter().map(|c| c.issue.clone()).collect(), lane, column, slot }
     }
@@ -408,6 +415,33 @@ impl BoardDelegate for Cards {
 
     fn lane_folded(&self, lane: usize) -> bool {
         self.cells.lanes.get(lane).is_some_and(|l| l.folded)
+    }
+
+    /// Columns of one category sit 8px apart, the gutters' width, and categories 24px (§3.1).
+    fn column_space(&self, column: usize) -> Pixels {
+        px(if column > 0 && self.starts_category(column) { CATEGORY_GAP - COLUMN_GAP } else { 0.0 })
+    }
+
+    /// The first column of each category names it (gap-fill 2). No status shares the
+    /// backlog's caption, as it shares its place.
+    fn caption(&self, column: usize) -> Option<gpui::SharedString> {
+        let c = self.cells.columns.get(column)?;
+        self.starts_category(column).then(|| category_label(c.category).into())
+    }
+
+    /// In lanes, a hovered cell shows a `+` that opens its composer (§9). Without lanes the
+    /// column header's does.
+    fn render_cell_action(&mut self, lane: usize, column: usize, _window: &mut Window, cx: &mut Context<Board<Self>>) -> Option<AnyElement> {
+        if self.cells.lanes.is_empty() || self.composer.as_ref().is_some_and(|(l, c, _)| (*l, *c) == (lane, column)) {
+            return None;
+        }
+        let view = self.view.clone();
+        let add = icon_action(("cell-add", lane * self.cells.columns.len() + column), Icon::Add, "Create an issue", cx)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |v, cx| v.quick_create(lane, column, window, cx));
+            });
+        Some(div().rounded(px(CONTROL_RADIUS)).bg(theme(cx).bg_primary).child(add).into_any_element())
     }
 
     fn prefix_height(&self, lane: usize, column: usize) -> Pixels {
@@ -594,6 +628,12 @@ impl BoardView {
             .get(VIEW_KEY)
             .cloned()
             .unwrap_or_else(|| default_folds(&self.workspace.read(cx).replica))
+    }
+
+    /// Applies a display menu choice by its id, such as `lanes:Assignee`, and saves it.
+    pub fn change_display(&mut self, id: &str, cx: &mut Context<Self>) {
+        Settings::update(cx, |s| change_display(s.displays.entry(VIEW_KEY.into()).or_insert_with(Display::board), id));
+        self.relayout(cx);
     }
 
     /// Folds or unfolds a column or lane by its key.
@@ -943,8 +983,7 @@ impl BoardView {
             let Pick::Toggled(id, _) = pick else {
                 return;
             };
-            Settings::update(cx, |s| change_display(s.displays.entry(VIEW_KEY.into()).or_insert_with(Display::board), &id));
-            b.relayout(cx);
+            b.change_display(&id, cx);
         };
         let menu = menu::open_live(live, menu::Spec { kind: Kind::Several, placeholder: "Display options…", at }, on_pick, Self::close, window, cx);
         self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));

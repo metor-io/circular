@@ -663,9 +663,8 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
     to top and bottom) and the display menu are wired.
   - **Moves by key:** `⌥↑`/`⌥↓` are drops one slot over. `⌥←`/`⌥→` are drops whose positions
     are stripped, so the card keeps its place.
-  - **Not done yet:** the category caption row above the headers (gap-fill 2); the header's
-    `+` and quick-create (step 8); `C` still opens the create modal, since the global
-    binding answers first. Drag, scroll and look are untested in a browser.
+  - **Not done yet** at this step: the caption row, quick-create and `C` came with steps 8
+    and 9 (below).
   - `db_ui_board_moves_and_keys`: `G B`, a move by key, a drop that writes status and
     position in one request, a reorder by key, a refused move rolling back, and Space.
 - **Step 8 (2026-12-12).** `CreateModal::compact` is the inline composer with the title at
@@ -688,3 +687,35 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
   - **metor-gpui `6501755c`:** cards make room for a drag (gap-fill 10). Each card's slide is
     keyed by card and cell and kept for the cards drawn last frame only; a card new to its
     cell, such as one just dropped, appears at its place at once.
+
+- **Step 9 (2026-12-12).**
+  - **metor-gpui `219fbe44`:** `BoardDelegate::column_space`, `caption` and
+    `render_cell_action`. The board spaces categories 24px apart (16px beyond the gutters'
+    8), names each over its first column in a 24px caption row (No status shares the
+    backlog's), and shows a `+` in a hovered lane cell's top right corner, which opens the
+    composer there. Without lanes the header's `+` does that, so cells show none.
+  - **Tests:** `db_ui_board_columns_and_lanes` (a GitHub-side move arriving live, assignee
+    lanes, the query, quick-create in a lane setting the assignee, a cross-lane drop, a fold
+    surviving a round trip), `db_ui_board_bulk_move` (two marked cards dragged by mouse keep
+    their order in the fake's Project, then one bulk status job) and
+    `db_ui_board_keys_and_peek` (J/K, ←/→, S with the focus following, ⌥↓, peek following J,
+    Enter, and Back keeping the focus). `BoardView::change_display` serves the display menu
+    and the tests.
+  - **Measurement** (`board::tests::cells_at_fifty_thousand_items`, ignored; release,
+    native): 50,000 items, 10,000 open, in three statuses and three assignees.
+
+    | | before | after |
+    | --- | --- | --- |
+    | `cells`, all 40,000 closed in the Done window | 42 ms | 24 ms |
+    | `cells`, the closed ones past the window | | 16 ms |
+    | `cells`, lanes by assignee | 60 ms | 34 ms |
+    | `place`, any drop | 21 ms | 1 ms |
+
+    `layout::Entry` held two `Cow`s, 592 bytes, since a `Cow` is as large as its owned
+    value; `Shown` boxes the owned case, so an entry is 40 bytes, and the list gains too.
+    `place` sorted every entry and built two 50,000-entry maps per drop; it now sorts
+    borrowed keys and builds entries for the dragged cards only. `cells` builds its issue map
+    only for parent lanes and works out each card's lane once. What remains is mostly the
+    replica's 50,000 `BTreeMap` lookups and the per-cell sorts, run once per change (watch
+    frames are coalesced), never while scrolling or dragging. Browser timings and
+    scrolling frame times wait for the manual pass.

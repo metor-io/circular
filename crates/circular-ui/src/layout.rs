@@ -4,7 +4,6 @@
 //! [`layout`] reads the replica through the pending overlay, so an edit moves its row at once.
 //! It reruns whenever the replica, the overlay, the query or the display options change.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -323,8 +322,47 @@ pub enum GroupValue {
 /// An issue as the list sees it: the pending view, borrowed when nothing is pending.
 pub(crate) struct Entry<'a> {
     pub id: &'a IssueId,
-    pub issue: Cow<'a, IssueHead>,
-    pub item: Cow<'a, ProjectItem>,
+    pub issue: Shown<'a, IssueHead>,
+    pub item: Shown<'a, ProjectItem>,
+}
+
+/// A value as shown: borrowed, or the pending overlay's own where an edit changes it. Unlike
+/// `Cow`, the owned value is boxed, so an [`Entry`] is 40 bytes rather than 600, which matters
+/// when a board lays out 50,000 of them (plan 08 §13).
+pub(crate) enum Shown<'a, T> {
+    Borrowed(&'a T),
+    Owned(Box<T>),
+}
+
+impl<T> std::ops::Deref for Shown<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
+
+impl<'a> Entry<'a> {
+    /// The entry for `issue`, a draft or an unarchived item, as the overlay shows it.
+    pub(crate) fn of(replica: &'a Replica, pending: &'a Pending, issue: &IssueId) -> Option<Self> {
+        if let Some((id, issue, item)) = pending.drafts().find(|(id, ..)| *id == issue) {
+            return Some(Entry { id, issue: Shown::Borrowed(issue), item: Shown::Borrowed(item) });
+        }
+        replica.item_of(issue).filter(|item| !item.spec.archived).and_then(|item| Self::of_item(replica, pending, item))
+    }
+
+    fn of_item(replica: &'a Replica, pending: &'a Pending, item: &'a circular_types::Object<ProjectItem>) -> Option<Self> {
+        let id = &item.spec.issue;
+        let head = replica.issues.get(id)?;
+        if !pending.touches(id) {
+            return Some(Entry { id, issue: Shown::Borrowed(&head.spec), item: Shown::Borrowed(&item.spec) });
+        }
+        let view = pending.view(replica, id)?;
+        Some(Entry { id, issue: Shown::Owned(Box::new(view.issue)), item: Shown::Owned(Box::new(view.item)) })
+    }
 }
 
 impl Entry<'_> {
@@ -453,28 +491,11 @@ pub(crate) fn entries<'a>(replica: &'a Replica, pending: &'a Pending) -> Vec<Ent
         .items
         .values()
         .filter(|item| !item.spec.archived)
-        .filter_map(|item| {
-            let id = &item.spec.issue;
-            let head = replica.issues.get(id)?;
-            if pending.touches(id) {
-                let view = pending.view(replica, id)?;
-                Some(Entry {
-                    id,
-                    issue: Cow::Owned(view.issue),
-                    item: Cow::Owned(view.item),
-                })
-            } else {
-                Some(Entry {
-                    id,
-                    issue: Cow::Borrowed(&head.spec),
-                    item: Cow::Borrowed(&item.spec),
-                })
-            }
-        })
+        .filter_map(|item| Entry::of_item(replica, pending, item))
         .chain(pending.drafts().map(|(id, issue, item)| Entry {
             id,
-            issue: Cow::Borrowed(issue),
-            item: Cow::Borrowed(item),
+            issue: Shown::Borrowed(issue),
+            item: Shown::Borrowed(item),
         }))
         .collect()
 }
@@ -750,13 +771,16 @@ pub(crate) mod tests {
                 },
             )));
         }
+        // Indexed first, so a large replica (the board's timing test) builds in linear time.
+        let mut subs_of: std::collections::HashMap<&str, Vec<IssueId>> = Default::default();
+        for c in issues {
+            if let Some(p) = c.parent {
+                subs_of.entry(p).or_default().push(IssueId::from(c.id.to_owned()));
+            }
+        }
         for x in issues {
             let id = IssueId::from(x.id.to_owned());
-            let subs: Vec<IssueId> = issues
-                .iter()
-                .filter(|c| c.parent == Some(x.id))
-                .map(|c| IssueId::from(c.id.to_owned()))
-                .collect();
+            let subs = subs_of.remove(x.id).unwrap_or_default();
             let head: IssueHead = serde_json::from_value(serde_json::json!({
                 "repo": "R_1",
                 "number": 1,
