@@ -275,7 +275,7 @@ impl IssueView {
         let Some(prose) = w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose) else {
             return;
         };
-        let mut field = TextField::new("Add a description…", cx).multiline();
+        let mut field = TextField::new("Add description…", cx).multiline();
         fill(&mut field, &prose);
         let editor = BodyEditor {
             field,
@@ -334,7 +334,7 @@ impl IssueView {
                 {
                     let theirs = error.details["prose"].as_str().unwrap_or_default().to_owned();
                     Toasts::push(StateTone::Queued, "The description changed on GitHub: merge and save again", cx);
-                    let mut field = TextField::new("Add a description…", cx).multiline();
+                    let mut field = TextField::new("Add description…", cx).multiline();
                     fill(&mut field, &mine);
                     let editor = BodyEditor {
                         field,
@@ -683,8 +683,7 @@ impl IssueView {
             Some(p) if p.trim().is_empty() => div()
                 .id("empty-description")
                 .text_color(theme.text_tertiary)
-                .text_size(px(HEADING))
-                .cursor_pointer()
+                .cursor_text()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
                 .child("Add description…")
                 .into_any_element(),
