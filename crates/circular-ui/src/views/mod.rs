@@ -2,6 +2,7 @@
 //! later steps of plan 07; until then their routes show what the replica holds in plain form.
 
 pub mod account;
+pub mod board;
 pub mod common;
 pub mod create;
 pub mod fields;
