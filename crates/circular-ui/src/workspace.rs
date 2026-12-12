@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use circular_client::{Client, Pending, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
-use circular_types::{BulkPatch, IssueId, IssuePatch, JobState, UserId, WorkspaceId, WriteJobId};
+use circular_types::history::FieldEvent;
+use circular_types::{BulkPatch, CreateIssue, IssueId, WriteResult, IssuePatch, JobState, UserId, WorkspaceId, WriteJobId};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_gpui::{StateTone, Toasts};
 
@@ -173,8 +174,26 @@ impl WorkspaceState {
     /// Writes `patch` to `issue`, showing it at once through the overlay (plan 05 §7). A failure
     /// rolls the view back and says why in a toast.
     pub fn edit(&mut self, issue: &IssueId, patch: IssuePatch, cx: &mut Context<Self>) {
+        let save = self.save(issue, patch, cx);
+        cx.spawn(async move |_, cx| {
+            if let Err(Some(e)) = save.await {
+                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't save: {e}"), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Writes `patch` to `issue` through the overlay, like [`edit`](Self::edit), and answers
+    /// with the failure for the caller to show. `Err(None)` means there was nothing to say:
+    /// the issue is gone, or the session ended and the sign-in page says so.
+    pub fn save(
+        &mut self,
+        issue: &IssueId,
+        patch: IssuePatch,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), Option<circular_client::Error>>> {
         let Some(pending) = self.pending.apply(&self.replica, issue, patch.clone()) else {
-            return;
+            return Task::ready(Err(None));
         };
         cx.notify();
         let (client, ws, issue) = (self.client.clone(), self.id.clone(), issue.clone());
@@ -183,18 +202,61 @@ impl WorkspaceState {
             if let Err(e) = &result
                 && cx.update(|cx| Session::expire(e, cx))
             {
-                return;
+                return Err(None);
             }
             let _ = this.update(cx, |w, cx| {
                 w.pending.resolve(pending, result.as_ref());
                 w.pending.settle(&w.replica);
-                if let Err(e) = result {
-                    Toasts::push(StateTone::Failure, format!("Couldn't save: {e}"), cx);
-                }
                 cx.notify();
             });
+            result.map(drop).map_err(Some)
         })
-        .detach();
+    }
+
+    /// Reads `issue`'s description, and its field history, for a view that shows them. The
+    /// description stays in the replica, kept current by the watch, until [`forget`](Self::forget).
+    pub fn load_issue(
+        &mut self,
+        issue: &IssueId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<FieldEvent>, circular_client::Error>> {
+        let (client, ws, issue) = (self.client.clone(), self.id.clone(), issue.clone());
+        cx.spawn(async move |this, cx| {
+            let full = client.issue(&ws, &issue).await;
+            if let Err(e) = &full {
+                cx.update(|cx| Session::expire(e, cx));
+            }
+            let full = full?;
+            let _ = this.update(cx, |w, cx| {
+                if w.replica.put_issue(full) {
+                    cx.notify();
+                }
+            });
+            client.history(&ws, &issue, None, Some(50)).await
+        })
+    }
+
+    /// Drops what [`load_issue`](Self::load_issue) read, once no view shows `issue`.
+    pub fn forget(&mut self, issue: &IssueId) {
+        self.replica.forget_body(issue);
+    }
+
+    /// Creates an issue (plan 05 §5). `Err(None)` means the session ended.
+    pub fn create(
+        &mut self,
+        create: CreateIssue,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WriteResult, Option<circular_client::Error>>> {
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |_, cx| {
+            let result = client.create_issue(&ws, &create).await;
+            if let Err(e) = &result
+                && cx.update(|cx| Session::expire(e, cx))
+            {
+                return Err(None);
+            }
+            result.map_err(Some)
+        })
     }
 
     /// Writes `patch` to every issue in `issues`: one edit for one issue, otherwise a bulk job

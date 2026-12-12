@@ -261,12 +261,16 @@ pub fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Today in UTC, for date filters and overdue marks.
-pub fn today() -> chrono::NaiveDate {
+/// The time now. chrono's clock doesn't reach the browser's, so this reads it through
+/// `web_time`.
+pub fn now() -> chrono::DateTime<chrono::Utc> {
     let since_epoch = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default();
-    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, 0)
-        .unwrap_or_default()
-        .date_naive()
+    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, 0).unwrap_or_default()
+}
+
+/// Today in UTC, for date filters and overdue marks.
+pub fn today() -> chrono::NaiveDate {
+    now().date_naive()
 }

@@ -362,3 +362,85 @@ async fn db_ui_list_edits_filters_and_searches(pool: PgPool) {
     })
     .await;
 }
+
+impl Ui {
+    fn peek(&mut self, w: WindowHandle<Root>) -> Option<String> {
+        w.read_with(&self.cx, |root, cx| root.peek().map(|p| p.read(cx).issue().to_string()))
+            .unwrap()
+    }
+
+    fn prose(&mut self, w: WindowHandle<Root>, issue: &str) -> Option<String> {
+        w.read_with(&self.cx, |root, cx| {
+            let ws = root.workspace().unwrap().read(cx);
+            ws.replica.bodies.get(&IssueId::from(issue.to_owned())).map(|(_, p)| p.clone())
+        })
+        .unwrap()
+    }
+
+    fn primary(&mut self, w: WindowHandle<Root>, key: &str) {
+        let chord = if cfg!(target_os = "macos") { format!("cmd-{key}") } else { format!("ctrl-{key}") };
+        self.keys(w, &chord);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_peek_edit_and_create(pool: PgPool) {
+    Ui::run(pool, "/metor/issues?view=all", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+
+        // Space peeks at the focused row, J moves the peek along, Space again closes it.
+        ui.keys(w, "space");
+        assert_eq!(ui.peek(w).as_deref(), Some(i1.as_str()));
+        ui.keys(w, "j");
+        assert_eq!(ui.peek(w).as_deref(), Some(i2.as_str()));
+        ui.keys(w, "k");
+        let key = IssueId::from(i1.clone());
+        ui.wait("the description to load", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.bodies.contains_key(&key)
+            })
+            .unwrap_or(false)
+        });
+        assert_eq!(ui.prose(w, &i1).as_deref(), Some("Body"));
+
+        // E edits the description. GitHub changes it meanwhile: the save keeps the text and
+        // shows GitHub's, and saving again over it goes through.
+        ui.keys(w, "e");
+        ui.cx.simulate_input(w.into(), " and more");
+        ui.env.gh.edit_issue(&i1, "First", "Changed on GitHub");
+        ui.primary(w, "enter");
+        ui.wait("the conflict", |cx| {
+            w.read_with(cx, |root, cx| {
+                root.peek().unwrap().read(cx).conflict() == Some("Changed on GitHub")
+            })
+            .unwrap()
+        });
+        ui.primary(w, "enter");
+        ui.wait("the save", |cx| {
+            w.read_with(cx, |root, cx| !root.peek().unwrap().read(cx).is_editing()).unwrap()
+        });
+        let stored = ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().to_owned();
+        assert!(stored.starts_with("Body and more"), "{stored:?}");
+
+        // Esc closes the peek; C opens the create modal, and ⌘Enter creates.
+        ui.keys(w, "escape");
+        assert_eq!(ui.peek(w), None);
+        ui.keys(w, "c");
+        assert!(w.read_with(&ui.cx, |root, _| root.create_modal().is_some()).unwrap());
+        ui.cx.simulate_input(w.into(), "Third");
+        ui.primary(w, "enter");
+        ui.toast("Created");
+        ui.wait("the modal to close", |cx| {
+            w.read_with(cx, |root, _| root.create_modal().is_none()).unwrap()
+        });
+        ui.wait("the new issue in the list", |cx| {
+            w.read_with(cx, |root, cx| root.list().unwrap().read(cx).rows().len() == 5)
+                .unwrap()
+        });
+    })
+    .await;
+}

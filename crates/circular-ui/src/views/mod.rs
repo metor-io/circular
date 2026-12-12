@@ -2,6 +2,9 @@
 //! later steps of plan 07; until then their routes show what the replica holds in plain form.
 
 pub mod common;
+pub mod create;
+pub mod fields;
+pub mod issue;
 pub mod list;
 pub mod sidebar;
 
@@ -66,14 +69,15 @@ pub fn sign_in(notice: Option<String>, return_to: String, cx: &App) -> AnyElemen
         .into_any_element()
 }
 
-/// The page for `route` in `workspace`.
+/// The page for `route` in `workspace`. `body` is the page entity the root keeps for the
+/// route, if any: the issue list, or the issue view.
 pub fn page(
     route: &Route,
     workspace: Option<&Entity<WorkspaceState>>,
-    list: Option<AnyElement>,
+    body: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let mut list = list;
+    let mut list = body;
     let mut body = || list.take().unwrap_or_else(|| message("Loading…", cx));
     match route {
         Route::Home => home(cx),
@@ -123,31 +127,16 @@ pub fn page(
             let Some(w) = workspace.map(|w| w.read(cx)) else {
                 return message("Loading…", cx);
             };
-            let found = w.replica.issues.values().find(|i| {
-                i.spec.number == path.number
-                    && w.replica.repos.get(&i.spec.repo).is_some_and(|r| {
-                        r.spec.owner.eq_ignore_ascii_case(&path.owner)
-                            && r.spec.name.eq_ignore_ascii_case(&path.repo)
-                    })
-            });
-            match found {
-                Some(i) => with_header(
-                    format!("{}#{}", path.repo, path.number),
-                    None,
-                    div()
-                        .p(px(16.0))
-                        .text_size(px(16.0))
-                        .text_color(theme(cx).text_primary)
-                        .child(i.spec.title.clone())
-                        .into_any_element(),
-                    cx,
-                ),
-                None if w.status == Status::Loading => message("Loading…", cx),
-                None => message(
-                    format!("{}/{}#{} isn't in this workspace.", path.owner, path.repo, path.number),
-                    cx,
-                ),
+            if let Some(view) = list.take() {
+                return view;
             }
+            if w.status == Status::Loading {
+                return message("Loading…", cx);
+            }
+            message(
+                format!("{}/{}#{} isn't in this workspace.", path.owner, path.repo, path.number),
+                cx,
+            )
         }
         Route::WorkspaceSettings { ws, tab } => {
             let tabs = Tabs::new(

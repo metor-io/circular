@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use circular_types::query::{Query, QueryError, Resolved};
 use circular_types::{
-    IssueId, IssuePatch, IssueState, IterationId, LabelId, OptionId, Priority, SetEdit, Slug,
-    StatusCategory, UserId,
+    IssueId, IssueState, Slug,
 };
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -22,20 +21,20 @@ use gpui::{
 };
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
 use metor_gpui::{
-    Avatar, DatePicker, DatePickerEvent, Icon, Leading, Palette, Picker, PickerEvent, PickerItem,
+    Avatar, Icon, Palette, Picker, PickerEvent, PickerItem,
     StateTone, TextField, TextFieldHost, Theme, theme,
 };
 
 use crate::app::{History, navigate, navigate_with};
 use crate::layout::{
     Display, GroupValue, Grouping, Inputs, Order, Prop, Row, Scope, layout, ordered_statuses,
-    priority_label,
 };
 use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
+use crate::views::fields::{Field, FieldOverlay, open_for_issues};
 use crate::views::common::{
-    from_jiff, label_pill, option_color, priority_icon, short_date, status_icon, to_jiff,
+    label_pill, option_color, priority_icon, short_date, status_icon,
 };
 use crate::workspace::{Status, WorkspaceState};
 
@@ -45,26 +44,12 @@ pub const ROW_HEIGHT: f32 = 36.0;
 /// How long typing pauses before text goes to the server's search (§5.4).
 const SEARCH_AFTER: Duration = Duration::from_millis(250);
 
-/// A property a picker edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    Status,
-    Priority,
-    Assignees,
-    Labels,
-    Estimate,
-    Cycle,
-    Target,
-    Start,
-}
-
 /// What a row menu item does.
 type MenuAction = Box<dyn Fn(&mut IssueList, &mut Window, &mut Context<IssueList>)>;
 
 /// What floats over the list.
 enum Overlay {
-    Picker(Entity<Picker>),
-    Date(Entity<DatePicker>),
+    Field(FieldOverlay),
     Display(Entity<Picker>),
     /// The right-click menu, at a point in the window.
     Menu(Point<Pixels>),
@@ -116,7 +101,7 @@ impl IssueList {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut field = TextField::new("Filter: status:todo assignee:@me label:bug, or search…", cx);
-        field.set_text(q);
+        crate::views::common::fill(&mut field, q);
         let subscriptions = vec![cx.observe(&workspace, |list, _, cx| {
             list.resolve(cx);
             list.relayout(cx);
@@ -453,83 +438,10 @@ impl IssueList {
     /// Opens the picker for `field` over the targets.
     pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.targets();
-        if targets.is_empty() {
-            return;
+        if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, Self::close, window, cx) {
+            self.overlay = Some(Overlay::Field(o));
+            cx.notify();
         }
-        match field {
-            Field::Target | Field::Start => {
-                let w = self.workspace.read(cx);
-                let first = w.pending.view(&w.replica, &targets[0]);
-                let value = first.and_then(|v| match field {
-                    Field::Target => v.item.target,
-                    _ => v.item.start,
-                });
-                let picker = cx.new(|cx| DatePicker::new(value.map(to_jiff), cx));
-                cx.subscribe_in(&picker, window, move |list, _, event: &DatePickerEvent, window, cx| {
-                    if let DatePickerEvent::Picked(date) = event {
-                        let patch = match field {
-                            Field::Target => IssuePatch {
-                                target: Some(date.map(from_jiff)),
-                                ..Default::default()
-                            },
-                            _ => IssuePatch {
-                                start: Some(date.map(from_jiff)),
-                                ..Default::default()
-                            },
-                        };
-                        list.apply(patch, cx);
-                    }
-                    list.close(window, cx);
-                })
-                .detach();
-                picker.read(cx).focus_handle(cx).focus(window, cx);
-                self.overlay = Some(Overlay::Date(picker));
-            }
-            field => {
-                let items = picker_items(field, &self.workspace.read(cx).replica, &self.workspace.read(cx).pending, &targets);
-                let multi = matches!(field, Field::Assignees | Field::Labels);
-                let placeholder = match field {
-                    Field::Status => "Change status…",
-                    Field::Priority => "Set priority…",
-                    Field::Assignees => "Assign to…",
-                    Field::Labels => "Change labels…",
-                    Field::Estimate => "Set estimate…",
-                    _ => "Set cycle…",
-                };
-                let picker = cx.new(|cx| {
-                    let p = Picker::new(placeholder, items, cx).width(360.0);
-                    if multi { p.multiple() } else { p }
-                });
-                cx.subscribe_in(&picker, window, move |list, _, event: &PickerEvent, window, cx| {
-                    match event {
-                        PickerEvent::Picked(id) => {
-                            if let Some(patch) = patch_for(field, id) {
-                                list.apply(patch, cx);
-                            }
-                            list.close(window, cx);
-                        }
-                        PickerEvent::Toggled { id, checked } => {
-                            if let Some(patch) = toggle_patch(field, id, *checked) {
-                                list.apply(patch, cx);
-                            }
-                        }
-                        PickerEvent::Dismissed => list.close(window, cx),
-                        PickerEvent::QueryChanged(_) => {}
-                    }
-                })
-                .detach();
-                picker.read(cx).focus_handle(cx).focus(window, cx);
-                self.overlay = Some(Overlay::Picker(picker));
-            }
-        }
-        cx.notify();
-    }
-
-    /// Writes `patch` to the targets.
-    fn apply(&mut self, patch: IssuePatch, cx: &mut Context<Self>) {
-        let targets = self.targets();
-        self.workspace
-            .update(cx, |w, cx| w.edit_all(targets, patch, cx));
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -898,173 +810,6 @@ pub fn issue_path(replica: &circular_client::Replica, issue: &IssueId) -> Option
     })
 }
 
-/// The choices for `field`, checked where every target already has them.
-pub fn picker_items(
-    field: Field,
-    replica: &circular_client::Replica,
-    pending: &circular_client::Pending,
-    targets: &[IssueId],
-) -> Vec<PickerItem> {
-    let views: Vec<_> = targets
-        .iter()
-        .filter_map(|t| pending.view(replica, t))
-        .collect();
-    let all = |f: &dyn Fn(&circular_client::IssueView) -> bool| !views.is_empty() && views.iter().all(f);
-    let ws = replica.workspace.as_ref().map(|w| &w.spec);
-    match field {
-        Field::Status => ordered_statuses(replica)
-            .into_iter()
-            .map(|(id, category, name)| {
-                let color = ws
-                    .and_then(|w| w.statuses.iter().find(|s| s.id.as_ref() == id))
-                    .map_or(gpui::rgb(0x8b949e).into(), |s| option_color(&s.color));
-                let checked = all(&|v| v.item.status.as_ref().is_some_and(|s| s.as_ref() == id));
-                PickerItem::new(id.clone(), name)
-                    .leading(Leading::Swatch(color))
-                    .hint(category_label(category))
-                    .checked(checked)
-            })
-            .collect(),
-        Field::Priority => std::iter::once(None)
-            .chain(Priority::ALL.into_iter().map(Some))
-            .map(|p| {
-                let id = p.map_or("none".to_string(), |p| priority_label(p).to_lowercase());
-                let label = p.map_or("No priority", priority_label);
-                PickerItem::new(id, label).checked(all(&|v| v.item.priority == p))
-            })
-            .collect(),
-        Field::Assignees => {
-            let mut users: Vec<_> = replica
-                .members
-                .values()
-                .filter_map(|m| replica.users.get(&m.spec.user))
-                .chain(
-                    views
-                        .iter()
-                        .flat_map(|v| v.issue.assignees.iter())
-                        .filter_map(|u| replica.users.get(u)),
-                )
-                .collect();
-            users.sort_by(|a, b| a.spec.login.cmp(&b.spec.login));
-            users.dedup_by(|a, b| a.id == b.id);
-            users
-                .into_iter()
-                .map(|u| {
-                    PickerItem::new(u.id.to_string(), u.spec.login.clone())
-                        .leading(Leading::Avatar(
-                            Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone()),
-                        ))
-                        .checked(all(&|v| v.issue.assignees.contains(&u.id)))
-                })
-                .collect()
-        }
-        Field::Labels => {
-            // Labels belong to a repo; the focused issue's repo's are offered.
-            let repo = views.first().map(|v| v.issue.repo.clone());
-            let mut labels: Vec<_> = replica
-                .labels
-                .values()
-                .filter(|l| Some(&l.spec.repo) == repo.as_ref())
-                .collect();
-            labels.sort_by_key(|l| l.spec.name.to_lowercase());
-            labels
-                .into_iter()
-                .map(|l| {
-                    PickerItem::new(l.id.to_string(), l.spec.name.clone())
-                        .leading(Leading::Swatch(crate::views::common::hex_color(&l.spec.color)))
-                        .checked(all(&|v| v.issue.labels.contains(&l.id)))
-                })
-                .collect()
-        }
-        Field::Estimate => {
-            let scale = ws.map(|w| w.estimate_scale).unwrap_or_default();
-            std::iter::once(PickerItem::new("none", "No estimate").checked(all(&|v| v.item.estimate.is_none())))
-                .chain(scale.values().iter().map(|e| {
-                    PickerItem::new(e.to_string(), scale.label(*e))
-                        .checked(all(&|v| v.item.estimate == Some(*e)))
-                }))
-                .collect()
-        }
-        Field::Cycle => {
-            let iterations = ws.map(|w| w.iterations.as_slice()).unwrap_or_default();
-            std::iter::once(PickerItem::new("none", "No cycle").checked(all(&|v| v.item.cycle.is_none())))
-                .chain(iterations.iter().rev().map(|it| {
-                    PickerItem::new(it.id.to_string(), it.title.clone())
-                        .hint(it.start.format("%b %-d").to_string())
-                        .checked(all(&|v| v.item.cycle.as_ref() == Some(&it.id)))
-                }))
-                .collect()
-        }
-        Field::Target | Field::Start => Vec::new(),
-    }
-}
-
-fn category_label(c: StatusCategory) -> &'static str {
-    match c {
-        StatusCategory::Backlog => "Backlog",
-        StatusCategory::Unstarted => "Unstarted",
-        StatusCategory::Started => "Started",
-        StatusCategory::Done => "Done",
-        StatusCategory::Canceled => "Canceled",
-    }
-}
-
-/// The edit a single-choice pick makes.
-pub fn patch_for(field: Field, id: &str) -> Option<IssuePatch> {
-    let none = id == "none";
-    Some(match field {
-        Field::Status => IssuePatch {
-            status: Some(Some(OptionId::from(id.to_owned()))),
-            ..Default::default()
-        },
-        Field::Priority => IssuePatch {
-            priority: Some(if none {
-                None
-            } else {
-                Some(*Priority::ALL.iter().find(|p| priority_label(**p).to_lowercase() == id)?)
-            }),
-            ..Default::default()
-        },
-        Field::Estimate => IssuePatch {
-            estimate: Some(if none { None } else { Some(id.parse().ok()?) }),
-            ..Default::default()
-        },
-        Field::Cycle => IssuePatch {
-            cycle: Some((!none).then(|| IterationId::from(id.to_owned()))),
-            ..Default::default()
-        },
-        _ => return None,
-    })
-}
-
-/// The edit checking or unchecking a multiple-choice item makes.
-pub fn toggle_patch(field: Field, id: &str, checked: bool) -> Option<IssuePatch> {
-    fn change<T: Clone>(v: T, checked: bool) -> SetEdit<T> {
-        if checked {
-            SetEdit::Change {
-                add: vec![v],
-                remove: Vec::new(),
-            }
-        } else {
-            SetEdit::Change {
-                add: Vec::new(),
-                remove: vec![v],
-            }
-        }
-    }
-    Some(match field {
-        Field::Assignees => IssuePatch {
-            assignees: Some(change(UserId::from(id.to_owned()), checked)),
-            ..Default::default()
-        },
-        Field::Labels => IssuePatch {
-            labels: Some(change(LabelId::from(id.to_owned()), checked)),
-            ..Default::default()
-        },
-        _ => return None,
-    })
-}
-
 fn display_items(d: &Display) -> Vec<PickerItem> {
     let mut items: Vec<PickerItem> = Grouping::ALL
         .iter()
@@ -1239,18 +984,8 @@ impl Render for IssueList {
         };
         let marked = self.marked.len();
         let overlay = match &self.overlay {
-            Some(Overlay::Picker(p) | Overlay::Display(p)) => Some(Palette::new(p.clone()).into_any_element()),
-            Some(Overlay::Date(p)) => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .justify_center()
-                    .pt(px(120.0))
-                    .bg(theme.scrim())
-                    .child(p.clone())
-                    .into_any_element(),
-            ),
+            Some(Overlay::Display(p)) => Some(Palette::new(p.clone()).into_any_element()),
+            Some(Overlay::Field(o)) => Some(o.render(cx)),
             Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
             None => None,
         };
@@ -1288,4 +1023,19 @@ pub fn scope_of(route: &Route) -> Option<(Scope, &str)> {
         Route::MyIssues { tab, .. } => Some((Scope::Mine(*tab), "")),
         _ => None,
     }
+}
+
+/// The issue at `path` in the replica. Owner and repo match without case, as GitHub's do.
+pub fn find_issue(replica: &circular_client::Replica, path: &IssuePath) -> Option<IssueId> {
+    replica
+        .issues
+        .values()
+        .find(|i| {
+            i.spec.number == path.number
+                && replica.repos.get(&i.spec.repo).is_some_and(|r| {
+                    r.spec.owner.eq_ignore_ascii_case(&path.owner)
+                        && r.spec.name.eq_ignore_ascii_case(&path.repo)
+                })
+        })
+        .map(|i| i.id.clone())
 }

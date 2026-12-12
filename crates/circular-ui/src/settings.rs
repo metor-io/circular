@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use circular_types::WorkspaceId;
+use circular_types::{RepoId, WorkspaceId};
 use gpui::{App, Global};
 use metor_gpui::{MotionPreference, ThemeRegistry, UiSettings};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ pub struct Settings {
     pub displays: BTreeMap<String, Display>,
     /// Each list view's folded groups, by view.
     pub folded: BTreeMap<String, BTreeSet<String>>,
+    /// The repo the create modal last created in, which it starts with (§8).
+    pub last_repo: Option<RepoId>,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             last_workspace: None,
             displays: BTreeMap::new(),
             folded: BTreeMap::new(),
+            last_repo: None,
         }
     }
 }

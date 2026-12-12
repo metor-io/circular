@@ -137,3 +137,10 @@ pub fn to_jiff(d: NaiveDate) -> jiff::civil::Date {
 pub fn from_jiff(d: jiff::civil::Date) -> NaiveDate {
     NaiveDate::from_ymd_opt(i32::from(d.year()), d.month() as u32, d.day() as u32).unwrap_or_default()
 }
+
+/// Fills `field` with `text`, the cursor after it, for editing what is already there.
+pub fn fill(field: &mut metor_gpui::TextField, text: &str) {
+    field.set_text(text);
+    field.press(text.len(), 1, false);
+    field.release();
+}

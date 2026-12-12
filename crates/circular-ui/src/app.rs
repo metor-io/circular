@@ -17,8 +17,14 @@ use crate::route::Route;
 use crate::session::{Handoff, Session};
 use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
-use crate::views::list::{IssueList, ListEvent, scope_of};
+use crate::views::create::{Closed, CreateModal};
+use crate::views::fields::Values;
+use crate::views::issue::{IssueEvent, IssueView, Mode};
+use crate::views::list::{IssueList, ListEvent, find_issue, scope_of};
 use crate::workspace::WorkspaceState;
+
+/// The peek's width (§6).
+const PEEK_WIDTH: f32 = 560.0;
 
 /// How a navigation changes the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +65,12 @@ pub struct Root {
     workspace: Option<Entity<WorkspaceState>>,
     /// The issue list, while the route shows one.
     list: Option<Entity<IssueList>>,
+    /// The issue over the list, while peeked.
+    peek: Option<Entity<IssueView>>,
+    /// The issue page, while the route is one.
+    issue: Option<Entity<IssueView>>,
+    /// The create modal, while open.
+    create: Option<Entity<CreateModal>>,
     focus: FocusHandle,
     /// The workspace switcher, while open.
     switcher: Option<Entity<Picker>>,
@@ -89,6 +101,9 @@ impl Root {
             route: Route::Home,
             workspace: None,
             list: None,
+            peek: None,
+            issue: None,
+            create: None,
             focus,
             switcher: None,
             resizing: None,
@@ -122,6 +137,16 @@ impl Root {
     /// The issue list, while one is shown.
     pub fn list(&self) -> Option<&Entity<IssueList>> {
         self.list.as_ref()
+    }
+
+    /// The peeked issue's view, while one is open.
+    pub fn peek(&self) -> Option<&Entity<IssueView>> {
+        self.peek.as_ref()
+    }
+
+    /// The issue page's view, while the route is one.
+    pub fn issue(&self) -> Option<&Entity<IssueView>> {
+        self.issue.as_ref()
     }
 
     /// Finishes a sign-in the server sent the browser back from.
@@ -262,21 +287,106 @@ impl Root {
         let Some((id, _)) = current else {
             self.workspace = None;
             self.list = None;
+            self.peek = None;
+            self.issue = None;
             return;
         };
         if self.workspace.as_ref().is_some_and(|w| w.read(cx).id == id) {
             self.sync_list(cx);
+            self.sync_issue(cx);
             return;
         }
         let (Some(client), user) = (session.client().cloned(), me.user.clone()) else {
             return;
         };
         let workspace = cx.new(|cx| WorkspaceState::new(client, id.clone(), user, cx));
-        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |root, _, cx| {
+            root.sync_issue(cx);
+            cx.notify();
+        })
+        .detach();
         self.workspace = Some(workspace);
         self.list = None;
+        self.peek = None;
+        self.issue = None;
         self.sync_list(cx);
+        self.sync_issue(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
+    }
+
+    /// Opens the create modal (§8).
+    pub fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let modal = cx.new(|cx| CreateModal::new(workspace, Values::default(), None, window, cx));
+        cx.subscribe_in(&modal, window, |root, _, _: &Closed, window, cx| {
+            root.create = None;
+            root.focus.focus(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.create = Some(modal);
+        cx.notify();
+    }
+
+    /// The create modal, while open.
+    pub fn create_modal(&self) -> Option<&Entity<CreateModal>> {
+        self.create.as_ref()
+    }
+
+    /// Keeps the issue page in step with the route and the replica, which may not hold the
+    /// issue yet when the route arrives.
+    fn sync_issue(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Issue { ws, issue: path }) = (self.workspace.clone(), &self.route) else {
+            self.issue = None;
+            return;
+        };
+        let Some(id) = find_issue(&workspace.read(cx).replica, path) else {
+            self.issue = None;
+            return;
+        };
+        if self.issue.as_ref().is_some_and(|v| v.read(cx).issue() == &id) {
+            return;
+        }
+        let (slug, home) = (ws.clone(), self.focus.clone());
+        let view = cx.new(|cx| IssueView::new(workspace, slug, id, Mode::Page, home, cx));
+        self.issue = Some(view);
+        cx.notify();
+    }
+
+    /// Peeks at `issue` over the list, or closes the peek if it already shows it, so Space
+    /// toggles it.
+    fn open_peek(&mut self, issue: circular_types::IssueId, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(slug)) = (self.workspace.clone(), self.route.workspace().cloned()) else {
+            return;
+        };
+        if self.peek.as_ref().is_some_and(|p| p.read(cx).issue() == &issue) {
+            self.peek = None;
+            cx.notify();
+            return;
+        }
+        let home = self.focus.clone();
+        let view = cx.new(|cx| IssueView::new(workspace, slug, issue, Mode::Peek, home, cx));
+        cx.subscribe(&view, |root, view, event: &IssueEvent, cx| {
+            match event {
+                IssueEvent::Close => {}
+                IssueEvent::Expand => {
+                    let route = root
+                        .list
+                        .as_ref()
+                        .and_then(|l| l.read(cx).route_of(view.read(cx).issue(), cx));
+                    if let Some(route) = route {
+                        navigate(route, cx);
+                    }
+                }
+            }
+            root.peek = None;
+            cx.notify();
+        })
+        .detach();
+        self.peek = Some(view);
+        cx.notify();
     }
 
     /// Keeps the list in step with the route: created for a list route, told of a new view or
@@ -284,6 +394,7 @@ impl Root {
     fn sync_list(&mut self, cx: &mut Context<Self>) {
         let (Some(workspace), Some((scope, q))) = (self.workspace.clone(), scope_of(&self.route)) else {
             self.list = None;
+            self.peek = None;
             return;
         };
         let Some(slug) = self.route.workspace().cloned() else {
@@ -299,12 +410,8 @@ impl Root {
         let home = self.focus.clone();
         let q = q.to_string();
         let list = cx.new(|cx| IssueList::new(workspace, slug, scope, &q, home, cx));
-        cx.subscribe(&list, |_, list, event: &ListEvent, cx| match event {
-            ListEvent::Peek(issue) => {
-                if let Some(route) = list.read(cx).route_of(issue, cx) {
-                    navigate(route, cx);
-                }
-            }
+        cx.subscribe(&list, |root, _, event: &ListEvent, cx| match event {
+            ListEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
         })
         .detach();
         self.list = Some(list);
@@ -356,18 +463,38 @@ impl Root {
         if !self.focus.is_focused(window) {
             return;
         }
+        if let Some(view) = self.peek.clone().or_else(|| self.issue.clone())
+            && view.update(cx, |v, cx| v.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(list) = self.list.clone()
             && list.update(cx, |l, cx| l.key(event, window, cx))
         {
             cx.stop_propagation();
+            // The peek follows the list's focus (§6).
+            let focused = list.read(cx).focused().cloned();
+            if let (Some(peek), Some(focused)) = (&self.peek, focused)
+                && peek.read(cx).issue() != &focused
+            {
+                self.open_peek(focused, cx);
+            }
             return;
         }
         let mods = &event.keystroke.modifiers;
         if mods.control || mods.platform || mods.alt {
             return;
         }
-        if event.keystroke.key == "[" && Session::get(cx).me.is_some() {
-            Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
+        if mods.shift {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "[" if Session::get(cx).me.is_some() => {
+                Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
+            }
+            "c" if self.workspace.is_some() => self.open_create(window, cx),
+            _ => {}
         }
     }
 
@@ -382,8 +509,11 @@ impl Root {
                 cx,
             );
         }
-        let list = self.list.clone().map(IntoElement::into_any_element);
-        views::page(&self.route, self.workspace.as_ref(), list, cx)
+        let body = match &self.route {
+            Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
+            _ => self.list.clone().map(IntoElement::into_any_element),
+        };
+        views::page(&self.route, self.workspace.as_ref(), body, cx)
     }
 }
 
@@ -510,8 +640,30 @@ impl Render for Root {
                 .flex()
                 .flex_col()
                 .children(banner)
-                .child(div().flex_1().min_h_0().child(self.page(cx))),
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.page(cx))
+                        .when_some(self.peek.clone(), |page, peek| {
+                            page.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(PEEK_WIDTH))
+                                    .max_w_full()
+                                    .border_l_1()
+                                    .border_color(theme.border_primary)
+                                    .shadow_lg()
+                                    .child(peek),
+                            )
+                        }),
+                ),
         )
+        .children(self.create.clone())
         .children(Toasts::render(window, cx))
     }
 }

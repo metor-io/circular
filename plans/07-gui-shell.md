@@ -590,3 +590,31 @@ As metor-ci (D66):
    - GUI test `db_ui_list_edits_filters_and_searches`: an optimistic status edit, a local
      filter, server search, a bulk edit followed to its end, and a refused edit rolling back.
      GUI tests advance the test executor's clock while waiting, so timers fire.
+7. **Step 7: the issue view and create.** `views::issue::IssueView` (peek and page),
+   `views::create::CreateModal`, and `views::fields`, the property pickers all three share
+   through `Values`, the properties of an issue or a draft.
+   - **The peek** opens on Space or a click, and Space on the same row closes it. J/K move the
+     list's focus and the peek follows. Esc closes it. **It isn't resizable yet:** a fixed
+     560px panel.
+   - **Key order** in `Root`: the peek or the issue page first (E, S, P, A, L, ⇧C, ⇧D, ⇧S,
+     Esc), then the list, then `[` and `C`. E is the description in the issue view and the
+     estimate in the list, as §5.6 and §6 say; the issue view's estimate is its properties
+     block.
+   - **Description:** ⌘Enter saves with the base. On `edit_conflict` the editor keeps your
+     text, shows GitHub's above it, and takes GitHub's as the next base. Esc with changes
+     asks with a second Esc rather than a dialog.
+   - The view reads the full issue (`load_issue`) and its history when it opens, and the
+     history again whenever the issue's version moves. It drops the description on close.
+   - **Relations:** blocked-by add (a picker over the replica's issues; `lookup/issues` isn't
+     used yet) and remove; blocking is read-only; predecessors show kind and lag and can be
+     removed. **Adding predecessors** (with kind and lag) waits for the timeline plan.
+   - **Sub-issues:** a mini-list with progress, and "Add sub-issue" that creates in the
+     parent's repo with `parent` set.
+   - **Activity** shows field changes from `history`, newest first, without `position`.
+   - **Create:** `C` opens it. The repo starts as the last used (`Settings::last_repo`), the
+     status as the first unstarted. ⌘Enter creates; "Create more" keeps it open. The success
+     toast names the new issue but has no "Open" button (metor-gpui toasts have none). **Not
+     yet:** starting from the focused group's value or the peeked parent, and `lookup/repos`
+     for repos the workspace hasn't mirrored.
+   - GUI test `db_ui_peek_edit_and_create`: peek and follow, a description conflict and the
+     merge, and creating through the modal.
