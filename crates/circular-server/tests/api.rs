@@ -149,6 +149,26 @@ async fn db_api_setup(pool: PgPool) -> R {
     Ok(())
 }
 
+/// A browser asks for compression, and the compression layer polls the snapshot body again
+/// after it ends; that once panicked the server task and cut the response short.
+#[sqlx::test(migrations = false)]
+async fn db_api_snapshot_compressed(pool: PgPool) -> R {
+    let env = Env::new(pool).await;
+    let url = env.base.join(&format!("api/v1/workspaces/{}/snapshot", env.ws))?;
+    let r = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(env.alice.token().unwrap())
+        .header("accept-encoding", "gzip")
+        .send()
+        .await?;
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    let body = r.bytes().await?;
+    // A gzip stream ends with its CRC and length, which only a finished body writes.
+    assert!(body.len() > 18, "{} bytes", body.len());
+    Ok(())
+}
+
 #[sqlx::test(migrations = false)]
 async fn db_api_snapshot(pool: PgPool) -> R {
     let mut env = Env::new(pool).await;

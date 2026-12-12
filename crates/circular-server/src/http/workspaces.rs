@@ -5,6 +5,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use circular_auth::Operation;
 use circular_types::api::SnapshotLine;
 use circular_types::{Comment, FieldEvent, Issue, IssueId, Object, Workspace, WorkspaceId};
@@ -78,7 +79,8 @@ pub(super) async fn snapshot(
         }
         let _ = tx.send(SnapshotLine::End { count: 0 }).await;
     });
-    // Counts object lines on the way out, so `end` carries the total.
+    // Counts object lines on the way out, so `end` carries the total. Fused, because the
+    // compression layer polls the body again after it ends, and `unfold` panics then.
     let stream = futures_util::stream::unfold((rx, 0u64), |(mut rx, count)| async move {
         let mut line = rx.recv().await?;
         let count = match &mut line {
@@ -92,7 +94,8 @@ pub(super) async fn snapshot(
         let mut v = serde_json::to_vec(&line).unwrap_or_default();
         v.push(b'\n');
         Some((Ok::<_, std::io::Error>(Bytes::from(v)), (rx, count)))
-    });
+    })
+    .fuse();
     Ok((
         [(header::CONTENT_TYPE, "application/x-ndjson")],
         Body::from_stream(stream),

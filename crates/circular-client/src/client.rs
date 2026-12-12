@@ -71,7 +71,8 @@ impl Client {
         &self.inner.base
     }
 
-    pub(crate) fn token(&self) -> Option<&str> {
+    /// The bearer token this client sends, if it has one.
+    pub fn token(&self) -> Option<&str> {
         self.inner.token.as_deref()
     }
 
