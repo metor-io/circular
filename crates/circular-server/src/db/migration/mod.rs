@@ -1,0 +1,25 @@
+//! Schema migrations, run by `serve` on startup (plan 04) and by the `circular-migrate` binary.
+
+use sea_orm_migration::prelude::*;
+
+mod m20261212_000001_init;
+
+/// Every migration, oldest first.
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(m20261212_000001_init::Migration)]
+    }
+}
+
+/// Runs raw statements in order. The sea-query DSL handles partial, expression and GIN indexes
+/// and enum types unevenly, so migrations are SQL.
+pub(super) async fn run(manager: &SchemaManager<'_>, stmts: &[&str]) -> Result<(), DbErr> {
+    let conn = manager.get_connection();
+    for s in stmts {
+        conn.execute_unprepared(s).await?;
+    }
+    Ok(())
+}

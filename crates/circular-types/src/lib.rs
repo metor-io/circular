@@ -1,0 +1,40 @@
+//! Shared domain types and pure logic for Circular.
+//!
+//! This crate holds the serde models of every stored object, the issue-body metadata block and
+//! its codec ([`meta`]), the field-change log rules ([`history`]) and the global error-code
+//! registry ([`codes`]). It is wasm-safe: no I/O, no clock, no randomness and no async.
+#![forbid(unsafe_code)]
+
+#[doc(hidden)]
+pub use miette as __miette;
+
+pub mod codes;
+pub mod event;
+pub mod github;
+pub mod history;
+pub mod ids;
+pub mod issue;
+pub mod meta;
+pub mod object;
+pub mod project;
+pub mod reserved;
+pub mod workspace;
+
+pub use codes::{Code, Coded};
+pub use event::Event;
+pub use github::{Comment, Label, Milestone, Repo, User};
+pub use history::{FieldChange, FieldEvent, FieldSource, Provenance};
+pub use ids::{
+    BadLocalId, ChartId, CommentId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
+    MilestoneId, OptionId, ProjectId, ProjectItemId, RepoId, SessionId, UserId, UserTokenId,
+    ViewId, WorkspaceId, WriteJobId,
+};
+pub use issue::{BadIssueRef, CloseReason, Issue, IssueRef, IssueState};
+pub use meta::{LinkKind, META_VERSION, Meta, MetaError, MetaState, Predecessor};
+pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
+pub use project::{FieldValue, Priority, ProjectItem};
+pub use reserved::{Chart, Session, UserToken, View, WriteJob};
+pub use workspace::{
+    EstimateScale, FieldMapping, Iteration, Member, OwnerKind, PriorityField, ProjectRef, Role,
+    StatusCategory, StatusOption, Workspace,
+};

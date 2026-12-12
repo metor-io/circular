@@ -1,0 +1,23 @@
+# Append-only ledger of every Circular error code ever issued. Never edit or reuse lines.
+1001 meta_toml_syntax
+1002 meta_version_missing
+1003 meta_version_unsupported
+1004 meta_unknown_key
+1005 meta_bad_issue_ref
+1006 meta_duplicate_predecessor
+1007 meta_self_predecessor
+1008 meta_fs_without_lag
+1009 meta_multiple_blocks
+1010 meta_terminator_in_block
+1011 bad_local_id
+1012 empty_node_id
+1013 meta_unterminated_block
+3001 db_wrong_object_type
+3002 db_corrupt_payload
+3003 db_bad_event_op
+3004 version_conflict
+3005 not_found
+3006 unavailable
+3007 migration_failed
+3008 database
+5010 client_unknown_code

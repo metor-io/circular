@@ -1,0 +1,418 @@
+//! Golden tests pinning the wire format of every implemented kind.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use circular_types::object::ENVELOPE_FIELDS;
+use circular_types::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn t(s: &str) -> DateTime<Utc> {
+    s.parse().unwrap()
+}
+
+fn d(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+
+fn node<T: From<String>>(s: &str) -> T {
+    T::from(s.to_owned())
+}
+
+fn ws() -> WorkspaceId {
+    WorkspaceId::parse("ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D").unwrap()
+}
+
+/// Wraps `spec` in an envelope, checks it serializes to `want` and reads back unchanged.
+fn golden<T: Spec>(id: &str, spec: T, want: Value) {
+    let object = Object {
+        id: T::Id::from(id.to_owned()),
+        version: 7,
+        created_at: t("2026-12-12T10:00:00Z"),
+        updated_at: t("2026-12-12T10:05:00Z"),
+        derived: T::Derived::default(),
+        spec,
+    };
+    let got = serde_json::to_value(&object).unwrap();
+    assert_eq!(got, want, "{}", T::TYPE);
+    let back: Object<T> = serde_json::from_value(got).unwrap();
+    assert_eq!(back, object);
+    assert_eq!(object.spec.workspace().is_some(), T::TYPE.is_scoped());
+    no_envelope_collisions(&object.spec);
+}
+
+fn envelope(id: &str, mut fields: Value) -> Value {
+    let m = fields.as_object_mut().unwrap();
+    m.insert("id".into(), id.into());
+    m.insert("version".into(), 7.into());
+    m.insert("created_at".into(), "2026-12-12T10:00:00Z".into());
+    m.insert("updated_at".into(), "2026-12-12T10:05:00Z".into());
+    m.insert("derived".into(), json!({}));
+    fields
+}
+
+fn no_envelope_collisions<T: Serialize + DeserializeOwned>(spec: &T) {
+    let v = serde_json::to_value(spec).unwrap();
+    for k in v.as_object().unwrap().keys() {
+        assert!(
+            !ENVELOPE_FIELDS.contains(&k.as_str()),
+            "spec field {k} collides"
+        );
+    }
+}
+
+#[test]
+fn issue() {
+    let meta = Meta {
+        predecessors: vec![Predecessor {
+            issue: IssueRef::parse("metor-io/ci#42").unwrap(),
+            kind: LinkKind::Ss,
+            lag_days: 2,
+        }],
+    };
+    golden(
+        "I_kwDOAbc",
+        Issue {
+            repo: node("R_kgDOrepo"),
+            number: 12,
+            former_refs: vec![IssueRef::parse("metor-io/old#12").unwrap()],
+            title: "Ship it".into(),
+            prose: "Do the thing.".into(),
+            meta: MetaState::Valid(meta),
+            state: IssueState::Closed {
+                reason: CloseReason::NotPlanned,
+            },
+            author: Some(node("U_kgDOme")),
+            assignees: vec![node("U_kgDOme")],
+            labels: vec![node("LA_kwDObug")],
+            milestone: Some(node("MI_kwDOv1")),
+            issue_type: Some("Bug".into()),
+            parent: Some(node("I_kwDOparent")),
+            sub_issues: vec![node("I_kwDOchild")],
+            blocked_by: vec![node("I_kwDOblocker")],
+            comment_count: 3,
+            github_created_at: t("2026-12-01T00:00:00Z"),
+            github_updated_at: t("2026-12-02T00:00:00Z"),
+            closed_at: Some(t("2026-12-03T00:00:00Z")),
+        },
+        envelope(
+            "I_kwDOAbc",
+            json!({
+                "repo": "R_kgDOrepo",
+                "number": 12,
+                "former_refs": ["metor-io/old#12"],
+                "title": "Ship it",
+                "prose": "Do the thing.",
+                "meta": {"state": "valid", "predecessors": [
+                    {"issue": "metor-io/ci#42", "kind": "ss", "lag_days": 2}
+                ]},
+                "state": {"state": "closed", "reason": "not_planned"},
+                "author": "U_kgDOme",
+                "assignees": ["U_kgDOme"],
+                "labels": ["LA_kwDObug"],
+                "milestone": "MI_kwDOv1",
+                "issue_type": "Bug",
+                "parent": "I_kwDOparent",
+                "sub_issues": ["I_kwDOchild"],
+                "blocked_by": ["I_kwDOblocker"],
+                "comment_count": 3,
+                "github_created_at": "2026-12-01T00:00:00Z",
+                "github_updated_at": "2026-12-02T00:00:00Z",
+                "closed_at": "2026-12-03T00:00:00Z",
+            }),
+        ),
+    );
+}
+
+#[test]
+fn minimal_issue_omits_empty_optionals() {
+    let v = json!({
+        "id": "I_x", "version": 1,
+        "created_at": "2026-12-12T10:00:00Z", "updated_at": "2026-12-12T10:00:00Z",
+        "repo": "R_x", "number": 1, "title": "t", "prose": "",
+        "meta": {"state": "absent"}, "state": {"state": "open"}, "comment_count": 0,
+        "github_created_at": "2026-12-01T00:00:00Z", "github_updated_at": "2026-12-01T00:00:00Z",
+    });
+    let issue: Object<Issue> = serde_json::from_value(v).unwrap();
+    assert!(issue.spec.assignees.is_empty() && issue.spec.parent.is_none());
+    let back = serde_json::to_value(&issue.spec).unwrap();
+    for absent in [
+        "former_refs",
+        "author",
+        "milestone",
+        "issue_type",
+        "parent",
+        "closed_at",
+    ] {
+        assert!(back.get(absent).is_none(), "{absent}");
+    }
+}
+
+#[test]
+fn project_item() {
+    let fields = BTreeMap::from([
+        (
+            node::<FieldId>("PVTSSF_status"),
+            FieldValue::SingleSelect {
+                option: node("f75ad846"),
+            },
+        ),
+        (
+            node::<FieldId>("PVTF_estimate"),
+            FieldValue::Number { number: 3.0 },
+        ),
+        (
+            node::<FieldId>("PVTF_start"),
+            FieldValue::Date {
+                date: d("2027-01-04"),
+            },
+        ),
+        (
+            node::<FieldId>("PVTIF_cycle"),
+            FieldValue::Iteration {
+                iteration: node("cfc16e4d"),
+            },
+        ),
+        (
+            node::<FieldId>("PVTF_notes"),
+            FieldValue::Text { text: "hi".into() },
+        ),
+    ]);
+    golden(
+        "PVTI_item",
+        ProjectItem {
+            workspace: ws(),
+            issue: node("I_kwDOAbc"),
+            status: Some(node("f75ad846")),
+            priority: Some(Priority::High),
+            estimate: Some(3.0),
+            start: Some(d("2027-01-04")),
+            target: Some(d("2027-01-06")),
+            cycle: Some(node("cfc16e4d")),
+            position: "a0".into(),
+            fields,
+            archived: false,
+        },
+        envelope(
+            "PVTI_item",
+            json!({
+                "workspace": "ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+                "issue": "I_kwDOAbc",
+                "status": "f75ad846",
+                "priority": "high",
+                "estimate": 3.0,
+                "start": "2027-01-04",
+                "target": "2027-01-06",
+                "cycle": "cfc16e4d",
+                "position": "a0",
+                "fields": {
+                    "PVTF_estimate": {"type": "number", "number": 3.0},
+                    "PVTF_notes": {"type": "text", "text": "hi"},
+                    "PVTF_start": {"type": "date", "date": "2027-01-04"},
+                    "PVTIF_cycle": {"type": "iteration", "iteration": "cfc16e4d"},
+                    "PVTSSF_status": {"type": "single_select", "option": "f75ad846"},
+                },
+                "archived": false,
+            }),
+        ),
+    );
+}
+
+#[test]
+fn small_mirror_kinds() {
+    golden(
+        "R_kgDOrepo",
+        Repo {
+            owner: "metor-io".into(),
+            name: "ci".into(),
+            former_names: vec!["metor-io/metor-ci".into()],
+            private: true,
+            archived: false,
+        },
+        envelope(
+            "R_kgDOrepo",
+            json!({"owner": "metor-io", "name": "ci", "former_names": ["metor-io/metor-ci"],
+                   "private": true, "archived": false}),
+        ),
+    );
+    golden(
+        "U_kgDOme",
+        User {
+            login: "octo".into(),
+            name: None,
+            avatar_url: "https://avatars.example/u/1".into(),
+            bot: false,
+        },
+        envelope(
+            "U_kgDOme",
+            json!({"login": "octo", "avatar_url": "https://avatars.example/u/1", "bot": false}),
+        ),
+    );
+    golden(
+        "LA_kwDObug",
+        Label {
+            repo: node("R_kgDOrepo"),
+            name: "bug".into(),
+            color: "d73a4a".into(),
+            description: Some("Something's wrong".into()),
+        },
+        envelope(
+            "LA_kwDObug",
+            json!({"repo": "R_kgDOrepo", "name": "bug", "color": "d73a4a",
+                   "description": "Something's wrong"}),
+        ),
+    );
+    golden(
+        "MI_kwDOv1",
+        Milestone {
+            repo: node("R_kgDOrepo"),
+            number: 1,
+            title: "v1".into(),
+            due_on: Some(d("2027-03-01")),
+            open: true,
+        },
+        envelope(
+            "MI_kwDOv1",
+            json!({"repo": "R_kgDOrepo", "number": 1, "title": "v1", "due_on": "2027-03-01",
+                   "open": true}),
+        ),
+    );
+    golden(
+        "IC_kwDOc",
+        Comment {
+            issue: node("I_kwDOAbc"),
+            author: None,
+            body: "LGTM".into(),
+            github_created_at: t("2026-12-01T00:00:00Z"),
+            github_updated_at: t("2026-12-01T00:00:00Z"),
+        },
+        envelope(
+            "IC_kwDOc",
+            json!({"issue": "I_kwDOAbc", "body": "LGTM",
+                   "github_created_at": "2026-12-01T00:00:00Z",
+                   "github_updated_at": "2026-12-01T00:00:00Z"}),
+        ),
+    );
+}
+
+#[test]
+fn workspace_and_member() {
+    let ws_id = ws();
+    golden(
+        ws_id.as_str(),
+        Workspace {
+            name: "Metor".into(),
+            project: ProjectRef {
+                id: node("PVT_kwDOproj"),
+                owner: "metor-io".into(),
+                owner_kind: OwnerKind::Organization,
+                number: 3,
+                title: "Roadmap".into(),
+            },
+            installation_id: Some(99),
+            mapping: FieldMapping {
+                status: Some(node("PVTSSF_status")),
+                priority: Some(PriorityField {
+                    field: node("PVTSSF_prio"),
+                    options: BTreeMap::from([(Priority::Urgent, node("o1"))]),
+                }),
+                estimate: Some(node("PVTF_estimate")),
+                start: None,
+                target: None,
+                cycle: None,
+            },
+            statuses: vec![StatusOption {
+                id: node("f75ad846"),
+                name: "Done".into(),
+                color: "GREEN".into(),
+                category: StatusCategory::Done,
+            }],
+            default_done: Some(node("f75ad846")),
+            iterations: vec![Iteration {
+                id: node("cfc16e4d"),
+                title: "Cycle 1".into(),
+                start: d("2027-01-04"),
+                duration_days: 14,
+            }],
+            estimate_scale: EstimateScale::TShirt,
+            auto_add_repos: vec![node("R_kgDOrepo")],
+        },
+        envelope(
+            ws_id.as_str(),
+            json!({
+                "name": "Metor",
+                "project": {"id": "PVT_kwDOproj", "owner": "metor-io",
+                            "owner_kind": "organization", "number": 3, "title": "Roadmap"},
+                "installation_id": 99,
+                "mapping": {
+                    "status": "PVTSSF_status",
+                    "priority": {"field": "PVTSSF_prio", "options": {"urgent": "o1"}},
+                    "estimate": "PVTF_estimate",
+                },
+                "statuses": [{"id": "f75ad846", "name": "Done", "color": "GREEN",
+                              "category": "done"}],
+                "default_done": "f75ad846",
+                "iterations": [{"id": "cfc16e4d", "title": "Cycle 1", "start": "2027-01-04",
+                                "duration_days": 14}],
+                "estimate_scale": "t_shirt",
+                "auto_add_repos": ["R_kgDOrepo"],
+            }),
+        ),
+    );
+    golden(
+        "mem_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        Member {
+            workspace: ws(),
+            user: node("U_kgDOme"),
+            role: Role::Admin,
+        },
+        envelope(
+            "mem_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"workspace": "ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D", "user": "U_kgDOme",
+                   "role": "admin"}),
+        ),
+    );
+}
+
+#[test]
+fn placeholders_are_scoped_correctly() {
+    golden(
+        "view_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        View { workspace: ws() },
+        envelope(
+            "view_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"workspace": "ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D"}),
+        ),
+    );
+    golden(
+        "ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        Session {},
+        envelope("ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D", json!({})),
+    );
+}
+
+#[test]
+fn derived_is_ignored_on_input() {
+    let v = json!({
+        "id": "U_x", "version": 1,
+        "created_at": "2026-12-12T10:00:00Z", "updated_at": "2026-12-12T10:00:00Z",
+        "derived": {"anything": 1},
+        "login": "x", "avatar_url": "a", "bot": true,
+    });
+    let u: Object<User> = serde_json::from_value(v).unwrap();
+    assert_eq!(u.derived, NoDerived {});
+}
+
+#[test]
+fn event_shape() {
+    let e: Event<User> = Event::Delete {
+        seq: 9,
+        id: node("U_x"),
+    };
+    assert_eq!(
+        serde_json::to_value(&e).unwrap(),
+        json!({"op": "delete", "seq": 9, "id": "U_x"})
+    );
+}

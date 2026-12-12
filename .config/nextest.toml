@@ -1,0 +1,8 @@
+# Tests that use Postgres (`#[sqlx::test]`, each with its own database) share a smaller pool, so
+# creating their databases doesn't saturate a slow disk.
+[test-groups]
+postgres = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = "test(/^db_/)"
+test-group = "postgres"

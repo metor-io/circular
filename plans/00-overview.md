@@ -1,0 +1,149 @@
+# Circular Implementation Plans: Overview and Decisions
+
+This is the source of truth that later plans build on. It records every design decision made
+during planning. Where a later plan disagrees with this file, this file wins until someone
+changes it deliberately. A later decision that amends an earlier one is noted in both rows.
+
+Base design: [`../DESIGN.md`](../DESIGN.md).
+
+## Decision log
+
+### Foundations
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D1 | Topology | **Server plus thin clients**, as in metor-ci. A server syncs GitHub, caches issues, holds the vector index and issues biscuit sessions. Clients talk only to the server. GitHub stays authoritative. The server is a cache plus coordination. |
+| D2 | GUI targets | One gpui codebase, built both for the **web (gpui_web)** and as a **native desktop** app. |
+| D3 | GitHub identity | A **GitHub App**. Webhooks and installation tokens drive sync and reads. Writes use the signed-in user's **user-to-server token**, so edits show the real user ("via Circular") and GitHub enforces their permissions. Sign-in uses the App's OAuth flow. *Amended by D41: system writes use the installation token.* |
+| D4 | Scope | A workspace spans **many repos in a unified view**. The repo is a filter facet. Boards and charts mix issues from any repo. There is no team concept in v1. |
+| D5 | GitHub Projects | **Projects (v2) is the backing store** for typed planning fields: status, priority, estimate, start and target dates, cycle, board order. |
+| D6 | Workspace ↔ Project | **One workspace is one Project.** An issue is in Circular when it's an item in that Project. Circular can add new issues from chosen repos to the Project automatically. |
+| D7 | Status | The Project's single-select **Status field** is the workflow. Each option is mapped, in the server DB, to a category: `backlog`, `unstarted`, `started`, `done` or `canceled`. The category drives open/closed: `done` closes as completed, `canceled` closes as not planned, other categories reopen. An issue closed on GitHub moves to the workspace's default `done` option. |
+| D8 | Relations | **Native GitHub features where they exist:** sub-issues for parent/child, native dependencies ("blocked by") for finish-to-start links, issue types for kind. TOML covers only what GitHub can't express. |
+| D9 | Workspace state | Teams (future), saved views, board config, status categories, field mappings, charts and sessions live in the **server DB**. |
+| D10 | TOML role | The TOML block holds **only what Projects and native relations can't type**: the SS/FF/SF link kinds, lags, and later similar structured data. |
+| D11 | Card order | Board order is the Project's **native item position** (`updateProjectV2ItemPosition`). It's one global order, not per-view. Dragging never edits the issue body. |
+
+### Server
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D12 | Database | **Postgres + pgvector**, the same stack as metor-ci (sqlx, Postgres in the nix dev shell). The vector index shares the database and transactions. |
+| D13 | Embeddings | A **small local embedding model running in the server process**. Issue text never leaves the server. |
+| D14 | Search | **Hybrid search.** Postgres full-text and pgvector results are fused with reciprocal rank fusion in one search box, alongside structured filters (`status:`, `assignee:`, `repo:` …). |
+| D15 | Writes | **Optimistic, last write wins.** The client applies an edit immediately. The server re-reads the issue from GitHub, applies the change to the fresh copy and writes it. A concurrent edit can be lost only inside that window. On failure the client rolls back and shows an error. Bulk and system writes go through the durable queue (D45). |
+
+### Gantt charts
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D16 | Link kinds | **FS, SS, FF and SF**, each with a lag (negative for lead) in days. |
+| D17 | Scheduling | **Auto-schedule (push).** Moving or extending a task pushes its successors forward. Push follows links **across the whole workspace**. Before anything is written, a preview lists every issue that will change, including those not on the current chart. |
+| D18 | Native links | **Only FS links are native** "blocked by" dependencies, so GitHub's "blocked" badge stays correct. SS, FF and SF live only in TOML. A lag on an FS link is a TOML entry alongside the native link. |
+| D19 | Chart membership | Charts are workspace objects with **explicit membership** ("add issue to chart", as in Linear), stored in the server DB. Adding an issue doesn't edit it on GitHub. |
+| D20 | Calendar | **Calendar days.** Durations and lags count every day. No working-day calendar. |
+| D21 | Widget | **Extend metor-gpui's `Gantt`** with an editable planning mode: day-granularity ruler, drag and resize, drawing links, and per-link kinds. This needs coordinated metor branches and rev bumps, as in metor-ci. |
+
+### GUI
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D22 | Issue view | A **peek panel** opens over the current view (Space or click). Expanding it, or pressing Enter, goes to a **full-page** issue route. |
+| D23 | Editor | v1 has a **rendered ↔ source toggle**: rendered Markdown by default, with raw Markdown edited in a multiline `TextField`. It is built so a live-styled editor can replace it in a later plan. |
+| D24 | Board | Status columns plus **swimlanes** (by assignee, priority, repo, parent or cycle), **sub-issue progress** on cards with optional nesting, and **inline quick-create** per column. No WIP limits. |
+| D25 | v1 scope | Besides create, edit and view, board, search, Gantt and auth, v1 includes the **comments thread**, **cycles** (from the Project's iteration field) and the **CLI**. The inbox and notifications are deferred. |
+| D26 | Issue keys | Issues are shown as **`repo#123`**, and as `owner/repo#123` when the short form is ambiguous. No configured prefixes. |
+
+### Metadata, auth, setup
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D27 | TOML block | A **TOML document inside an HTML comment** (`<!-- circular … -->`) at the end of the issue body. It's invisible on GitHub. Circular hides it in its editor and rewrites it on save. It carries a `version` key. (This replaces the "collapsed block" in the original brief: discoverability on GitHub was traded for a clean rendered body.) |
+| D28 | Authorization | **GitHub enforces user-authored writes**, because they use the user's own token. System writes made with the installation token (D41) are gated by Circular alone, and any member may trigger them. Biscuit roles (`admin`, `member`) only gate Circular-only state: workspace settings, status categories, field mappings, charts and views. |
+| D29 | Read boundary | **Workspace membership is the read boundary.** Members see every cached issue in the Project, including issues from private repos they can't access on GitHub. Admins are responsible for membership, and this must be stated clearly in the docs and the invite UI. |
+| D30 | Field mapping | **Create or map.** Connecting a Project offers to map existing fields to Circular's roles (priority, estimate, start, target, cycle) and creates whichever are left unmapped. Mappings are stored by field ID in the server DB. |
+| D31 | Project owners | **Organization and user Projects.** Organization Projects sync from `projects_v2_item` webhooks. User Projects get no Project webhooks, so their item changes come from a periodic GraphQL poll. Issue webhooks still work for their repos. |
+| D32 | Code reuse | **Copy and adapt** from metor-ci (biscuit auth and sessions, sign-in, the watch and WebSocket plumbing, the coded-error registry). No shared crates. metor-gpui is the one shared dependency. |
+| D33 | Docs | As in metor-ci: `DESIGN.md` holds the idea, this file is the decision log, and numbered plans cover each piece, each ending in implementation notes. |
+
+
+### Second round: search, fields, metadata
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D34 | Embedding model | **bge-small-en-v1.5** (384 dimensions) run in-process with **candle**. Pure Rust, no native runtime. Changing the model means a full reindex. |
+| D35 | Embedded text | One vector per issue from the **title, then the body (TOML block stripped), then the newest comments**, truncated to the model's ~512-token window in that order. Older discussion is found only by full-text search. |
+| D36 | Priority | **Linear's five levels** as a Project single-select: Urgent, High, Medium, Low. An empty field means No priority. |
+| D37 | Estimate | A Project **number field**, with a **scale chosen per workspace** (exponential, Fibonacci, linear, or T-shirt sizes shown over numbers) that constrains input, as in Linear. The scale is stored in the server DB. |
+| D38 | TOML contents | v1 holds **predecessors only** (`issue`, `kind`, `lag_days`) plus `version`. Fields are added only when a feature needs them. |
+| D39 | Outside predecessors | Linking to an issue outside the Project **offers to add it**. Links to outside issues made on GitHub show as dashed, unscheduled stubs. They neither constrain nor get pushed. |
+| D40 | Invalid TOML | **Preserve and warn.** The raw block is kept untouched, the issue shows the parse error, and edits that would rewrite the block are refused until it's fixed or a user chooses **Reset metadata**. Prose and Project-field edits still work. |
+
+### Second round: writes, auth, sync
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D41 | Write identity | **Hybrid.** User-authored content (new issues, title and description edits, comments) uses the acting user's token. **System writes** (auto-schedule pushes, status ↔ open/closed sync, status reassertion, auto-adding issues to the Project, field setup) use the App's **installation token**. User tokens and refresh tokens are stored **encrypted at rest** in Postgres (AES-GCM with a data key file, like `session.key`), and the server refreshes them. Installation tokens can't reach user-owned Projects (D31, to be verified), so system writes there use the token of the user who caused them. |
+| D42 | Native sign-in | **System browser plus loopback redirect** (RFC 8252). The app opens the server's GitHub sign-in, the server redirects to `http://127.0.0.1:<port>` with a one-time code, and the app exchanges the code for a biscuit. |
+| D43 | GitHub workflows | **Reassert once.** When Circular writes a status, it records what it intended. If a webhook shows a GitHub Project workflow overwriting it within a short window, Circular writes it back once (loop-guarded). Settings lists the enabled workflows that can conflict. |
+| D44 | Event log | Every Project-field and status change that sync observes is appended to an **event log, kept forever**. Burndown and later analytics or activity feeds derive from it. |
+| D45 | Write queue | Bulk and system writes are jobs in a **durable Postgres queue**. A worker drains it within GitHub's rate limits and batches GraphQL mutations. The UI shows progress, and the queue survives restarts. Optimistic cache updates still apply immediately. |
+| D46 | Local development | A **polling-only mode** turns webhooks off and polls everything on an interval. It needs no tunnel, and it exercises the same path as user Projects. |
+
+### Second round: GUI and planning
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D47 | Look | **Linear's layout, density and interactions with metor-gpui's components and theme unchanged** (metor-panel `STYLE.md`: radii, pills, tones). Circular looks like a metor product. |
+| D48 | Keyboard | **The full Linear model:** a ⌘K palette; single-key actions on the selection (`S` status, `P` priority, `A` assignee, `L` labels, `C` create, `E` edit, `X` select); `G`-chords for navigation (`G I`, `G B`, `G C` …); `J`/`K` to move. Built on metor-gpui's chord module. Customization comes later. |
+| D49 | Scheduling | Dates are inclusive calendar days. For predecessor `P`, successor `S` and lag `L`: **FS** `S.start ≥ P.target + 1 + L`, **SS** `S.start ≥ P.start + L`, **FF** `S.target ≥ P.target + L`, **SF** `S.target ≥ P.start + L`. **Push forward only**, keeping duration. Successors are never pulled earlier. Propagation is topological across the workspace. A link that would close a cycle is rejected. Issues missing a date, and closed issues, are never moved, and the preview lists them as skipped. |
+| D50 | Crates | `circular-types` (model, API, TOML codec, error codes; builds for wasm), `circular-auth`, `circular-github` (App client, REST and GraphQL, webhooks, rate limits), `circular-server`, `circular-client` (builds for wasm), `circular-ui` (the platform-neutral gpui app), `circular-web`, `circular-desktop`, `circular-cli`, and the `circular` binary (server, CLI, and the bundled web GUI with a feature). |
+
+### Plan 01 round: storage and identity
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D52 | Tenancy | **One server hosts many workspaces.** A user can belong to several and switch between them. |
+| D53 | Store shape | **Objects plus JSONB**, as in metor-ci: one `objects` table (`type`, `id`, `version`, `payload`) with expression indexes, and an object-level `events` table for watch. |
+| D54 | Mirror identity | Mirrored GitHub objects are keyed by their **GraphQL node ID** (`I_kwDO…`). Repo, number and similar values are attributes, updated on rename or transfer. |
+| D55 | Shared issues | **One `issue` object per GitHub issue, shared by every workspace.** Each Project membership is a separate `project_item` object (node ID `PVTI_…`) holding that Project's field values and position. |
+| D56 | Versions | **One global version sequence**, as in metor-ci (its D52): every object write takes `nextval`, and watch streams resume from a version. |
+| D57 | Migrations | **sea-orm-migration**, as in metor-ci: raw SQL through `execute_unprepared`, with entities. |
+| D58 | Cached kinds | Issues, Project items, **comments, repos, users, labels and milestones** are all objects. |
+| D59 | Circular's own state | **Everything is an object**, including workspaces, memberships, views, charts, sessions, user tokens and write-queue jobs. |
+| D60 | TOML references | Predecessors name issues as **`owner/repo#N`**. On read they resolve through the cache, including former repo names and transferred issues. Stale references are rewritten to the current name on the next save. |
+| D61 | Empty block | **No block when there's nothing in it.** Circular removes the block once it's empty, so most issues are never touched. |
+| D62 | Error codes | **`CIR-NNNN`**, in a registry copied from metor-ci. |
+| D63 | Event log shape | D44's log holds **field-level diffs**: one row per changed field, with old and new values, actor, source (`webhook`, `poll`, `circular`, `reconcile`), observation time and GitHub time. |
+| D64 | Block escaping | **No escaping.** Nothing in the v1 schema (D38) can contain `>`. The encoder refuses output containing `-->`, and a hand edit that adds one makes the block invalid (D40). If a free-text field is ever added, switch to a collapsed `<details>` block rather than inventing an escape. |
+
+## Plan index and ordering (D51)
+
+| # | Plan | Depends on |
+|---|------|------------|
+| 01 | [Model, metadata block and schema](01-model-and-schema.md) | — |
+| 02 | GitHub App client and sync (webhooks, reconciliation, polling mode) | 01 |
+| 03 | Auth: GitHub sign-in (web and loopback), biscuit sessions, roles, token storage | 01 |
+| 04 | API server, watch stream, typed client | 01–03 |
+| 05 | Write path: optimistic edits, body splicing, durable queue, status sync and reassertion | 04 |
+| 06 | Search: full-text, bge-small with candle, pgvector, fusion, filter syntax | 02, 04 |
+| 07 | GUI shell: web and native, routing, sidebar, palette and shortcuts, list, peek and issue page | 04, 05 |
+| 08 | Board | 07 |
+| 09 | metor-gpui planning Gantt (in the metor repo) | — |
+| 10 | Charts and auto-scheduling | 05, 07, 09 |
+| 11 | Comments, cycles and burndown | 07 |
+| 12 | CLI | 04 |
+
+## Open questions
+
+Small items left to settle in the plan that needs each one:
+
+1. **Estimate scales.** Proposed in plan 01 §3.3, pending review.
+2. **GitHub API facts to verify (plan 02):**
+   - whether installation tokens really can't reach user-owned Projects (D41)
+   - whether Project workflows can be read, or toggled, through GraphQL (D43)
+   - the shape of the issue-dependency REST and GraphQL API (D8, D18)
+   - Project item limits
+   - whether the GraphQL `items` connection returns items in their manual board order (D11)
+3. **Bundle size (plan 07).** metor-ci's open question about the font weight in the wasm bundle
+   applies here too.

@@ -1,0 +1,213 @@
+//! The global error-code registry.
+//!
+//! Every error in Circular carries a [`Code`] from this single list, so the CLI shows the same
+//! `CIR-NNNN` whether a failure was detected locally or reported by the server. Numbers are
+//! stable and never reused: `codes.lock` is an append-only ledger checked by the tests, and
+//! `docs/errors.md` is generated from [`REGISTRY`] by `just gen-errors`.
+
+use core::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+macro_rules! codes {
+    (@status -) => { None };
+    (@status $s:literal) => { Some($s) };
+    ($( $v:ident = $num:literal, $name:literal, $status:tt, $help:literal; )*) => {
+        /// A registered error code.
+        ///
+        /// `Unknown` stands in for a code this build doesn't know, such as one sent by a newer
+        /// server. It is the only variant without a registry entry.
+        #[repr(u16)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Code {
+            Unknown = 0,
+            $($v = $num,)*
+        }
+
+        /// Every registered code in ascending numeric order; excludes [`Code::Unknown`].
+        pub const REGISTRY: &[Code] = &[$(Code::$v,)*];
+
+        impl Code {
+            /// The display id, such as `"CIR-1004"`.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    Self::Unknown => "CIR-0000",
+                    $(Self::$v => concat!("CIR-", stringify!($num)),)*
+                }
+            }
+
+            /// The snake_case name sent on the wire, such as `"task_cycle"`.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    Self::Unknown => "unknown",
+                    $(Self::$v => $name,)*
+                }
+            }
+
+            /// The registered HTTP status, or `None` for codes never sent over HTTP.
+            pub const fn http_status_opt(self) -> Option<u16> {
+                match self {
+                    Self::Unknown => None,
+                    $(Self::$v => codes!(@status $status),)*
+                }
+            }
+
+            /// One line of advice shown under the error message. `Unknown` shares the advice of
+            /// [`Code::ClientUnknownCode`], the registered code for the same situation.
+            pub const fn help(self) -> &'static str {
+                match self {
+                    Self::Unknown => Self::ClientUnknownCode.help(),
+                    $(Self::$v => $help,)*
+                }
+            }
+
+            /// The registered code with this number; `None` for 0 and unissued numbers.
+            pub const fn by_number(n: u16) -> Option<Code> {
+                match n {
+                    $($num => Some(Self::$v),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+codes! {
+    // 1000–1099: metadata block (plan 01 §4)
+    MetaTomlSyntax = 1001, "meta_toml_syntax", 422, "the circular metadata block is not valid TOML of the expected shape; fix it on GitHub or reset the metadata";
+    MetaVersionMissing = 1002, "meta_version_missing", 422, "the metadata block needs `version = 1`";
+    MetaVersionUnsupported = 1003, "meta_version_unsupported", 422, "the metadata block was written by a newer Circular; upgrade, or reset the metadata";
+    MetaUnknownKey = 1004, "meta_unknown_key", 422, "the metadata block has a key Circular doesn't know; remove it or reset the metadata";
+    MetaBadIssueRef = 1005, "meta_bad_issue_ref", 422, "issue references look like owner/repo#123";
+    MetaDuplicatePredecessor = 1006, "meta_duplicate_predecessor", 422, "list each predecessor and link kind once";
+    MetaSelfPredecessor = 1007, "meta_self_predecessor", 422, "an issue can't be its own predecessor";
+    MetaFsWithoutLag = 1008, "meta_fs_without_lag", 422, "a finish-to-start link without lag is a native GitHub dependency; remove it from the block";
+    MetaMultipleBlocks = 1009, "meta_multiple_blocks", 422, "an issue body may hold one circular metadata block; merge or remove the others";
+    MetaTerminatorInBlock = 1010, "meta_terminator_in_block", 422, "metadata values can't contain `-->`, which would end the block";
+    BadLocalId = 1011, "bad_local_id", 422, "Circular ids are a kind prefix and a ULID, such as ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D";
+    EmptyNodeId = 1012, "empty_node_id", 422, "GitHub node ids are non-empty strings";
+    MetaUnterminatedBlock = 1013, "meta_unterminated_block", 422, "the metadata block has no closing `-->` line, which hides the rest of the body on GitHub";
+    // 2000–2999: auth (plan 03)
+    // 3000–3999: server and database
+    DbWrongObjectType = 3001, "db_wrong_object_type", 500, "internal: row type mismatch";
+    DbCorruptPayload = 3002, "db_corrupt_payload", 500, "internal: stored payload failed to decode";
+    DbBadEventOp = 3003, "db_bad_event_op", 500, "internal: unknown event op";
+    VersionConflict = 3004, "version_conflict", 409, "the object changed; re-read it and retry";
+    NotFound = 3005, "not_found", 404, "no object with that id";
+    Unavailable = 3006, "unavailable", 503, "the server is temporarily unavailable; retry";
+    MigrationFailed = 3007, "migration_failed", -, "check database connectivity and migration state";
+    Database = 3008, "database", 500, "a database error occurred; see the server logs";
+    // 4000–4999: GitHub and sync (plan 02)
+    // 5000–5099: client (plan 04)
+    ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
+    // 5100–5299: CLI and config (plan 12)
+}
+
+impl Code {
+    /// The numeric part of the id, such as `1004`.
+    pub const fn number(self) -> u16 {
+        self as u16
+    }
+
+    /// The HTTP status to send; codes never meant for HTTP map to 500.
+    pub const fn http_status(self) -> u16 {
+        match self.http_status_opt() {
+            Some(s) => s,
+            None => 500,
+        }
+    }
+
+    /// Parses an id such as `"CIR-1004"`; `"CIR-0000"` is [`Code::Unknown`].
+    pub fn parse(id: &str) -> Option<Code> {
+        match id.strip_prefix("CIR-")?.parse::<u16>().ok()? {
+            0 => Some(Code::Unknown),
+            n => Code::by_number(n),
+        }
+    }
+
+    /// The registered code with this wire name, such as `"task_cycle"`.
+    pub fn by_name(name: &str) -> Option<Code> {
+        REGISTRY.iter().copied().find(|c| c.name() == name)
+    }
+}
+
+/// Error returned when parsing a string that is not a registered [`Code`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown error code {0:?}")]
+pub struct UnknownCode(pub String);
+
+impl core::str::FromStr for Code {
+    type Err = UnknownCode;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| UnknownCode(s.to_owned()))
+    }
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Code {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Code {
+    /// Unknown ids decode to `Code::Unknown` so old clients can read newer servers' errors.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = std::borrow::Cow::<'de, str>::deserialize(d)?;
+        Ok(Code::parse(&s).unwrap_or(Code::Unknown))
+    }
+}
+
+/// An error that carries a registered [`Code`].
+pub trait Coded {
+    /// The code identifying this error.
+    fn code(&self) -> Code;
+
+    /// The HTTP status for this error, from the registry.
+    fn http_status(&self) -> u16 {
+        self.code().http_status()
+    }
+}
+
+/// Implements [`Coded`] and [`miette::Diagnostic`] for an error type.
+///
+/// The closure maps a reference to the error to its [`Code`]; the diagnostic's code and help
+/// strings then come from the registry. `#[diagnostic(code(..))]` can't be used for this because
+/// it takes a path, and `CIR-1004` isn't one.
+///
+/// ```ignore
+/// coded_diagnostic!(MyError, |e| match e {
+///     MyError::NotFound(_) => Code::NotFound,
+///     MyError::Io(_) => Code::Io,
+/// });
+/// ```
+#[macro_export]
+macro_rules! coded_diagnostic {
+    ($ty:ty, |$e:ident| $code:expr) => {
+        impl $crate::codes::Coded for $ty {
+            fn code(&self) -> $crate::codes::Code {
+                let $e = self;
+                $code
+            }
+        }
+
+        impl $crate::__miette::Diagnostic for $ty {
+            fn code<'a>(&'a self) -> Option<Box<dyn core::fmt::Display + 'a>> {
+                Some(Box::new($crate::codes::Coded::code(self).as_str()))
+            }
+
+            fn help<'a>(&'a self) -> Option<Box<dyn core::fmt::Display + 'a>> {
+                Some(Box::new($crate::codes::Coded::code(self).help()))
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests;

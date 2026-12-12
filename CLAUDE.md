@@ -1,0 +1,74 @@
+# Circular
+
+A Linear-style front end for GitHub issues. GitHub stays the database: issues, sub-issues,
+dependencies and a GitHub Project (v2) hold the work, and a TOML block hidden in an HTML comment at
+the end of each issue body holds what GitHub can't type. A server syncs GitHub into Postgres and
+serves gpui clients (web and native). Read `DESIGN.md` for the idea and `plans/` for how it is
+built.
+
+## Working with the user
+
+- **The user makes the consequential design decisions.** `plans/00-overview.md` holds the
+  binding decision log (D1…). Check it before proposing anything. When a choice it doesn't settle
+  has real consequences (wire formats, schema, config keys, UX direction, durability), ask with
+  options and a recommendation rather than deciding inline. Record small choices you make
+  yourself in the relevant plan's gap-fills or implementation notes.
+- **Large chunks, few test runs.** Iterate with `cargo check`; run tests, clippy and builds once
+  per chunk of work, not after every edit.
+- **Commits** end with a `Co-Authored-By:` trailer. Never push without being asked.
+
+## Layout
+
+| Crate | What it is |
+| --- | --- |
+| `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. Builds for wasm. |
+| `circular-server` | So far only `db`: the schema, migrations and the write transaction `Tx`. |
+
+Plan 01 built these. Later plans add the GitHub client, auth, the API, the clients and the GUI
+(D50).
+
+## Commands
+
+Everything runs inside `nix develop`. It provides the toolchain (stable 1.98, with the wasm32
+target), Postgres 17 with pgvector, just and cargo-nextest. Nix only sees files git knows about,
+so `git add` new files before building through the flake.
+
+```sh
+just db-up          # dev Postgres on 127.0.0.1:54339, data in .dev/pg (DATABASE_URL is set by the shell)
+just test           # cargo nextest run --workspace (needs db-up)
+just check          # clippy -D warnings, plus a wasm32 check of circular-types
+just gen-errors     # after adding error codes: updates codes.lock and docs/errors.md
+just migrate        # runs circular-migrate (up by default)
+```
+
+Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. Their names start
+with `db_`, which `.config/nextest.toml` limits to 4 at a time.
+
+## Code style
+
+- **Rust Style Guide and API Guidelines.** No free-standing constructor functions: use `new`,
+  `with_*`, `From`/`TryFrom`, or `Default`. Free functions that are really methods belong on the
+  type. Take `&str`/`&[T]`/`impl AsRef<Path>`. Implement standard traits where they fit.
+- **Simple and data-oriented.** No single-impl traits, forwarding wrappers, or unvaried generics.
+  Prefer enums for closed sets, plain data over hidden state, and early returns over nesting.
+- **Comments read like std docs.** Start with a one-line summary. Explain why, not what. No
+  filler words, changelog comments or arrow shorthand. Every public item in a library crate gets
+  a doc comment that says something useful. A decision reference (`D38`) is fine when it points
+  to the rationale.
+- **Errors** use thiserror plus miette, and every variant has its own globally registered code,
+  `CIR-NNNN` (`circular_types::codes`). Use `coded_diagnostic!`, not `#[diagnostic(code(..))]`.
+  Ranges: 1xxx validation, 2xxx auth, 3xxx server and database, 4xxx GitHub and sync, 50xx
+  client, 51xx–52xx CLI and config. Never renumber, remove or reuse a code. Messages are
+  lowercase with no trailing period.
+- **Wire stability:** `crates/circular-types/tests/wire.rs` pins every kind's JSON. If one
+  changes unexpectedly, something broke.
+
+## Storage rules
+
+- Everything is an object in one `objects` table (D53, D59), keyed by GitHub node id for mirrored
+  kinds and by `prefix_ULID` for Circular's own (plan 01 §2).
+- `Tx` is the only writer of `objects`, `events` and `field_events`, and the only caller of
+  `nextval`. It assigns the xid before the first `nextval`; the watch horizon depends on it.
+- `session` and `user_token` are private: their events carry no payload, enforced by a CHECK.
+- The metadata codec must keep `MetaState::split(join(p, m)) == (p, Valid(m))`. A proptest runs
+  10,000 cases of it.
