@@ -314,6 +314,12 @@ pub fn layout(i: &Inputs) -> Vec<Row> {
                 })
             }
         })
+        // Issues being created show at once, as drafts (D103).
+        .chain(i.pending.drafts().map(|(id, issue, item)| Entry {
+            id,
+            issue: Cow::Borrowed(issue),
+            item: Cow::Borrowed(item),
+        }))
         .filter(|e| in_scope(e, i, &by_id))
         .filter(|e| i.query.is_none_or(|q| q.matches(e.id, &e.issue, &e.item)))
         .collect();

@@ -737,3 +737,34 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
   - Label swatches are small squares.
   - Avatars are rounded squares, changed in metor-gpui (`9312c6a` on `sphw/circular-widgets`,
     pushed and pinned).
+
+### Second browser pass (D103, D104)
+
+- **Table rows are metor-ci's table.** The Table style is metor-gpui's `Table`, driven by
+  `views::table::IssueRows`.
+  - It has a header row and a column per shown property (`list::Col`); the title column
+    flexes.
+  - The focused row is tinted `selection_bg`, and marked rows a dimmer shade.
+  - Group headers are rows whose name sits in the title column, as metor-ci's job table
+    draws its note rows. A Table delegate can't span columns.
+  - Rows and cards now fill the width.
+- **The focus is lit only after keys move it** (`IssueList::lit`). A row clicked to open its
+  peek isn't left lit when the peek closes, as `:focus-visible` behaves.
+- **Text fields let go when a click lands outside them** (`common::release_outside`). This
+  covers the list's query, the issue view's title, description and sub-issue fields, and
+  the settings forms. The root takes the keys back. The create modal's fields are left
+  alone, since a click on its chips is part of filling it in.
+- **Local-first writes (D103):**
+  - `Pending` holds drafts (`draft`, `created`, `is_draft`, `drafts`). The layout lists
+    them, and they show as `repo#…`. A draft can't be peeked, marked or edited, and
+    `edit_all` skips it.
+  - The create modal closes, or clears with "Create more", without waiting. GitHub's answer
+    comes as a toast that names the title on failure, so a failed issue's text survives
+    only in that toast.
+  - A bulk edit applies the patch to each issue's overlay. When the job finishes, it
+    `discard`s them: the job's state arrives on the stream after its issues, so the replica
+    holds the new values by then. The "Updating n issues…" toast is gone, since the change
+    shows at once.
+  - A description save closes the editor at once. A 409 with `details.prose` reopens it
+    with your text, GitHub's as the base and beside it, and a toast. If the view has closed
+    by then, only the toast is left.

@@ -26,7 +26,7 @@ use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
-use crate::views::common::{fill, icon_action, label_pill, option_color, priority_icon, status_icon};
+use crate::views::common::{fill, icon_action, release_outside, label_pill, option_color, priority_icon, status_icon};
 use crate::views::fields::{Field, FieldOverlay, Values, open_for_issues, value_text};
 use crate::views::list::{issue_path, issue_route};
 use crate::workspace::WorkspaceState;
@@ -67,7 +67,6 @@ struct BodyEditor {
     theirs: Option<String>,
     /// Esc was pressed once with changes: a second discards them.
     discarding: bool,
-    saving: bool,
 }
 
 /// What floats over the view.
@@ -274,7 +273,6 @@ impl IssueView {
             base: prose,
             theirs: None,
             discarding: false,
-            saving: false,
         };
         self.start(Editing::Body(editor), window, cx);
     }
@@ -284,47 +282,46 @@ impl IssueView {
         self.start(Editing::SubIssue(field), window, cx);
     }
 
-    /// Saves the description with its base, keeping the text when GitHub changed it meanwhile
-    /// (plan 05 §4.2).
+    /// Saves the description with its base (plan 05 §4.2). It closes at once and shows the new
+    /// text through the overlay (D103); if GitHub changed it meanwhile, the editor opens again
+    /// with your text, GitHub's beside it to merge.
     fn save_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Editing::Body(editor)) = &mut self.editing else {
+        let Some(Editing::Body(editor)) = &self.editing else {
             return;
         };
-        if editor.saving {
-            return;
-        }
-        editor.saving = true;
+        let mine = editor.field.text.clone();
         let patch = IssuePatch {
             body: Some(BodyEdit {
                 base: editor.base.clone(),
-                prose: editor.field.text.clone(),
+                prose: mine.clone(),
             }),
             ..Default::default()
         };
         let issue = self.issue.clone();
         let save = self.workspace.update(cx, |w, cx| w.save(&issue, patch, cx));
+        self.stop(window, cx);
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                let Some(Editing::Body(editor)) = &mut view.editing else {
-                    return;
-                };
-                editor.saving = false;
-                match result {
-                    Ok(()) => view.stop(window, cx),
-                    Err(Some(circular_client::Error::Api { status: 409, error }))
-                        if error.details.get("prose").is_some_and(|p| p.is_string()) =>
-                    {
-                        let theirs = error.details["prose"].as_str().unwrap_or_default().to_owned();
-                        editor.base.clone_from(&theirs);
-                        editor.theirs = Some(theirs);
-                    }
-                    Err(Some(e)) => {
-                        Toasts::push(StateTone::Failure, format!("Couldn't save: {e}"), cx);
-                    }
-                    Err(None) => {}
+            let _ = view.update_in(cx, |view, window, cx| match result {
+                Ok(()) | Err(None) => {}
+                Err(Some(circular_client::Error::Api { status: 409, error }))
+                    if error.details.get("prose").is_some_and(|p| p.is_string()) =>
+                {
+                    let theirs = error.details["prose"].as_str().unwrap_or_default().to_owned();
+                    Toasts::push(StateTone::Queued, "The description changed on GitHub: merge and save again", cx);
+                    let mut field = TextField::new("Add a description…", cx).multiline();
+                    fill(&mut field, &mine);
+                    let editor = BodyEditor {
+                        field,
+                        base: theirs.clone(),
+                        theirs: Some(theirs),
+                        discarding: false,
+                                };
+                    view.start(Editing::Body(editor), window, cx);
                 }
-                cx.notify();
+                Err(Some(e)) => {
+                    Toasts::push(StateTone::Failure, format!("Couldn't save the description: {e}"), cx);
+                }
             });
         })
         .detach();
@@ -659,9 +656,7 @@ impl IssueView {
     fn render_description(&self, prose: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         if let Some(Editing::Body(editor)) = &self.editing {
-            let hint = if editor.saving {
-                "Saving…"
-            } else if editor.discarding {
+            let hint = if editor.discarding {
                 "Press Esc again to discard your changes"
             } else {
                 "⌘Enter to save · Esc to cancel"
@@ -689,7 +684,7 @@ impl IssueView {
                     )
                 })
                 .child(
-                    div()
+                    release_outside(div(), &self.edit_focus)
                         .id("body-editor")
                         .min_h(px(160.0))
                         .p(px(10.0))
@@ -886,12 +881,19 @@ impl IssueView {
         let theme = theme(cx);
         let (subs, done) = {
             let w = self.workspace.read(cx);
-            let subs: Vec<IssueId> = w
+            let mut subs: Vec<IssueId> = w
                 .replica
                 .issues
                 .get(&self.issue)
                 .map(|i| i.spec.sub_issues.clone())
                 .unwrap_or_default();
+            // Sub-issues being created show at once (D103).
+            subs.extend(
+                w.pending
+                    .drafts()
+                    .filter(|(_, i, _)| i.parent.as_ref() == Some(&self.issue))
+                    .map(|(id, _, _)| id.clone()),
+            );
             let done = subs
                 .iter()
                 .filter(|s| w.replica.issues.get(*s).is_some_and(|i| i.spec.state != IssueState::Open))
@@ -909,7 +911,7 @@ impl IssueView {
         }
         if let Some(Editing::SubIssue(field)) = &self.editing {
             col = col.child(
-                div()
+                release_outside(div(), &self.edit_focus)
                     .id("sub-issue-field")
                     .h(px(30.0))
                     .px(px(8.0))
@@ -1047,7 +1049,7 @@ impl Render for IssueView {
         let prose = view.prose;
         let issue_title = view.issue.title;
         let title: AnyElement = match &self.editing {
-            Some(Editing::Title(field)) => div()
+            Some(Editing::Title(field)) => release_outside(div(), &self.edit_focus)
                 .id("title-editor")
                 .px(px(6.0))
                 .py(px(4.0))

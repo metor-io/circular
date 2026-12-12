@@ -11,6 +11,7 @@ pub mod list;
 pub mod palette;
 pub mod setup;
 pub mod sidebar;
+pub mod table;
 pub mod workspace_settings;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};

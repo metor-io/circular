@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use circular_client::{Client, Pending, Replica, WatchEvent};
+use circular_client::{Client, Pending, PendingId, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
 use circular_types::history::FieldEvent;
 use circular_types::{BulkPatch, CreateIssue, IssueId, WriteResult, IssuePatch, JobState, UserId, WorkspaceId, WriteJobId};
@@ -253,15 +253,23 @@ impl WorkspaceState {
         }
     }
 
-    /// Creates an issue (plan 05 §5). `Err(None)` means the session ended.
+    /// Creates an issue (plan 05 §5), shown at once as a draft row until GitHub has made it
+    /// (D103). `Err(None)` means the session ended.
     pub fn create(
         &mut self,
         create: CreateIssue,
         cx: &mut Context<Self>,
     ) -> Task<Result<WriteResult, Option<circular_client::Error>>> {
+        let draft = self.pending.draft(&create, &self.id, crate::platform::now());
+        cx.notify();
         let (client, ws) = (self.client.clone(), self.id.clone());
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let result = client.create_issue(&ws, &create).await;
+            let _ = this.update(cx, |w, cx| {
+                w.pending.created(&draft, result.as_ref());
+                w.pending.settle(&w.replica);
+                cx.notify();
+            });
             if let Err(e) = &result
                 && cx.update(|cx| Session::expire(e, cx))
             {
@@ -272,8 +280,11 @@ impl WorkspaceState {
     }
 
     /// Writes `patch` to every issue in `issues`: one edit for one issue, otherwise a bulk job
-    /// whose progress a toast follows from the replica's jobs (D92).
-    pub fn edit_all(&mut self, issues: Vec<IssueId>, patch: IssuePatch, cx: &mut Context<Self>) {
+    /// whose progress a toast follows from the replica's jobs (D92). The patch shows on every
+    /// issue at once (D103) until the job has finished; by then the replica holds what it wrote,
+    /// since the job's state arrives on the stream after its issues.
+    pub fn edit_all(&mut self, mut issues: Vec<IssueId>, patch: IssuePatch, cx: &mut Context<Self>) {
+        issues.retain(|i| !self.pending.is_draft(i));
         if let [issue] = issues.as_slice() {
             self.edit(issue, patch, cx);
             return;
@@ -281,12 +292,18 @@ impl WorkspaceState {
         if issues.is_empty() {
             return;
         }
+        let shown: Vec<PendingId> = issues
+            .iter()
+            .filter_map(|i| self.pending.apply(&self.replica, i, patch.clone()))
+            .collect();
+        cx.notify();
         let n = issues.len();
         let (client, ws) = (self.client.clone(), self.id.clone());
         cx.spawn(async move |this, cx| {
             let job = match client.bulk_edit(&ws, &BulkPatch { issues, patch }).await {
                 Ok(job) => job.id,
                 Err(e) => {
+                    let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
                     if !cx.update(|cx| Session::expire(&e, cx)) {
                         cx.update(|cx| {
                             Toasts::push(StateTone::Failure, format!("Couldn't update {n} issues: {e}"), cx)
@@ -295,10 +312,18 @@ impl WorkspaceState {
                     return;
                 }
             };
-            cx.update(|cx| Toasts::push(StateTone::Active, format!("Updating {n} issues…"), cx));
-            Self::follow(this, job, n, cx).await;
+            Self::follow(this.clone(), job, n, cx).await;
+            let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
         })
         .detach();
+    }
+
+    /// Drops pending edits `ids` from the view.
+    fn discard(&mut self, ids: &[PendingId], cx: &mut Context<Self>) {
+        for id in ids {
+            self.pending.discard(*id);
+        }
+        cx.notify();
     }
 
     /// Waits for job `id` to finish in the replica, then says how it went.

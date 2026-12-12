@@ -184,6 +184,8 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D100 | Targets | **Plan 07 is web only.** The native desktop app (D2) is deferred to a later plan; `circular-ui` stays platform-neutral so it needs only a new entry crate. |
 | D101 | Peek | **A popup, not a side panel** (replaces D22's panel). Space or a click opens the issue centered over a scrim, at most 960px wide and 86% of the window tall, with the same layout as the issue page. Enter or its expand icon goes to the page; Esc, its close icon or a click on the scrim closes it. J/K still page through the list behind it. |
 | D102 | Look | **Follow metor-ci** (and through it metor-panel): tabs are `Switch::choice` sliders; sidebars collapse (the nav sidebar to its icon rail, the issue view's properties column away); shapes are rounded rectangles, never circles (status badges, avatars, label swatches); list pages offer metor-ci's two styles behind a List/Table switch saved per view, with plain-text group headers; backgrounds follow metor-ci's layering. The issue page is laid out like Linear's: a main column and a properties column. |
+| D103 | Local-first writes | **Every write shows at once.** Besides single-issue edits (D15): a description save closes the editor and shows the new text, and a conflict reopens it with GitHub's text beside yours; a bulk edit shows on every marked issue until its job finishes; a created issue or sub-issue shows as a draft row (no number, no edits) until the replica holds the real one. Failures roll back and say why in a toast. |
+| D104 | Palette | **metor-panel's command palette moves into metor-gpui**, and Circular uses it; the Picker's palette mode goes. One palette for the panel, metor-ci and Circular. |
 
 ## Plan index and ordering (D51)
 

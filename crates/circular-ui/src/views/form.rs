@@ -66,7 +66,7 @@ impl Form {
         let theme = theme(cx);
         let active = editable && self.active == ix && self.focus.is_focused(window);
         let field = &self.fields[ix];
-        div()
+        common::release_outside(div(), &self.focus)
             .id(("form-field", ix))
             .w(px(320.0))
             .h(px(28.0))

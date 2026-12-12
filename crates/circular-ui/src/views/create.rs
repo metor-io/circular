@@ -156,38 +156,38 @@ impl CreateModal {
         patch.parent = self.parent.clone().map(Some);
         let create = CreateIssue {
             repo: repo.clone(),
-            title,
+            title: title.clone(),
             prose: self.body.text.clone(),
             patch,
         };
         Settings::update(cx, |s| s.last_repo = Some(repo));
         let task = self.workspace.update(cx, |w, cx| w.create(create, cx));
-        cx.spawn(async move |m, cx| {
+        // The draft row shows the issue at once (D103), so the modal doesn't wait: what GitHub
+        // says comes as a toast, after the modal may be gone.
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
             let result = task.await;
-            let _ = m.update(cx, |m, cx| {
-                m.creating = false;
-                match result {
-                    Ok(r) => {
-                        let key = issue_path(&m.workspace.read(cx).replica, &r.issue.id)
-                            .map_or_else(|| format!("#{}", r.issue.spec.number), |p| format!("{}#{}", p.repo, p.number));
-                        Toasts::push(StateTone::Success, format!("Created {key}"), cx);
-                        if m.more {
-                            m.title.clear();
-                            m.body.clear();
-                            m.part = Part::Title;
-                        } else {
-                            cx.emit(Closed);
-                        }
-                    }
-                    Err(Some(e)) => {
-                        Toasts::push(StateTone::Failure, format!("Couldn't create the issue: {e}"), cx);
-                    }
-                    Err(None) => cx.emit(Closed),
+            cx.update(|cx| match result {
+                Ok(r) => {
+                    let key = issue_path(&workspace.read(cx).replica, &r.issue.id)
+                        .map_or_else(|| format!("#{}", r.issue.spec.number), |p| format!("{}#{}", p.repo, p.number));
+                    Toasts::push(StateTone::Success, format!("Created {key}"), cx);
                 }
-                cx.notify();
+                Err(Some(e)) => {
+                    Toasts::push(StateTone::Failure, format!("Couldn't create “{title}”: {e}"), cx);
+                }
+                Err(None) => {}
             });
         })
         .detach();
+        self.creating = false;
+        if self.more {
+            self.title.clear();
+            self.body.clear();
+            self.part = Part::Title;
+        } else {
+            cx.emit(Closed);
+        }
         cx.notify();
     }
 

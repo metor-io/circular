@@ -291,6 +291,23 @@ impl Ui {
         }
     }
 
+    /// Waits for a write job to reach the replica: a bulk edit shows before its request lands.
+    fn wait_job(&mut self, w: WindowHandle<Root>) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            let any = w
+                .read_with(&self.cx, |root, cx| !root.workspace().unwrap().read(cx).replica.jobs.is_empty())
+                .unwrap();
+            if any {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no write job arrived");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
     fn pending_empty(&mut self, w: WindowHandle<Root>) -> bool {
         w.read_with(&self.cx, |root, cx| root.workspace().unwrap().read(cx).pending.is_empty())
             .unwrap()
@@ -333,13 +350,15 @@ async fn db_ui_list_edits_filters_and_searches(pool: PgPool) {
         ui.cx.update(|cx| navigate(Route::from("/metor/issues?view=all&q=Second"), cx));
         ui.wait_rows(w, &["# Results 1", &i2]);
 
-        // Marking both and setting a status is one bulk job, which a toast follows.
+        // Marking both and setting a status is one bulk job. Both move at once (D103); a toast
+        // says when the job is done, and by then the replica holds what it wrote.
         ui.cx.update(|cx| navigate(Route::from("/metor/issues?view=all"), cx));
         ui.wait_rows(w, &["# No status 1", &i2, "# Todo 1", &i1]);
         ui.keys(w, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
         ui.keys(w, "s");
         ui.keys(w, "down enter");
-        ui.toast("Updating 2 issues");
+        ui.wait_rows(w, &["# In Progress 2", &i1, &i2]);
+        ui.wait_job(w);
         runtime.block_on(async {
             let config = circular_server::sync::JobConfig {
                 workers: 1,
@@ -350,6 +369,7 @@ async fn db_ui_list_edits_filters_and_searches(pool: PgPool) {
         });
         ui.toast("Updated 2 issues");
         ui.wait_rows(w, &["# In Progress 2", &i1, &i2]);
+        assert!(ui.pending_empty(w));
 
         // A refused edit rolls back and says why.
         ui.env.gh.deny_writes(&ui.env.alice_id);
@@ -436,12 +456,23 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
             })
             .unwrap()
         });
+        // The editor closes at once and shows the text (D103); GitHub gets it in the background.
         ui.primary(w, "enter");
-        ui.wait("the save", |cx| {
-            w.read_with(cx, |root, cx| !root.peek().unwrap().read(cx).is_editing()).unwrap()
-        });
-        let stored = ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().to_owned();
-        assert!(stored.starts_with("Body and more"), "{stored:?}");
+        assert!(!w.read_with(&ui.cx, |root, cx| root.peek().unwrap().read(cx).is_editing()).unwrap());
+        let shown = w
+            .read_with(&ui.cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.pending.view(&ws.replica, &IssueId::from(i1.clone())).and_then(|v| v.prose)
+            })
+            .unwrap();
+        assert!(shown.is_some_and(|p| p.starts_with("Body and more")));
+        let deadline = Instant::now() + WAIT;
+        while !ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Body and more") {
+            assert!(Instant::now() < deadline, "the description never reached GitHub");
+            ui.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+            ui.cx.executor().advance_clock(Duration::from_millis(50));
+        }
 
         // Esc closes the peek; C opens the create modal, and ⌘Enter creates.
         ui.keys(w, "escape");

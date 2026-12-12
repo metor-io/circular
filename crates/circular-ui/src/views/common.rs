@@ -6,7 +6,7 @@ use circular_types::{Priority, StatusCategory};
 use gpui::{Div, Hsla, IntoElement, Styled, div, prelude::*, px};
 use std::rc::Rc;
 
-use gpui::{App, ElementId, SharedString, Stateful, Window};
+use gpui::{App, ElementId, InteractiveElement, SharedString, Stateful, Window};
 use metor_gpui::button::{icon_button, pressable};
 use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, row::accent_pill, theme};
 
@@ -199,4 +199,16 @@ pub fn page_bar(title: impl IntoElement, controls: Vec<gpui::AnyElement>, cx: &A
         .border_color(theme.border_primary)
         .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(15.0)).text_color(theme.text_primary).child(title))
         .children(controls)
+}
+
+/// Lets go of `focus` when a press lands outside `el`, so a text field's caret goes away and
+/// the app's shortcuts come back (the root takes the keys when nothing has them), as
+/// metor-ci's popovers close on a press outside.
+pub fn release_outside<E: InteractiveElement>(el: E, focus: &gpui::FocusHandle) -> E {
+    let focus = focus.clone();
+    el.on_mouse_down_out(move |_, window, cx| {
+        if focus.is_focused(window) {
+            window.blur(cx);
+        }
+    })
 }

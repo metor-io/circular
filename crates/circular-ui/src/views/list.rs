@@ -21,7 +21,7 @@ use gpui::{
 };
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Icon, Palette, Picker, PickerEvent, PickerItem,
+    Avatar, CONTROL_RADIUS, Icon, Palette, Picker, PickerEvent, PickerItem, Table,
     StateTone, TextField, TextFieldHost, Theme, theme,
 };
 
@@ -34,6 +34,7 @@ use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
 use crate::views::fields::{Field, FieldOverlay, open_for_issues};
+use crate::views::table::IssueRows;
 use crate::views::common::{
     label_pill, option_color, priority_icon, short_date, status_icon,
 };
@@ -79,6 +80,10 @@ pub struct IssueList {
     /// Where a Shift range starts.
     anchor: Option<IssueId>,
     scroll: UniformListScrollHandle,
+    /// The rows as metor-ci's table, for the Table style.
+    table: Entity<Table<IssueRows>>,
+    /// Whether the focus last moved by key, so the focused row is lit (see [`Self::lit`]).
+    keyboard: bool,
     overlay: Option<Overlay>,
     _subscriptions: Vec<Subscription>,
 }
@@ -103,6 +108,7 @@ impl IssueList {
     ) -> Self {
         let mut field = TextField::new("Filter: status:todo assignee:@me label:bug, or search…", cx);
         crate::views::common::fill(&mut field, q);
+        let weak = cx.weak_entity();
         let subscriptions = vec![cx.observe(&workspace, |list, _, cx| {
             list.resolve(cx);
             list.relayout(cx);
@@ -125,6 +131,8 @@ impl IssueList {
             marked: BTreeSet::new(),
             anchor: None,
             scroll: UniformListScrollHandle::new(),
+            table: cx.new(|_| Table::new(IssueRows::new(weak))),
+            keyboard: false,
             overlay: None,
             _subscriptions: subscriptions,
         };
@@ -320,8 +328,11 @@ impl IssueList {
             .unwrap_or(0);
         let to = at.saturating_add_signed(delta).min(items.len() - 1);
         self.focused = Some(items[to].1.clone());
-        self.scroll
-            .scroll_to_item(items[to].0, gpui::ScrollStrategy::Nearest);
+        self.keyboard = true;
+        match self.style(cx) {
+            ListStyle::Table => self.table.update(cx, |t, _| t.scroll_to_row(items[to].0)),
+            ListStyle::Cards => self.scroll.scroll_to_item(items[to].0, gpui::ScrollStrategy::Nearest),
+        }
         cx.notify();
     }
 
@@ -361,6 +372,11 @@ impl IssueList {
     }
 
     fn click(&mut self, issue: IssueId, mods: Modifiers, cx: &mut Context<Self>) {
+        // A draft isn't on GitHub yet: there is nothing to open, mark or edit.
+        if self.workspace.read(cx).pending.is_draft(&issue) {
+            return;
+        }
+        self.keyboard = false;
         if mods.shift {
             self.mark_range(issue, cx);
         } else if metor_gpui::primary_modifier(&mods) {
@@ -409,7 +425,7 @@ impl IssueList {
             Action::FocusQuery => self.field_focus.focus(window, cx),
             Action::Edit(field) => self.open(field, window, cx),
             Action::Peek => {
-                let Some(f) = self.focused.clone() else {
+                let Some(f) = self.focused.clone().filter(|f| !self.workspace.read(cx).pending.is_draft(f)) else {
                     return false;
                 };
                 cx.emit(ListEvent::Peek(f));
@@ -550,169 +566,190 @@ impl IssueList {
         floating("row-menu", Some(at), Anchor::TopLeft, card, cx)
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme(cx);
-        match &self.rows[ix] {
-            Row::Header {
-                key,
-                label,
-                count,
-                folded,
-                value,
-            } => {
-                let key = key.clone();
-                let w = self.workspace.read(cx);
-                let icon = match value {
-                    GroupValue::Status(n) => {
-                        let statuses = ordered_statuses(&w.replica);
-                        let found = n.and_then(|n| statuses.get(n)).and_then(|(id, c, _)| {
-                            let ws = w.replica.workspace.as_ref()?;
-                            let s = ws.spec.statuses.iter().find(|s| s.id.as_ref() == id)?;
-                            Some((*c, option_color(&s.color)))
-                        });
-                        let (category, color) = found.map_or((None, theme.text_tertiary), |(c, col)| (Some(c), col));
-                        Some(status_icon(category, color, 14.0).into_any_element())
-                    }
-                    GroupValue::Priority(p) => Some(priority_icon(*p, &theme).into_any_element()),
-                    _ => None,
-                };
-                // Plain muted text, as metor-ci heads a list's sections: no fill or rule.
-                div()
-                    .id(("group", ix))
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(6.0))
-                    .h(px(ROW_HEIGHT))
-                    .px(px(16.0))
-                    .pb(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.text_primary))
-                    .on_click(cx.listener(move |list, _, _, cx| list.fold(key.clone(), cx)))
-                    .child(
-                        div().h(px(14.0)).flex().items_center().child(
-                            if *folded { Icon::ChevronRight } else { Icon::ChevronDown }
-                                .svg(10.0, theme.text_tertiary),
-                        ),
-                    )
-                    .children(icon)
-                    .child(label.clone())
-                    .child(div().text_color(theme.text_tertiary).child(count.to_string()))
-                    .into_any_element()
+    /// The columns a row shows, in order, by the display options. The title always shows; the
+    /// mark column only while some rows are marked.
+    pub fn columns(&self, cx: &App) -> Vec<Col> {
+        let display = self.display(cx);
+        let shows = |p: Prop| display.shows(p);
+        let mut cols = Vec::new();
+        if !self.marked.is_empty() {
+            cols.push(Col::Mark);
+        }
+        for (prop, col) in [
+            (Prop::Priority, Col::Priority),
+            (Prop::Key, Col::Key),
+            (Prop::Status, Col::Status),
+        ] {
+            if shows(prop) {
+                cols.push(col);
             }
-            Row::Item { issue, depth } => self.render_item(ix, issue, *depth, cx),
+        }
+        cols.push(Col::Title);
+        for (prop, col) in [
+            (Prop::Labels, Col::Labels),
+            (Prop::Cycle, Col::Cycle),
+            (Prop::Target, Col::Target),
+            (Prop::Estimate, Col::Estimate),
+            (Prop::Assignees, Col::Assignees),
+        ] {
+            if shows(prop) {
+                cols.push(col);
+            }
+        }
+        cols
+    }
+
+    /// Whether row `ix` is lit as the focus: only when the keys put it there, so a row clicked
+    /// to open its peek isn't left lit once the peek closes.
+    pub fn lit(&self, id: &IssueId) -> bool {
+        self.keyboard && self.focused.as_ref() == Some(id)
+    }
+
+    pub fn style(&self, cx: &App) -> ListStyle {
+        self.display(cx).style
+    }
+
+    /// A group header's content: its fold chevron, icon, name and count.
+    pub fn group_header(&self, ix: usize, cx: &App) -> Option<gpui::Div> {
+        let theme = theme(cx);
+        let Row::Header {
+            label,
+            count,
+            folded,
+            value,
+            ..
+        } = self.rows.get(ix)?
+        else {
+            return None;
+        };
+        let w = self.workspace.read(cx);
+        let icon = match value {
+            GroupValue::Status(n) => {
+                let statuses = ordered_statuses(&w.replica);
+                let found = n.and_then(|n| statuses.get(n)).and_then(|(id, c, _)| {
+                    let ws = w.replica.workspace.as_ref()?;
+                    let s = ws.spec.statuses.iter().find(|s| s.id.as_ref() == id)?;
+                    Some((*c, option_color(&s.color)))
+                });
+                let (category, color) = found.map_or((None, theme.text_tertiary), |(c, col)| (Some(c), col));
+                Some(status_icon(category, color, 14.0).into_any_element())
+            }
+            GroupValue::Priority(p) => Some(priority_icon(*p, &theme).into_any_element()),
+            _ => None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(
+                    if *folded { Icon::ChevronRight } else { Icon::ChevronDown }
+                        .svg(10.0, theme.text_tertiary),
+                )
+                .children(icon)
+                .child(label.clone())
+                .child(div().text_color(theme.text_tertiary).child(count.to_string())),
+        )
+    }
+
+    /// Folds the group at row `ix`.
+    pub fn fold_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(Row::Header { key, .. }) = self.rows.get(ix) {
+            let key = key.clone();
+            self.fold(key, cx);
         }
     }
 
-    fn render_item(&self, ix: usize, id: &IssueId, depth: u8, cx: &mut Context<Self>) -> AnyElement {
+    /// Clicks the issue at row `ix`, as a row click does.
+    pub fn click_at(&mut self, ix: usize, mods: Modifiers, cx: &mut Context<Self>) {
+        if let Some(Row::Item { issue, .. }) = self.rows.get(ix) {
+            let issue = issue.clone();
+            self.click(issue, mods, cx);
+        }
+    }
+
+    /// Opens the row menu for the issue at row `ix`.
+    pub fn menu_at(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(Row::Item { issue, .. }) = self.rows.get(ix) {
+            let issue = issue.clone();
+            self.open_menu(issue, at, cx);
+        }
+    }
+
+    /// One column of issue `id`'s row. `depth` indents the title for nested sub-issues.
+    pub fn cell(&self, col: Col, id: &IssueId, depth: u8, cx: &App) -> AnyElement {
         let theme = theme(cx);
-        let display = self.display(cx);
         let w = self.workspace.read(cx);
         let Some(view) = w.pending.view(&w.replica, id) else {
-            return div().h(px(ROW_HEIGHT)).into_any_element();
+            return div().into_any_element();
         };
         let (issue, item) = (&view.issue, &view.item);
         let replica = &w.replica;
         let ws = replica.workspace.as_ref().map(|w| &w.spec);
-        let status = item
-            .status
-            .as_ref()
-            .and_then(|s| ws.and_then(|w| w.status(s)));
-        let open = issue.state == IssueState::Open;
-        let today = platform::today();
-        let repo = replica.repos.get(&issue.repo).map_or("?", |r| r.spec.name.as_str());
-        let focused = self.focused.as_ref() == Some(id);
-        let marked = self.marked.contains(id);
-        let shows = |p: Prop| display.shows(p);
-        let done_subs = issue
-            .sub_issues
-            .iter()
-            .filter(|s| {
-                replica
-                    .issues
-                    .get(*s)
-                    .is_some_and(|i| i.spec.state != IssueState::Open)
-            })
-            .count();
-        let labels: Vec<_> = issue
-            .labels
-            .iter()
-            .filter_map(|l| replica.labels.get(l))
-            .take(3)
-            .map(|l| label_pill(&l.spec.name, &l.spec.color, cx).into_any_element())
-            .collect();
-        let cycle = item
-            .cycle
-            .as_ref()
-            .and_then(|c| ws?.iterations.iter().find(|it| &it.id == c))
-            .map(|it| it.title.clone());
-        let avatars: Vec<_> = issue
-            .assignees
-            .iter()
-            .filter_map(|u| replica.users.get(u))
-            .take(3)
-            .map(|u| Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone()).size(18.0))
-            .collect();
-        let estimate = item
-            .estimate
-            .map(|e| ws.map_or(e.to_string(), |w| w.estimate_scale.label(e)));
-        let snippet = self.snippets.get(id).cloned();
-        // Flat, a sub-issue names its parent (gap-fill 8).
-        let parent = issue
-            .parent
-            .as_ref()
-            .filter(|_| !display.nested)
-            .and_then(|p| issue_path(replica, p))
-            .map(|p| format!("↳ {}#{}", p.repo, p.number));
-        let status_color = status.map_or(theme.text_tertiary, |s| option_color(&s.color));
-        // While some rows are marked, every row shows whether it is.
-        let any_marked = !self.marked.is_empty();
-        let mark = div()
-            .flex_none()
-            .size(px(14.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(if marked { theme.control_active } else { theme.border_primary })
-            .when(marked, |m| {
-                m.bg(Theme::dim(theme.control_active, 0.25))
-                    .child(Icon::Check.svg(10.0, theme.control_active))
-            });
-        let content = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .when(any_marked, |r| r.child(mark))
-            .when(shows(Prop::Priority), |r| r.child(priority_icon(item.priority, &theme)))
-            .when(shows(Prop::Key), |r| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .w(px(84.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(theme.text_tertiary)
-                        .child(format!("{repo}#{}", issue.number)),
-                )
-            })
-            .when(shows(Prop::Status), |r| {
-                let color = status.map_or(theme.text_tertiary, |s| option_color(&s.color));
-                r.child(status_icon(status.map(|s| s.category), color, 14.0))
-            })
-            .child(
+        let muted = |text: String| div().flex_none().text_color(theme.text_tertiary).child(text).into_any_element();
+        match col {
+            Col::Mark => {
+                let marked = self.marked.contains(id);
                 div()
-                    .flex_1()
+                    .flex_none()
+                    .size(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(if marked { theme.control_active } else { theme.border_primary })
+                    .when(marked, |m| {
+                        m.bg(Theme::dim(theme.control_active, 0.25))
+                            .child(Icon::Check.svg(10.0, theme.control_active))
+                    })
+                    .into_any_element()
+            }
+            Col::Priority => priority_icon(item.priority, &theme).into_any_element(),
+            Col::Key => {
+                let repo = replica.repos.get(&issue.repo).map_or("?", |r| r.spec.name.as_str());
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(theme.text_tertiary)
+                    .child(if w.pending.is_draft(id) {
+                        format!("{repo}#…")
+                    } else {
+                        format!("{repo}#{}", issue.number)
+                    })
+                    .into_any_element()
+            }
+            Col::Status => {
+                let status = item.status.as_ref().and_then(|s| ws?.status(s));
+                let color = status.map_or(theme.text_tertiary, |s| option_color(&s.color));
+                status_icon(status.map(|s| s.category), color, 14.0).into_any_element()
+            }
+            Col::Title => {
+                let display = self.display(cx);
+                let open = issue.state == IssueState::Open;
+                let done_subs = issue
+                    .sub_issues
+                    .iter()
+                    .filter(|s| replica.issues.get(*s).is_some_and(|i| i.spec.state != IssueState::Open))
+                    .count();
+                // Flat, a sub-issue names its parent (gap-fill 8).
+                let parent = issue
+                    .parent
+                    .as_ref()
+                    .filter(|_| !display.nested)
+                    .and_then(|p| issue_path(replica, p))
+                    .map(|p| format!("↳ {}#{}", p.repo, p.number));
+                div()
                     .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .pl(px(20.0 * f32::from(depth)))
                     .overflow_hidden()
                     .child(
                         div()
@@ -724,18 +761,11 @@ impl IssueList {
                             .text_color(if open { theme.text_primary } else { theme.text_secondary })
                             .child(issue.title.clone()),
                     )
-                    .when_some(parent, |r, p| {
-                        r.child(div().flex_none().text_color(theme.text_tertiary).child(p))
+                    .children(parent.map(muted))
+                    .when(display.shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
+                        r.child(muted(format!("{done_subs}/{}", issue.sub_issues.len())))
                     })
-                    .when(shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
-                        r.child(
-                            div()
-                                .flex_none()
-                                .text_color(theme.text_tertiary)
-                                .child(format!("{done_subs}/{}", issue.sub_issues.len())),
-                        )
-                    })
-                    .when_some(snippet, |r, s| {
+                    .when_some(self.snippets.get(id).cloned(), |r, s| {
                         r.child(
                             div()
                                 .min_w_0()
@@ -745,94 +775,167 @@ impl IssueList {
                                 .text_color(theme.text_tertiary)
                                 .child(s),
                         )
-                    }),
-            )
-            .when(shows(Prop::Labels), |r| r.children(labels))
-            .when_some(cycle.filter(|_| shows(Prop::Cycle)), |r, c| {
-                r.child(div().flex_none().text_color(theme.text_tertiary).child(c))
-            })
-            .when_some(item.target.filter(|_| shows(Prop::Target)), |r, t| {
-                let overdue = open && t < today;
-                r.child(
-                    div()
-                        .flex_none()
-                        .text_color(if overdue {
-                            theme.state_color(StateTone::Failure)
-                        } else {
-                            theme.text_tertiary
-                        })
-                        .child(short_date(t, today)),
+                    })
+                    .into_any_element()
+            }
+            Col::Labels => div()
+                .flex()
+                .flex_row()
+                .gap(px(4.0))
+                .overflow_hidden()
+                .children(
+                    issue
+                        .labels
+                        .iter()
+                        .filter_map(|l| replica.labels.get(l))
+                        .take(3)
+                        .map(|l| label_pill(&l.spec.name, &l.spec.color, cx)),
                 )
-            })
-            .when_some(estimate.filter(|_| shows(Prop::Estimate)), |r, e| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(18.0))
-                        .text_color(theme.text_tertiary)
-                        .child(e),
+                .into_any_element(),
+            Col::Cycle => item
+                .cycle
+                .as_ref()
+                .and_then(|c| ws?.iterations.iter().find(|it| &it.id == c))
+                .map_or_else(|| div().into_any_element(), |it| muted(it.title.clone())),
+            Col::Target => {
+                let Some(t) = item.target else {
+                    return div().into_any_element();
+                };
+                let today = platform::today();
+                let overdue = issue.state == IssueState::Open && t < today;
+                div()
+                    .flex_none()
+                    .text_color(if overdue { theme.state_color(StateTone::Failure) } else { theme.text_tertiary })
+                    .child(short_date(t, today))
+                    .into_any_element()
+            }
+            Col::Estimate => item
+                .estimate
+                .map(|e| ws.map_or(e.to_string(), |w| w.estimate_scale.label(e)))
+                .map_or_else(|| div().into_any_element(), muted),
+            Col::Assignees => div()
+                .flex()
+                .flex_row()
+                .gap(px(2.0))
+                .children(
+                    issue
+                        .assignees
+                        .iter()
+                        .filter_map(|u| replica.users.get(u))
+                        .take(3)
+                        .map(|u| Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone()).size(18.0)),
                 )
-            })
-            .when(shows(Prop::Assignees), |r| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .w(px(60.0))
-                        .justify_end()
-                        .gap(px(2.0))
-                        .children(avatars),
-                )
-            });
-        let id_click = id.clone();
-        let id_menu = id.clone();
-        let indent = 20.0 * f32::from(depth);
-        let row = div()
+                .into_any_element(),
+        }
+    }
+
+    /// A row of the card list: a group header, or an issue as metor-ci's list card, tinted with
+    /// its status's color, the lit one's border in the full color.
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        if let Some(header) = self.group_header(ix, cx) {
+            // Plain muted text, as metor-ci heads a list's sections: no fill or rule.
+            return div()
+                .id(("group", ix))
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .px(px(16.0))
+                .pb(px(6.0))
+                .flex()
+                .items_end()
+                .cursor_pointer()
+                .on_click(cx.listener(move |list, _, _, cx| list.fold_at(ix, cx)))
+                .child(header)
+                .into_any_element();
+        }
+        let Some(Row::Item { issue: id, depth }) = self.rows.get(ix) else {
+            return div().h(px(ROW_HEIGHT)).into_any_element();
+        };
+        let status_color = {
+            let w = self.workspace.read(cx);
+            w.pending
+                .view(&w.replica, id)
+                .and_then(|v| {
+                    let ws = w.replica.workspace.as_ref()?;
+                    let s = ws.spec.status(v.item.status.as_ref()?)?;
+                    Some(option_color(&s.color))
+                })
+                .unwrap_or(theme.text_tertiary)
+        };
+        let lit = self.lit(id);
+        let cells = self.columns(cx).into_iter().map(|col| {
+            let cell = self.cell(col, id, *depth, cx);
+            match col {
+                Col::Key => div().flex_none().w(px(84.0)).child(cell).into_any_element(),
+                Col::Title => div().flex_1().min_w_0().child(cell).into_any_element(),
+                Col::Assignees => div().flex_none().w(px(60.0)).flex().justify_end().child(cell).into_any_element(),
+                _ => cell,
+            }
+        });
+        let rest = Theme::dim(status_color, 0.45);
+        div()
             .id(("issue-row", ix))
+            .w_full()
             .h(px(ROW_HEIGHT))
+            .px(px(16.0))
+            .py(px(2.0))
             .cursor_pointer()
             .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
-                list.click(id_click.clone(), event.modifiers(), cx);
+                list.click_at(ix, event.modifiers(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |list, event: &MouseDownEvent, _, cx| {
-                    list.open_menu(id_menu.clone(), event.position, cx);
-                }),
-            );
-        match display.style {
-            // metor-ci's table: flat rows on rules, the focused one lit across.
-            ListStyle::Table => row
-                .pl(px(16.0 + indent))
-                .pr(px(16.0))
-                .flex()
-                .items_center()
-                .border_b_1()
-                .border_color(Theme::dim(theme.border_primary, 0.5))
-                .when(focused, |r| r.bg(theme.selection_bg))
-                .when(!focused, |r| r.hover(|s| s.bg(Theme::dim(theme.selection_bg, 0.5))))
-                .child(content.flex_1().min_w_0())
-                .into_any_element(),
-            // metor-ci's list: a card per issue, tinted with its status's color, the focused
-            // one's border in the full color.
-            ListStyle::Cards => {
-                let rest = Theme::dim(status_color, 0.45);
-                row.pl(px(16.0 + indent))
-                    .pr(px(16.0))
-                    .py(px(2.0))
-                    .child(
-                        content
-                            .size_full()
-                            .px(px(10.0))
-                            .rounded(px(CONTROL_RADIUS))
-                            .border_1()
-                            .bg(Theme::dim(status_color, if focused { 0.16 } else { 0.10 }))
-                            .border_color(if focused { status_color } else { rest })
-                            .hover(|s| s.border_color(status_color)),
-                    )
-                    .into_any_element()
-            }
+                cx.listener(move |list, event: &MouseDownEvent, _, cx| list.menu_at(ix, event.position, cx)),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .bg(Theme::dim(status_color, if lit { 0.16 } else { 0.10 }))
+                    .border_color(if lit { status_color } else { rest })
+                    .hover(|s| s.border_color(status_color))
+                    .children(cells),
+            )
+            .into_any_element()
+    }
+}
+
+/// A column of the list's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Col {
+    /// Whether the row is marked, shown while any are.
+    Mark,
+    Priority,
+    Key,
+    Status,
+    Title,
+    Labels,
+    Cycle,
+    Target,
+    Estimate,
+    Assignees,
+}
+
+impl Col {
+    /// The table's header for the column, and its width; the title takes what's left.
+    pub fn header(self) -> (&'static str, f32) {
+        match self {
+            Self::Mark => ("", 32.0),
+            Self::Priority => ("", 32.0),
+            Self::Key => ("ID", 96.0),
+            Self::Status => ("", 32.0),
+            Self::Title => ("Title", 320.0),
+            Self::Labels => ("Labels", 180.0),
+            Self::Cycle => ("Cycle", 110.0),
+            Self::Target => ("Target", 90.0),
+            Self::Estimate => ("Estimate", 80.0),
+            Self::Assignees => ("Assignees", 100.0),
         }
     }
 }
@@ -944,7 +1047,7 @@ impl Render for IssueList {
         let w = self.workspace.read(cx);
         let loading = w.status == Status::Loading;
         let field_focused = self.field_focus.is_focused(window);
-        let field = div()
+        let field = crate::views::common::release_outside(div(), &self.field_focus)
             .id("query-field")
             .flex()
             .flex_row()
@@ -1016,6 +1119,10 @@ impl Render for IssueList {
                 if self.field.text.is_empty() { "No issues here." } else { "No issues match." },
                 cx,
             )
+        } else if self.style(cx) == ListStyle::Table {
+            // The table renders from the list, so it draws again whenever the list does.
+            self.table.update(cx, |_, cx| cx.notify());
+            self.table.clone().into_any_element()
         } else {
             uniform_list(
                 "issue-rows",

@@ -204,3 +204,61 @@ fn moves_and_bodies() {
         })
     );
 }
+
+/// A created issue shows as a draft until the replica holds the real one (D103).
+#[test]
+fn drafts_show_until_the_issue_arrives() {
+    let mut r = replica();
+    let mut p = Pending::default();
+    let create = CreateIssue {
+        repo: id("R_1"),
+        title: "New".into(),
+        prose: String::new(),
+        patch: IssuePatch {
+            status: Some(Some(id("doing"))),
+            ..IssuePatch::default()
+        },
+    };
+    let draft = p.draft(&create, &id("ws_1"), t());
+    let view = p.view(&r, &draft).unwrap();
+    assert_eq!(view.issue.title, "New");
+    assert_eq!(view.item.status, Some(id("doing")));
+    assert!(p.is_draft(&draft));
+    assert_eq!(p.drafts().count(), 1);
+    // A draft isn't on GitHub, so it takes no edits.
+    assert!(p.apply(&r, &draft, title("x")).is_none());
+
+    // Created: shown until the replica has the issue and its item.
+    let answer = WriteResult {
+        issue: head("I_4", 9, "New"),
+        item: item("PVTI_4", 9, "I_4", "doing", "a3"),
+    };
+    p.created(&draft, Ok::<_, ()>(&answer));
+    p.settle(&r);
+    assert!(p.is_draft(&draft));
+    r.apply(&WatchFrame::Event {
+        event: AnyEvent::Issue(update(head("I_4", 9, "New"))),
+    });
+    r.apply(&WatchFrame::Event {
+        event: AnyEvent::ProjectItem(update(item("PVTI_4", 9, "I_4", "doing", "a3"))),
+    });
+    p.settle(&r);
+    assert!(p.is_empty());
+
+    // A failure drops the draft at once.
+    let failed = p.draft(&create, &id("ws_1"), t());
+    p.created(&failed, Err::<&WriteResult, ()>(()));
+    assert!(p.view(&r, &failed).is_none());
+}
+
+/// A bulk edit's entries go when its job is done, whatever versions the replica reached.
+#[test]
+fn discard_drops_an_edit() {
+    let r = replica();
+    let i1: IssueId = id("I_1");
+    let mut p = Pending::default();
+    let a = p.apply(&r, &i1, title("A")).unwrap();
+    p.discard(a);
+    assert!(p.is_empty());
+    assert_eq!(p.view(&r, &i1).unwrap().issue.title, "One");
+}

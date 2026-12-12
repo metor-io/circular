@@ -4,8 +4,12 @@
 //! what GitHub holds. A confirmed edit stays in the overlay until the replica has caught up with
 //! the versions the server returned, so the view never flickers back to the old value.
 
+use chrono::{DateTime, Utc};
 use circular_types::api::IssueHead;
-use circular_types::{IssueId, IssuePatch, ProjectItem, WriteResult, position};
+use circular_types::{
+    CreateIssue, IssueId, IssuePatch, IssueState, MetaState, ProjectItem, WorkspaceId, WriteResult,
+    position,
+};
 
 use crate::Replica;
 
@@ -33,11 +37,23 @@ struct Entry {
     landed: Option<(i64, i64)>,
 }
 
-/// Edits sent but not yet in the replica.
+/// An issue being created, shown before GitHub has given it a number (D103).
+#[derive(Clone, Debug, PartialEq)]
+struct Draft {
+    id: IssueId,
+    issue: IssueHead,
+    item: ProjectItem,
+    /// The issue GitHub created, once the server has answered: the draft goes when the replica
+    /// holds it.
+    landed: Option<IssueId>,
+}
+
+/// Edits sent but not yet in the replica, and issues being created.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pending {
     next: u64,
     entries: Vec<Entry>,
+    drafts: Vec<Draft>,
 }
 
 impl Pending {
@@ -48,6 +64,9 @@ impl Pending {
         issue: &IssueId,
         patch: IssuePatch,
     ) -> Option<PendingId> {
+        if self.is_draft(issue) {
+            return None;
+        }
         let before = self.view(replica, issue)?;
         let mut inverse = patch.inverse(&before.issue, &before.item);
         if patch.position.is_some() {
@@ -83,6 +102,11 @@ impl Pending {
 
     /// Drops confirmed edits the replica has caught up with. Call after applying frames.
     pub fn settle(&mut self, replica: &Replica) {
+        self.drafts.retain(|d| {
+            d.landed
+                .as_ref()
+                .is_none_or(|id| !(replica.issues.contains_key(id) && replica.item_of(id).is_some()))
+        });
         self.entries.retain(|e| {
             let Some((issue_v, item_v)) = e.landed else {
                 return true;
@@ -103,18 +127,103 @@ impl Pending {
             .map(|e| (e.issue.clone(), e.inverse.clone()))
     }
 
+    /// Shows `create` as a draft issue in `workspace` at once, and returns the draft's id. The
+    /// draft has no number and takes no edits; [`Self::created`] records what became of it.
+    pub fn draft(&mut self, create: &CreateIssue, workspace: &WorkspaceId, now: DateTime<Utc>) -> IssueId {
+        let id = IssueId::from(format!("draft_{}", self.next));
+        self.next += 1;
+        let mut issue = IssueHead {
+            repo: create.repo.clone(),
+            number: 0,
+            former_refs: Vec::new(),
+            title: create.title.clone(),
+            meta: MetaState::Absent,
+            state: IssueState::Open,
+            author: None,
+            assignees: Vec::new(),
+            labels: Vec::new(),
+            milestone: None,
+            issue_type: None,
+            parent: None,
+            sub_issues: Vec::new(),
+            blocked_by: Vec::new(),
+            comment_count: 0,
+            github_created_at: now,
+            github_updated_at: now,
+            closed_at: None,
+        };
+        let mut item = ProjectItem {
+            workspace: workspace.clone(),
+            issue: id.clone(),
+            status: None,
+            priority: None,
+            estimate: None,
+            start: None,
+            target: None,
+            cycle: None,
+            // After every real key, so a draft sits at the end of the board.
+            position: "~".into(),
+            fields: Default::default(),
+            archived: false,
+        };
+        create.patch.apply(&mut issue, &mut item);
+        self.drafts.push(Draft {
+            id: id.clone(),
+            issue,
+            item,
+            landed: None,
+        });
+        id
+    }
+
+    /// Records the server's answer to draft `id`. A created issue keeps the draft shown until
+    /// [`Self::settle`] sees the real one in the replica; a failure drops it.
+    pub fn created<E>(&mut self, id: &IssueId, result: Result<&WriteResult, E>) {
+        match result {
+            Ok(r) => {
+                if let Some(d) = self.drafts.iter_mut().find(|d| d.id == *id) {
+                    d.landed = Some(r.issue.id.clone());
+                }
+            }
+            Err(_) => self.drafts.retain(|d| d.id != *id),
+        }
+    }
+
+    /// Whether `id` is a draft, not yet an issue on GitHub.
+    pub fn is_draft(&self, id: &IssueId) -> bool {
+        self.drafts.iter().any(|d| d.id == *id)
+    }
+
+    /// The drafts, oldest first, with how they show.
+    pub fn drafts(&self) -> impl Iterator<Item = (&IssueId, &IssueHead, &ProjectItem)> {
+        self.drafts.iter().map(|d| (&d.id, &d.issue, &d.item))
+    }
+
+    /// Drops edit `id` from the view, as a failure does: a bulk edit's entries once its job
+    /// has finished, since the replica then holds what the job wrote.
+    pub fn discard(&mut self, id: PendingId) {
+        self.entries.retain(|e| e.id != id);
+    }
+
     /// Whether any edit to `issue` is still pending.
     pub fn touches(&self, issue: &IssueId) -> bool {
         self.entries.iter().any(|e| e.issue == *issue)
     }
 
-    /// Whether no edit is pending.
+    /// Whether no edit or draft is pending.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.drafts.is_empty()
     }
 
     /// `issue` from the replica with every pending edit applied in order.
     pub fn view(&self, replica: &Replica, issue: &IssueId) -> Option<IssueView> {
+        if let Some(d) = self.drafts.iter().find(|d| d.id == *issue) {
+            return Some(IssueView {
+                issue: d.issue.clone(),
+                item: d.item.clone(),
+                prose: None,
+            });
+        }
         let mut view = IssueView {
             issue: replica.issues.get(issue)?.spec.clone(),
             item: replica.item_of(issue)?.spec.clone(),
