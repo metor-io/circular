@@ -45,6 +45,8 @@ use crate::workspace::{Status, WorkspaceState};
 
 /// Every row's height (§5.1).
 pub const ROW_HEIGHT: f32 = 36.0;
+/// How far a nested card sits right of its parent in the card style.
+const NEST_INDENT: f32 = 24.0;
 
 /// How long typing pauses before text goes to the server's search (§5.4).
 const SEARCH_AFTER: Duration = Duration::from_millis(250);
@@ -742,6 +744,9 @@ impl IssueList {
             }
             Col::Title => {
                 let display = self.display(cx);
+                // Cards indent whole rows (`render_row`); the table, with its fixed columns, indents
+                // the title alone.
+                let inset = if display.style == ListStyle::Table { depth } else { 0 };
                 let open = issue.state == IssueState::Open;
                 let done_subs = issue
                     .sub_issues
@@ -761,9 +766,9 @@ impl IssueList {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .pl(px(20.0 * f32::from(depth.saturating_sub(1)) + if depth > 0 { 4.0 } else { 0.0 }))
+                    .pl(px(20.0 * f32::from(inset.saturating_sub(1)) + if inset > 0 { 4.0 } else { 0.0 }))
                     .overflow_hidden()
-                    .when(depth > 0, |r| r.child(elbow(cx)))
+                    .when(inset > 0, |r| r.child(elbow(cx)))
                     .child(
                         div()
                             .flex_none()
@@ -890,7 +895,9 @@ impl IssueList {
             .id(("issue-row", ix))
             .w_full()
             .h(px(ROW_HEIGHT))
-            .px(px(16.0))
+            .relative()
+            .pl(px(16.0 + NEST_INDENT * f32::from(*depth)))
+            .pr(px(16.0))
             .py(px(2.0))
             .cursor_pointer()
             .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
@@ -915,6 +922,21 @@ impl IssueList {
                     .hover(|s| s.border_color(status_color))
                     .children(cells),
             )
+            // As Linear: a nested card hangs off its parent by an elbow from the row above.
+            .when(*depth > 0, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(16.0 + NEST_INDENT * f32::from(*depth - 1) + 12.0))
+                        .w(px(NEST_INDENT - 12.0))
+                        .h(px(ROW_HEIGHT / 2.0))
+                        .border_l_1()
+                        .border_b_1()
+                        .rounded_bl(px(CONTROL_RADIUS))
+                        .border_color(theme.border_primary),
+                )
+            })
             .into_any_element()
     }
 }
