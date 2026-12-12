@@ -5,24 +5,22 @@
 //! display options change. They are drawn with `uniform_list`, so a large Project scrolls
 //! without laying out every row.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::time::Duration;
 
-use circular_types::query::{Query, QueryError, Resolved};
 use circular_types::{
     IssueId, IssueState, Slug,
 };
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    Subscription, Task, UniformListScrollHandle, Window, div,
+    Subscription, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
 use metor_gpui::{
     Avatar, CONTROL_RADIUS, Icon, Table,
-    StateTone, TextField, TextFieldHost, Theme, theme,
+    StateTone, Theme, theme,
 };
 
 use crate::views::common::{SMALL, TEXT};
@@ -35,6 +33,9 @@ use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
 use crate::views::fields::{Field, open_for_issues};
+use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
+use crate::views::select::Selection;
+use crate::views::PageEvent;
 use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::table::IssueRows;
 use crate::views::common::{
@@ -47,9 +48,6 @@ use crate::workspace::{Status, WorkspaceState};
 pub const ROW_HEIGHT: f32 = 36.0;
 /// How far a nested card sits right of its parent in the card style.
 const NEST_INDENT: f32 = 24.0;
-
-/// How long typing pauses before text goes to the server's search (§5.4).
-const SEARCH_AFTER: Duration = Duration::from_millis(250);
 
 /// What a row menu item does.
 type MenuAction = Box<dyn Fn(&mut IssueList, &mut Window, &mut Context<IssueList>)>;
@@ -69,23 +67,11 @@ pub struct IssueList {
     scope: Scope,
     /// Where keys go back to when an overlay closes: the root's focus.
     home: FocusHandle,
-    field: TextField,
-    field_focus: FocusHandle,
-    /// The last query that resolved, kept while the field's text has an error (§5.4).
-    query: Option<Resolved>,
-    error: Option<QueryError>,
-    results: Option<Vec<IssueId>>,
-    snippets: HashMap<IssueId, String>,
-    /// Whether the server's search could use meaning, not just words.
-    semantic: bool,
-    search: Option<Task<()>>,
+    bar: Entity<QueryBar>,
     rows: Vec<Row>,
     /// The longest shown key, in characters: the card style's key column fits it.
     key_chars: usize,
-    focused: Option<IssueId>,
-    marked: BTreeSet<IssueId>,
-    /// Where a Shift range starts.
-    anchor: Option<IssueId>,
+    sel: Selection,
     scroll: UniformListScrollHandle,
     /// The rows as metor-ci's table, for the Table style.
     table: Entity<Table<IssueRows>>,
@@ -95,14 +81,7 @@ pub struct IssueList {
     _subscriptions: Vec<Subscription>,
 }
 
-/// What the list asks of its host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ListEvent {
-    /// Show `issue` in the peek.
-    Peek(IssueId),
-}
-
-impl EventEmitter<ListEvent> for IssueList {}
+impl EventEmitter<PageEvent> for IssueList {}
 
 impl IssueList {
     pub fn new(
@@ -113,38 +92,35 @@ impl IssueList {
         home: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut field = TextField::new("Filter: status:todo assignee:@me label:bug, or search…", cx);
-        crate::views::common::fill(&mut field, q);
         let weak = cx.weak_entity();
-        let subscriptions = vec![cx.observe(&workspace, |list, _, cx| {
-            list.resolve(cx);
-            list.relayout(cx);
+        let display: OpenDisplay = {
+            let weak = weak.clone();
+            std::rc::Rc::new(move |at, window, cx| {
+                let _ = weak.update(cx, |list, cx| list.open_display(at, window, cx));
+            })
+        };
+        let bar = cx.new(|cx| QueryBar::new(workspace.clone(), q, home.clone(), cx).with_display(display));
+        // The bar resolves the query whenever the replica changes, then says so.
+        let subscriptions = vec![cx.subscribe(&bar, |list, _, event: &QueryEvent, cx| match event {
+            QueryEvent::Changed => list.relayout(cx),
+            QueryEvent::Edited => list.follow_text(cx),
         })];
         let mut list = Self {
             workspace,
             slug,
             scope,
             home,
-            field,
-            field_focus: cx.focus_handle(),
-            query: None,
-            error: None,
-            results: None,
-            snippets: HashMap::new(),
-            semantic: true,
-            search: None,
+            bar,
             rows: Vec::new(),
             key_chars: 0,
-            focused: None,
-            marked: BTreeSet::new(),
-            anchor: None,
+            sel: Selection::default(),
             scroll: UniformListScrollHandle::new(),
             table: cx.new(|_| Table::new(IssueRows::new(weak))),
             keyboard: false,
             overlay: None,
             _subscriptions: subscriptions,
         };
-        list.requery(cx);
+        list.relayout(cx);
         list
     }
 
@@ -152,9 +128,8 @@ impl IssueList {
     pub fn set_route(&mut self, scope: Scope, q: &str, cx: &mut Context<Self>) {
         let changed_scope = scope != self.scope;
         self.scope = scope;
-        if self.field.text != q {
-            self.field.set_text(q);
-            self.requery(cx);
+        if self.bar.read(cx).text() != q {
+            self.bar.update(cx, |bar, cx| bar.set_text(q, cx));
         } else if changed_scope {
             self.relayout(cx);
         }
@@ -185,103 +160,18 @@ impl IssueList {
             .unwrap_or_default()
     }
 
-    /// Re-reads the field: parses, resolves, and searches when there is text.
-    fn requery(&mut self, cx: &mut Context<Self>) {
-        let text = self.field.text.clone();
-        self.field.marks.clear();
-        match Query::parse(&text) {
-            Ok(q) => {
-                self.error = None;
-                if q.has_text() {
-                    self.schedule_search(text, cx);
-                } else {
-                    self.search = None;
-                    self.results = None;
-                    self.snippets.clear();
-                }
-            }
-            Err(e) => self.error = Some(e),
-        }
-        self.resolve(cx);
-        self.relayout(cx);
-    }
-
-    /// Resolves the field's query against the replica, as it is now.
-    fn resolve(&mut self, cx: &mut Context<Self>) {
-        let Ok(q) = Query::parse(&self.field.text) else {
-            self.mark_error();
-            return;
-        };
-        let w = self.workspace.read(cx);
-        let Some(ctx) = w.replica.context(Some(&w.me), platform::today()) else {
-            return;
-        };
-        match q.resolve(&ctx) {
-            Ok(r) => {
-                self.query = Some(r);
-                if self.error.is_some() {
-                    self.error = None;
-                }
-            }
-            Err(e) => self.error = Some(e),
-        }
-        self.mark_error();
-    }
-
-    fn mark_error(&mut self) {
-        self.field.marks.clear();
-        if let Some(e) = &self.error {
-            let end = e.range.end.min(self.field.text.len());
-            let start = e.range.start.min(end);
-            self.field
-                .marks
-                .push((start..end, gpui::rgb(0xf85149).into()));
-        }
-    }
-
-    fn schedule_search(&mut self, text: String, cx: &mut Context<Self>) {
-        let (client, ws) = {
-            let w = self.workspace.read(cx);
-            (w.client.clone(), w.id.clone())
-        };
-        self.search = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SEARCH_AFTER).await;
-            let found = client.search(&ws, &text, Some(200), None).await;
-            let _ = this.update(cx, |list, cx| {
-                // A stale answer for text the field no longer holds is dropped.
-                if list.field.text != text {
-                    return;
-                }
-                match found {
-                    Ok(found) => {
-                        list.semantic = found.semantic;
-                        list.snippets = found
-                            .hits
-                            .iter()
-                            .filter_map(|h| Some((h.issue.clone(), h.snippet.as_ref()?.text.clone())))
-                            .collect();
-                        list.results = Some(found.hits.into_iter().map(|h| h.issue).collect());
-                    }
-                    Err(e) => {
-                        metor_gpui::Toasts::push(StateTone::Failure, format!("Search failed: {e}"), cx);
-                    }
-                }
-                list.relayout(cx);
-            });
-        }));
-    }
-
     fn relayout(&mut self, cx: &mut Context<Self>) {
         let display = self.display(cx);
         let folded = self.folded(cx);
+        let bar = self.bar.read(cx);
         let w = self.workspace.read(cx);
         self.rows = layout(&Inputs {
             replica: &w.replica,
             pending: &w.pending,
             me: &w.me,
             scope: self.scope,
-            query: self.query.as_ref(),
-            results: self.results.as_deref(),
+            query: bar.query.as_ref(),
+            results: bar.results.as_deref(),
             display: &display,
             folded: &folded,
         });
@@ -297,11 +187,8 @@ impl IssueList {
             .unwrap_or(0);
         self.key_chars = key_chars;
         let shown: BTreeSet<IssueId> = self.items().map(|(_, id)| id.clone()).collect();
-        if self.focused.as_ref().is_none_or(|f| !shown.contains(f)) {
-            let first = self.items().next().map(|(_, id)| id.clone());
-            self.focused = first;
-        }
-        self.marked.retain(|m| shown.contains(m));
+        let first = self.items().next().map(|(_, id)| id.clone());
+        self.sel.retain(&shown, first.as_ref());
         cx.notify();
     }
 
@@ -315,15 +202,11 @@ impl IssueList {
 
     /// The issues an action applies to: the marked ones, else the focused one.
     pub fn targets(&self) -> Vec<IssueId> {
-        if self.marked.is_empty() {
-            self.focused.iter().cloned().collect()
-        } else {
-            self.marked.iter().cloned().collect()
-        }
+        self.sel.targets()
     }
 
     pub fn focused(&self) -> Option<&IssueId> {
-        self.focused.as_ref()
+        self.sel.focused.as_ref()
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -331,7 +214,7 @@ impl IssueList {
     }
 
     pub fn marked(&self) -> &BTreeSet<IssueId> {
-        &self.marked
+        &self.sel.marked
     }
 
     /// Moves the focus `delta` items, and scrolls to it.
@@ -341,12 +224,13 @@ impl IssueList {
             return;
         }
         let at = self
+            .sel
             .focused
             .as_ref()
             .and_then(|f| items.iter().position(|(_, id)| id == f))
             .unwrap_or(0);
         let to = at.saturating_add_signed(delta).min(items.len() - 1);
-        self.focused = Some(items[to].1.clone());
+        self.sel.focused = Some(items[to].1.clone());
         self.keyboard = true;
         match self.style(cx) {
             ListStyle::Table => self.table.update(cx, |t, _| t.scroll_to_row(items[to].0)),
@@ -356,26 +240,14 @@ impl IssueList {
     }
 
     fn toggle_mark(&mut self, issue: IssueId, cx: &mut Context<Self>) {
-        if !self.marked.remove(&issue) {
-            self.marked.insert(issue.clone());
-        }
-        self.anchor = Some(issue);
+        self.sel.toggle(issue);
         cx.notify();
     }
 
     /// Marks every item between the anchor and `issue`.
     fn mark_range(&mut self, issue: IssueId, cx: &mut Context<Self>) {
         let items: Vec<IssueId> = self.items().map(|(_, id)| id.clone()).collect();
-        let anchor = self.anchor.clone().or_else(|| self.focused.clone());
-        let a = anchor.and_then(|a| items.iter().position(|i| *i == a));
-        let b = items.iter().position(|i| *i == issue);
-        if let (Some(a), Some(b)) = (a, b) {
-            let (lo, hi) = (a.min(b), a.max(b));
-            self.marked.extend(items[lo..=hi].iter().cloned());
-        } else {
-            self.marked.insert(issue.clone());
-        }
-        self.focused = Some(issue);
+        self.sel.range(issue, &items);
         cx.notify();
     }
 
@@ -401,9 +273,8 @@ impl IssueList {
         } else if metor_gpui::primary_modifier(&mods) {
             self.toggle_mark(issue, cx);
         } else {
-            self.focused = Some(issue.clone());
-            self.anchor = Some(issue.clone());
-            cx.emit(ListEvent::Peek(issue));
+            self.sel.focus(issue.clone());
+            cx.emit(PageEvent::Peek(issue));
             cx.notify();
         }
     }
@@ -419,38 +290,38 @@ impl IssueList {
             Action::Next => self.step(1, cx),
             Action::Previous => self.step(-1, cx),
             Action::Mark => {
-                let Some(f) = self.focused.clone() else {
+                let Some(f) = self.sel.focused.clone() else {
                     return false;
                 };
                 self.toggle_mark(f, cx);
             }
             Action::MarkRange => {
-                let Some(f) = self.focused.clone() else {
+                let Some(f) = self.sel.focused.clone() else {
                     return false;
                 };
                 self.mark_range(f, cx);
             }
             Action::MarkAll => {
-                self.marked = self.items().map(|(_, id)| id.clone()).collect();
+                self.sel.marked = self.items().map(|(_, id)| id.clone()).collect();
                 cx.notify();
             }
             Action::ClearMarks => {
-                if self.marked.is_empty() {
+                if self.sel.marked.is_empty() {
                     return false;
                 }
-                self.marked.clear();
+                self.sel.marked.clear();
                 cx.notify();
             }
-            Action::FocusQuery => self.field_focus.focus(window, cx),
+            Action::FocusQuery => self.bar.focus_handle(cx).focus(window, cx),
             Action::Edit(field) => self.open(field, None, window, cx),
             Action::Peek => {
-                let Some(f) = self.focused.clone().filter(|f| !self.workspace.read(cx).pending.is_draft(f)) else {
+                let Some(f) = self.sel.focused.clone().filter(|f| !self.workspace.read(cx).pending.is_draft(f)) else {
                     return false;
                 };
-                cx.emit(ListEvent::Peek(f));
+                cx.emit(PageEvent::Peek(f));
             }
             Action::Open => {
-                let Some(route) = self.focused.as_ref().and_then(|f| self.route_of(f, cx)) else {
+                let Some(route) = self.sel.focused.as_ref().and_then(|f| self.route_of(f, cx)) else {
                     return false;
                 };
                 navigate(route, cx);
@@ -517,16 +388,16 @@ impl IssueList {
     }
 
     fn open_menu(&mut self, issue: IssueId, at: Point<Pixels>, cx: &mut Context<Self>) {
-        if !self.marked.contains(&issue) {
-            self.marked.clear();
+        if !self.sel.marked.contains(&issue) {
+            self.sel.marked.clear();
         }
-        self.focused = Some(issue);
+        self.sel.focused = Some(issue);
         self.overlay = Some(Overlay::Menu(at));
         cx.notify();
     }
 
     fn menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(issue) = self.focused.clone() else {
+        let Some(issue) = self.sel.focused.clone() else {
             return div().into_any_element();
         };
         let w = self.workspace.read(cx);
@@ -600,7 +471,7 @@ impl IssueList {
         let display = self.display(cx);
         let shows = |p: Prop| display.shows(p);
         let mut cols = Vec::new();
-        if !self.marked.is_empty() {
+        if !self.sel.marked.is_empty() {
             cols.push(Col::Mark);
         }
         for (prop, col) in [
@@ -630,7 +501,7 @@ impl IssueList {
     /// Whether row `ix` is lit as the focus: only when the keys put it there, so a row clicked
     /// to open its peek isn't left lit once the peek closes.
     pub fn lit(&self, id: &IssueId) -> bool {
-        self.keyboard && self.focused.as_ref() == Some(id)
+        self.keyboard && self.sel.focused.as_ref() == Some(id)
     }
 
     pub fn style(&self, cx: &App) -> ListStyle {
@@ -720,7 +591,7 @@ impl IssueList {
         let muted = |text: String| div().flex_none().text_color(theme.text_tertiary).child(text).into_any_element();
         match col {
             Col::Mark => {
-                let marked = self.marked.contains(id);
+                let marked = self.sel.marked.contains(id);
                 div()
                     .flex_none()
                     .size(px(14.0))
@@ -797,7 +668,7 @@ impl IssueList {
                     .when(display.shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
                         r.child(progress_pill(done_subs, issue.sub_issues.len(), cx))
                     })
-                    .when_some(self.snippets.get(id).cloned(), |r, s| {
+                    .when_some(self.bar.read(cx).snippets.get(id).cloned(), |r, s| {
                         r.child(
                             div()
                                 .min_w_0()
@@ -1068,18 +939,15 @@ fn change_display(d: &mut Display, id: &str) {
     }
 }
 
-impl TextFieldHost for IssueList {
-    fn text_field(&mut self) -> Option<&mut TextField> {
-        Some(&mut self.field)
-    }
-
-    fn text_field_changed(&mut self, cx: &mut Context<Self>) {
-        self.requery(cx);
+impl IssueList {
+    /// Puts the typed query in the route.
+    fn follow_text(&mut self, cx: &mut Context<Self>) {
+        let q = self.bar.read(cx).text().to_owned();
         let route = match self.scope {
             Scope::View(view) => Route::Issues {
                 ws: self.slug.clone(),
                 view,
-                q: self.field.text.clone(),
+                q,
             },
             Scope::Mine(tab) => Route::MyIssues {
                 ws: self.slug.clone(),
@@ -1091,8 +959,8 @@ impl TextFieldHost for IssueList {
 }
 
 impl Focusable for IssueList {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.field_focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.bar.focus_handle(cx)
     }
 }
 
@@ -1101,77 +969,15 @@ impl Render for IssueList {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
         let loading = w.status == Status::Loading;
-        let field_focused = self.field_focus.is_focused(window);
-        let field = crate::views::common::release_outside(div(), &self.field_focus)
-            .id("query-field")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(32.0))
-            .px(px(10.0))
-            .mx(px(16.0))
-            .mt(px(12.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(if field_focused {
-                theme.control_active
-            } else {
-                theme.border_primary
-            })
-            .bg(theme.bg_secondary)
-            .track_focus(&self.field_focus)
-            .on_key_down(cx.listener(|list, event: &KeyDownEvent, window, cx| {
-                let before = list.field.text.clone();
-                if event.keystroke.key == "escape" || event.keystroke.key == "enter" {
-                    list.home.focus(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if list.field.handle_key_down(event, cx) {
-                    if list.field.text != before {
-                        list.text_field_changed(cx);
-                    }
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
-            .on_click(cx.listener(|list, _, window, cx| list.field_focus.focus(window, cx)))
-            .child(Icon::Search.svg(12.0, theme.text_tertiary))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.field.input_element(&self.field_focus, cx.entity().downgrade())),
-            )
-            .child(
-                div()
-                    .id("display-button")
-                    .flex_none()
-                    .px(px(8.0))
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(theme.border_primary)
-                    .text_size(px(SMALL))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.selection_bg))
-                    .on_click(cx.listener(|list, e: &gpui::ClickEvent, window, cx| list.open_display(Some(e.position()), window, cx)))
-                    .child("Display"),
-            );
-        let note = match (&self.error, self.results.is_some() && !self.semantic) {
-            (Some(e), _) => Some((e.message.clone(), theme.state_color(StateTone::Failure))),
-            (None, true) => Some(("Matching words only: the server has no search model.".into(), theme.text_tertiary)),
-            _ => None,
-        };
+        let field = self.bar.clone();
+        let note = self.bar.read(cx).note(cx);
+        let empty_query = self.bar.read(cx).text().is_empty();
         let count = self.rows.len();
         let body = if loading {
             crate::views::message("Loading…", cx)
         } else if count == 0 {
             crate::views::message(
-                if self.field.text.is_empty() { "No issues here." } else { "No issues match." },
+                if empty_query { "No issues here." } else { "No issues match." },
                 cx,
             )
         } else if self.style(cx) == ListStyle::Table {
@@ -1190,7 +996,7 @@ impl Render for IssueList {
             .size_full()
             .into_any_element()
         };
-        let marked = self.marked.len();
+        let marked = self.sel.marked.len();
         let overlay = match &self.overlay {
             Some(Overlay::Picker(o)) => Some(o.render(window)),
             Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),

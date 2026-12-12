@@ -636,3 +636,13 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
   - **Still to do from step 1:** the live checks, `live_position_order_matches_board`, the
     `afterId` live move and a recorded `reordered` payload. They need the `CIRCULAR_LIVE_*`
     credentials.
+- **Step 4 (2026-12-12).**
+  - `views::query::QueryBar` is an entity that owns the field. It resolves the query on every
+    replica change, searches, and draws the bar with an optional Display button. It emits
+    `Edited` (the page puts the text in its route) and `Changed` (the page lays out again).
+    The list no longer observes the workspace itself.
+  - `views::select::Selection` is plain data: focus, marks and anchor, with `focus`, `toggle`,
+    `range`, `retain` and `targets`.
+  - `views::PageEvent` replaces `ListEvent`.
+  - `layout`'s `Entry`, `in_scope`, `group_*` and `compare` are crate-visible. They still take
+    the list's `Inputs`; reshaping them for the board waits for `board.rs` in step 5.

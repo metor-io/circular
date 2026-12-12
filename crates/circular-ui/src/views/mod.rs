@@ -10,6 +10,8 @@ pub mod issue;
 pub mod list;
 pub mod menu;
 pub mod palette;
+pub mod query;
+pub mod select;
 pub mod setup;
 pub mod sidebar;
 pub mod table;
@@ -263,4 +265,11 @@ pub fn shortcuts(cx: &mut gpui::Context<crate::app::Root>) -> AnyElement {
         .child(div().flex().flex_row().gap(px(24.0)).text_size(px(common::TEXT)).children(columns))
         .on_dismiss(cx.listener(|root, _, _, cx| root.close_sheet(cx)))
         .into_any_element()
+}
+
+/// What a page of issues, the list or the board, asks of the root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageEvent {
+    /// Show `issue` in the peek.
+    Peek(circular_types::IssueId),
 }

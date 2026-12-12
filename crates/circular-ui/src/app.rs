@@ -28,7 +28,8 @@ use crate::views::workspace_settings::WorkspaceSettingsPage;
 use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::Values;
 use crate::views::issue::{IssueEvent, IssueView, Mode};
-use crate::views::list::{IssueList, ListEvent, find_issue, scope_of};
+use crate::views::PageEvent;
+use crate::views::list::{IssueList, find_issue, scope_of};
 use crate::workspace::WorkspaceState;
 
 /// The peek popup's widest (D101).
@@ -508,8 +509,8 @@ impl Root {
         let home = self.focus.clone();
         let q = q.to_string();
         let list = cx.new(|cx| IssueList::new(workspace, slug, scope, &q, home, cx));
-        cx.subscribe(&list, |root, _, event: &ListEvent, cx| match event {
-            ListEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
+        cx.subscribe(&list, |root, _, event: &PageEvent, cx| match event {
+            PageEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
         })
         .detach();
         self.list = Some(list);

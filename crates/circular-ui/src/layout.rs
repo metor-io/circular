@@ -233,7 +233,7 @@ pub enum GroupValue {
 }
 
 /// An issue as the list sees it: the pending view, borrowed when nothing is pending.
-struct Entry<'a> {
+pub(crate) struct Entry<'a> {
     id: &'a IssueId,
     issue: Cow<'a, IssueHead>,
     item: Cow<'a, ProjectItem>,
@@ -413,7 +413,7 @@ fn push_nested(
     }
 }
 
-fn in_scope(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory)]) -> bool {
+pub(crate) fn in_scope(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory)]) -> bool {
     let category = e.category(statuses);
     match i.scope {
         Scope::View(IssuesView::All) => true,
@@ -428,7 +428,7 @@ fn in_scope(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory)]) -> boo
     }
 }
 
-fn group_of(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> GroupValue {
+pub(crate) fn group_of(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> GroupValue {
     let replica = i.replica;
     match i.display.grouping {
         Grouping::Status => GroupValue::Status(
@@ -467,7 +467,7 @@ fn group_of(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory, String)]
 }
 
 /// Where a group goes: "none" groups go last, except "No status", which sits with the backlog.
-fn group_rank(value: &GroupValue, i: &Inputs) -> usize {
+pub(crate) fn group_rank(value: &GroupValue, i: &Inputs) -> usize {
     match value {
         GroupValue::Status(None) => 0,
         GroupValue::Status(Some(n)) => n + 1,
@@ -490,7 +490,7 @@ fn group_rank(value: &GroupValue, i: &Inputs) -> usize {
 }
 
 /// What folding remembers a group by: stable across status reorderings.
-fn group_key(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
+pub(crate) fn group_key(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
     match value {
         GroupValue::Status(Some(n)) => format!("status:{}", statuses[*n].0),
         GroupValue::Cycle(Some(n)) => {
@@ -502,7 +502,7 @@ fn group_key(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory
     }
 }
 
-fn group_label(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
+pub(crate) fn group_label(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
     match value {
         GroupValue::Status(Some(n)) => statuses[*n].2.clone(),
         GroupValue::Status(None) => "No status".into(),
@@ -537,7 +537,7 @@ pub fn priority_label(p: Priority) -> &'static str {
 
 /// Orders two issues by `order`, falling back to the Project's position so ties keep the board's
 /// order. Missing values sort last.
-fn compare(a: &Entry, b: &Entry, order: Order) -> Ordering {
+pub(crate) fn compare(a: &Entry, b: &Entry, order: Order) -> Ordering {
     fn last<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
         match (a, b) {
             (Some(a), Some(b)) => a.cmp(&b),
