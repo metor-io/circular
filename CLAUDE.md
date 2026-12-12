@@ -26,11 +26,11 @@ built.
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, aliased mutation batches, webhook verification. `FakeGitHub` behind the `testing` feature. |
 | `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup, and writes to GitHub: inline edits, the write-job queue, status sync), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci), `replica` (what a workspace snapshot holds) and `search` (the index of issue text and vectors, the indexer, hybrid queries). |
 | `circular-client` | The typed HTTP client, the reconnecting workspace `Watch`, `Replica`, the pure reducer the GUI wraps, and `Pending`, the optimistic overlay beside it. Builds for wasm. |
-| `circular-ui` | The GUI (plan 07): a platform-neutral gpui app on metor-gpui. `app` (the root view, routing, key dispatch), `workspace` (the live replica and pending overlay, edits), `layout` (the list's pure grouping), `keys` (every binding), `views` (list, issue view, create, palette, settings, setup). Web only for now (D100). Builds for wasm. |
+| `circular-ui` | The GUI (plan 07): a platform-neutral gpui app on metor-gpui. `app` (the root view, routing, key dispatch), `workspace` (the live replica and pending overlay, edits), `layout` (the list's pure grouping), `board` (the board's pure core: cells, placement, navigation), `keys` (every binding), `views` (list, board, issue view, create, palette, settings, setup). Web only for now (D100). Builds for wasm. |
 | `circular-web` | The wasm entry point and `index.html`; `just web` builds it into `dist/`, which `circular --features web` embeds. |
 | `circular` | The binary: `serve`, `migrate` and `auth init`. |
 
-Plans 01–07 built these. Later plans add the board, cycles, the timeline and the rest of the CLI (D50).
+Plans 01–08 built these. Later plans add cycles, the timeline and the rest of the CLI (D50).
 
 ## Commands
 
