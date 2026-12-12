@@ -410,6 +410,13 @@ impl GitHub {
 /// something deleted returns its data with the node null; any other error fails the call.
 async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> {
     let parsed: GraphQlResponse<Q::Data> = decode(Q::NAME, resp).await?;
+    if let Some(e) = parsed.errors.iter().find(|e| e.issue_field_refused()) {
+        tracing::warn!(
+            operation = Q::NAME,
+            message = %e.message,
+            "GitHub refused to read issue fields; the App needs the organization's issue fields permission"
+        );
+    }
     let errors: Vec<_> = parsed
         .errors
         .into_iter()
