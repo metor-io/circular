@@ -7,7 +7,7 @@ use circular_auth::Operation;
 use circular_types::api::{CreateWorkspace, FindProject, Invite, ProjectCandidate, SetTeams, UpdateWorkspace};
 use circular_types::codes::Code;
 use circular_types::{
-    Chart, FieldSource, Member, Object, ProjectItem, Provenance, Spec, UserId, View, Workspace,
+    Chart, FieldSource, Member, Object, ProjectItem, Provenance, Slug, Spec, UserId, View, Workspace,
     WorkspaceId, WriteJob,
 };
 use serde_json::json;
@@ -86,8 +86,13 @@ pub(super) async fn create(
         ));
     }
     let id = WorkspaceId::from_ulid(ulid::Ulid::new());
-    let created = tx.insert(id.clone(), &spec, &by(&caller)).await?;
-    tx.commit().await?;
+    spec.slug = claim_slug(&mut tx, &id, c.slug, &spec.name, &by(&caller)).await?;
+    let slug = spec.slug.clone();
+    let created = tx
+        .insert(id.clone(), &spec, &by(&caller))
+        .await
+        .map_err(|e| taken_on_race(e, &slug))?;
+    tx.commit().await.map_err(|e| taken_on_race(e, &slug))?;
     if !create_fields.is_empty() {
         let kind = circular_types::JobKind::CreateFields {
             roles: create_fields,
@@ -162,12 +167,25 @@ pub(super) async fn update(
     let old = tx
         .lock::<Workspace>(&ws, LockMode::NoKeyUpdate, Some(current.version))
         .await?;
+    if let Some(wanted) = u.slug
+        && wanted != old.spec.slug
+    {
+        let slug = claim_slug(&mut tx, &ws, Some(wanted), &spec.name, &by(&caller)).await?;
+        let previous = std::mem::replace(&mut spec.slug, slug);
+        spec.former_slugs.retain(|s| *s != spec.slug && *s != previous);
+        if !previous.is_empty() {
+            spec.former_slugs.insert(0, previous);
+        }
+    }
+    let slug = spec.slug.clone();
     let saved = if spec == old.spec {
         old
     } else {
-        tx.update(&old, &spec, &by(&caller)).await?
+        tx.update(&old, &spec, &by(&caller))
+            .await
+            .map_err(|e| taken_on_race(e, &slug))?
     };
-    tx.commit().await?;
+    tx.commit().await.map_err(|e| taken_on_race(e, &slug))?;
     if remap {
         spawn_sweep(&s, ws);
     }
@@ -256,4 +274,89 @@ pub(super) async fn uninvite(
     caller.check(&s, Operation::Configure, &ws)?;
     s.auth.uninvite(&ws, &user, &caller.0.user).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// --- Slugs (D99) -------------------------------------------------------------------------------
+
+fn slug_taken(slug: &Slug) -> ServerError {
+    ServerError::api(Code::SlugTaken, format!("another workspace uses the slug {slug:?}"))
+}
+
+/// A unique-index race on slugs reads as `slug_taken`.
+fn taken_on_race(e: ServerError, slug: &Slug) -> ServerError {
+    if e.is_unique_violation() {
+        slug_taken(slug)
+    } else {
+        e
+    }
+}
+
+/// Picks the slug for `ws` inside `tx`: `wanted`, or one derived from `name` that no other
+/// workspace uses now or used before. A wanted slug may be another workspace's former slug,
+/// which that workspace then loses: current slugs win.
+async fn claim_slug(
+    tx: &mut Tx,
+    ws: &WorkspaceId,
+    wanted: Option<Slug>,
+    name: &str,
+    p: &Provenance,
+) -> Result<Slug> {
+    let others: Vec<Object<Workspace>> = store::workspaces(tx.conn())
+        .await?
+        .into_iter()
+        .filter(|w| w.id != *ws)
+        .collect();
+    let current = |s: &Slug| others.iter().any(|w| w.spec.slug == *s);
+    let slug = match wanted {
+        Some(s) if current(&s) => return Err(slug_taken(&s)),
+        Some(s) => s,
+        None => {
+            let base = Slug::from_name(name);
+            let former = |s: &Slug| others.iter().any(|w| w.spec.former_slugs.contains(s));
+            std::iter::once(base.clone())
+                .chain((2..).map(|n| base.with_suffix(n)))
+                .find(|s| !current(s) && !former(s))
+                .unwrap_or(base)
+        }
+    };
+    for w in others.iter().filter(|w| w.spec.former_slugs.contains(&slug)) {
+        let old = tx.lock::<Workspace>(&w.id, LockMode::NoKeyUpdate, None).await?;
+        let mut spec = old.spec.clone();
+        spec.former_slugs.retain(|s| *s != slug);
+        tx.update(&old, &spec, p).await?;
+    }
+    Ok(slug)
+}
+
+/// Gives every workspace stored before slugs a slug derived from its name. Runs at startup;
+/// a no-op once all have one.
+pub async fn backfill_slugs(pool: &sqlx::PgPool) -> Result<()> {
+    let missing: Vec<WorkspaceId> = {
+        let mut conn = pool.acquire().await?;
+        store::workspaces(&mut conn)
+            .await?
+            .into_iter()
+            .filter(|w| w.spec.slug.is_empty())
+            .map(|w| w.id)
+            .collect()
+    };
+    let p = Provenance {
+        source: FieldSource::Circular,
+        actor: None,
+        github_at: None,
+    };
+    for ws in missing {
+        let mut tx = Tx::begin(pool).await?;
+        let old = tx.lock::<Workspace>(&ws, LockMode::NoKeyUpdate, None).await?;
+        if !old.spec.slug.is_empty() {
+            continue;
+        }
+        let slug = claim_slug(&mut tx, &ws, None, &old.spec.name, &p).await?;
+        let mut spec = old.spec.clone();
+        spec.slug = slug.clone();
+        tx.update(&old, &spec, &p).await?;
+        tx.commit().await?;
+        tracing::info!(%ws, %slug, "gave a workspace a slug");
+    }
+    Ok(())
 }

@@ -2,6 +2,7 @@
 
 mod error;
 mod extract;
+mod lookup;
 mod me;
 mod setup;
 mod search;
@@ -38,6 +39,7 @@ use crate::search::Search;
 use crate::sync::SyncEngine;
 
 pub use extract::Caller;
+pub use setup::backfill_slugs;
 
 /// Everything a handler needs. Cheap to clone.
 #[derive(Clone)]
@@ -48,6 +50,7 @@ pub struct AppState {
     pub hub: Hub,
     pub limits: Limits,
     pub search: Search,
+    pub lookups: lookup::LookupCache,
 }
 
 impl AppState {
@@ -56,6 +59,7 @@ impl AppState {
         Self {
             hub: Hub::new(pool.clone()),
             search: Search::new(pool.clone(), None),
+            lookups: Default::default(),
             pool,
             auth: Arc::new(auth),
             sync,
@@ -98,6 +102,7 @@ impl AppState {
     /// until `shutdown` fires. Watch streams then close with 1001, and the sync workers finish
     /// what they're doing before this returns.
     pub async fn run(self, listener: TcpListener, shutdown: CancellationToken) -> Result<()> {
+        setup::backfill_slugs(&self.pool).await?;
         let tracker = TaskTracker::new();
         self.hub.start(shutdown.clone(), &tracker);
         let workers = self.sync.spawn();
@@ -165,6 +170,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/workspaces/{ws}/snapshot", get(workspaces::snapshot))
         .route("/workspaces/{ws}/search", get(search::search))
+        .route("/workspaces/{ws}/lookup/repos", get(lookup::repos))
+        .route("/workspaces/{ws}/lookup/repos/{repo}/labels", get(lookup::labels))
+        .route(
+            "/workspaces/{ws}/lookup/repos/{repo}/milestones",
+            get(lookup::milestones),
+        )
+        .route(
+            "/workspaces/{ws}/lookup/repos/{repo}/assignees",
+            get(lookup::assignees),
+        )
+        .route("/workspaces/{ws}/lookup/issues", get(lookup::issues))
         .route("/workspaces/{ws}/watch", get(watch::watch))
         .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
         .route(

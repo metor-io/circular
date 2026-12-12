@@ -22,6 +22,7 @@ pub mod position;
 pub mod project;
 pub mod query;
 pub mod reserved;
+pub mod slug;
 pub mod workspace;
 pub mod write;
 
@@ -40,6 +41,7 @@ pub use meta::{LinkKind, META_VERSION, Meta, MetaError, MetaState, Predecessor};
 pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
 pub use project::{FieldValue, Priority, ProjectItem};
 pub use reserved::{Chart, View};
+pub use slug::{Slug, SlugError};
 pub use write::{
     BodyEdit, BulkPatch, CommentBody, CreateFields, CreateIssue, IssuePatch, JobFailure, JobKind,
     JobState, Move, PatchError, SetEdit, StateChange, StatusSync, Workflow, WriteJob, WriteResult,

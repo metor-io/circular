@@ -514,6 +514,7 @@ async fn db_api_write_status_sync_shared(pool: PgPool) -> R {
         .root
         .create_workspace(&CreateWorkspace {
             name: "Other".into(),
+            slug: None,
             project: find,
             mapping: c.mapping,
             statuses: c.statuses,

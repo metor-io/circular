@@ -78,6 +78,7 @@ async fn db_api_setup(pool: PgPool) -> R {
         .root
         .create_workspace(&CreateWorkspace {
             name: "Again".into(),
+            slug: None,
             project: FindProject {
                 owner: ORG.into(),
                 number: 1,
@@ -169,6 +170,7 @@ async fn db_api_snapshot(pool: PgPool) -> R {
         .root
         .create_workspace(&CreateWorkspace {
             name: "Other".into(),
+            slug: None,
             project: FindProject { owner: ORG.into(), number: 2 },
             mapping: c.mapping,
             statuses: c.statuses,
@@ -245,7 +247,7 @@ async fn db_api_watch(pool: PgPool) -> R {
     assert_eq!(head.spec.title, "First, edited");
     // Re-applying is a no-op: duplicates drop by version.
     for f in &frames {
-        assert!(!r.apply(f));
+        assert!(!r.apply(f), "re-applied {f:?}");
     }
 
     // Live: a new label arrives as a fill before the issue that uses it.
@@ -479,8 +481,18 @@ async fn db_api_retention(pool: PgPool) -> R {
     }
     assert!(w.next().await.is_none());
 
-    // A fresh snapshot resumes fine.
-    let fresh = env.replica(&env.alice).await;
+    // A fresh snapshot resumes fine once its version passes the watermark. This test prunes
+    // up to the head, and the hub's head can trail it while other databases in the cluster hold
+    // transactions open; in production the watermark is days behind.
+    let wm: i64 = sqlx::query_scalar("SELECT pruned_through FROM event_watermark")
+        .fetch_one(&env.pool)
+        .await?;
+    let mut fresh = env.replica(&env.alice).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while fresh.version < wm && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        fresh = env.replica(&env.alice).await;
+    }
     let mut w = env.alice.watch(&env.ws, Some(fresh.version));
     frames_until(&mut w, caught_up).await;
     Ok(())

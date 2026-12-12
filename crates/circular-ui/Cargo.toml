@@ -1,0 +1,18 @@
+[package]
+name = "circular-ui"
+description = "Circular's GUI: a platform-neutral gpui app (plan 07)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+metor-gpui.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

@@ -93,26 +93,33 @@ enum Stop {
     Gone,
     /// The events to replay were pruned; carries `pruned_through`.
     Resync(i64),
-    /// Fatal for this client: access lost, workspace deleted, session ended.
-    Fatal(ApiError),
-    Failed(ServerError),
+    /// Fatal for this client: access lost, workspace deleted, session ended. Boxed, like
+    /// `Failed`, so every `Result` here stays small.
+    Fatal(Box<ApiError>),
+    Failed(Box<ServerError>),
+}
+
+impl Stop {
+    fn fatal(e: ApiError) -> Self {
+        Self::Fatal(Box::new(e))
+    }
 }
 
 impl From<ServerError> for Stop {
     fn from(e: ServerError) -> Self {
-        Self::Failed(e)
+        Self::Failed(Box::new(e))
     }
 }
 
 impl From<sqlx::Error> for Stop {
     fn from(e: sqlx::Error) -> Self {
-        Self::Failed(e.into())
+        Self::Failed(Box::new(e.into()))
     }
 }
 
 impl From<ConvertError> for Stop {
     fn from(e: ConvertError) -> Self {
-        Self::Failed(e.into())
+        Self::Failed(Box::new(e.into()))
     }
 }
 
@@ -159,7 +166,7 @@ impl Watcher {
             }
             Err(Stop::Fatal(e)) => {
                 let reason = e.name.clone();
-                let _ = self.tx.send(error_frame(e)).await;
+                let _ = self.tx.send(error_frame(*e)).await;
                 Out::Close(CLOSE_ERROR, reason)
             }
             Err(Stop::Failed(e)) => {
@@ -319,14 +326,14 @@ impl Watcher {
         let str_at = |k: &str| payload.and_then(|p| p.get(k)?.as_str()).map(str::to_owned);
         let event = match ty {
             ObjectType::Session if deleted && id == self.caller.session.as_str() => {
-                return Err(Stop::Fatal(ApiError::new(
+                return Err(Stop::fatal(ApiError::new(
                     Code::SessionEnded,
                     "the session was signed out or revoked",
                 )));
             }
             ObjectType::Workspace if id == self.ws.as_str() => {
                 if deleted {
-                    return Err(Stop::Fatal(ApiError::new(
+                    return Err(Stop::fatal(ApiError::new(
                         Code::NotFound,
                         "the workspace was deleted",
                     )));
@@ -437,7 +444,7 @@ impl Watcher {
         let member =
             crate::auth::members::member_of(&mut conn, &self.ws, &self.caller.user).await?;
         if member.is_none() {
-            return Err(Stop::Fatal(ApiError::new(
+            return Err(Stop::fatal(ApiError::new(
                 Code::Forbidden,
                 "you are no longer a member of this workspace",
             )));

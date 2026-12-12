@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.clippy]
@@ -61,3 +61,26 @@ candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+# The GUI (plan 07, D97). gpui comes from metor-io/gpui at the rev metor-gpui pins, so both share
+# one gpui; these are metor-ci's `official-gpui` pins. Bump `rev` here and in the patch
+# below, together with metor's workspace. `gpui_platform` joins at the same rev with the web entry
+# crate (step 5), with no default features so wasm stays single-threaded.
+gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "2f9c11f7b72be6b4173b267078615c78e4903601", features = ["stacker"] }
+# metor-gpui from metor-io/metor, pinned by rev. `sphw/official-gpui` until the widgets branch
+# (D98) exists. To work on both at once, point this at a local checkout with `path`.
+metor-gpui = { git = "https://github.com/metor-io/metor", rev = "ec690bffb1489f29b2ac493f8aa749276bbafc75" }
+
+# The web GUI bundle (`just web`): small over fast.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
+[patch.crates-io]
+# Crates that depend on crates.io `gpui` resolve to the same rev as the workspace.
+gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "2f9c11f7b72be6b4173b267078615c78e4903601" }
+# Fixes gpui's README recommends, which its own build can't apply for dependents.
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }

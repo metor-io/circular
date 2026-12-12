@@ -154,7 +154,7 @@ impl FakeGitHub {
             .await;
         Mock::given(method("GET"))
             .and(path_regex(
-                r"^/(user|users/[^/]+|orgs/[^/]+/installation|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
+                r"^/(user|users/[^/]+|orgs/[^/]+/installation|installation/repositories|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
             ))
             .respond_with(Rest(state.clone()))
             .mount(&server)
@@ -909,6 +909,66 @@ impl State {
                     .collect();
                 json!({"nodes": nodes})
             }
+            "LookupLabels" | "LookupMilestones" | "LookupAssignees" => {
+                let Some(repo) = self.repos.get(id) else {
+                    return typed(None);
+                };
+                let q = vars["q"].as_str().unwrap_or_default().to_lowercase();
+                let hit = |v: &Value, key: &str| {
+                    v[key]
+                        .as_str()
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
+                };
+                let node = match op {
+                    "LookupLabels" => {
+                        let nodes: Vec<&Value> =
+                            repo.labels.values().filter(|l| hit(l, "name")).collect();
+                        json!({"labels": {"nodes": nodes}})
+                    }
+                    "LookupMilestones" => {
+                        let nodes: Vec<&Value> = repo
+                            .milestones
+                            .values()
+                            .filter(|m| m["state"] == "OPEN" && hit(m, "title"))
+                            .collect();
+                        json!({"milestones": {"nodes": nodes}})
+                    }
+                    _ => {
+                        let nodes: Vec<&Value> =
+                            self.users.values().filter(|u| hit(u, "login")).collect();
+                        json!({"assignableUsers": {"nodes": nodes}})
+                    }
+                };
+                let mut node = node;
+                node["__typename"] = json!("Repository");
+                typed(Some(node))
+            }
+            "LookupIssues" => {
+                // Words match titles; `org:` limits the owner; other qualifiers are ignored.
+                let q = vars["q"].as_str().unwrap_or_default();
+                let org = q.split_whitespace().find_map(|t| t.strip_prefix("org:"));
+                let words: Vec<String> = q
+                    .split_whitespace()
+                    .filter(|t| !t.contains(':'))
+                    .map(str::to_lowercase)
+                    .collect();
+                let nodes: Vec<Value> = self
+                    .issues
+                    .iter()
+                    .filter(|(_, i)| {
+                        let owner = self.repos.get(&i.repo).map(|r| r.owner.as_str());
+                        org.is_none_or(|o| owner.is_some_and(|w| w.eq_ignore_ascii_case(o)))
+                            && words.iter().all(|w| i.title.to_lowercase().contains(w))
+                    })
+                    .take(50)
+                    .map(|(iid, i)| {
+                        json!({"id": iid, "number": i.number, "title": i.title,
+                            "state": if i.closed.is_some() { "CLOSED" } else { "OPEN" },
+                            "repository": self.repo_json(&i.repo)})
+                    })
+                    .collect();
+                json!({"search": {"nodes": nodes}})
+            }
             "IssueByRef" => {
                 let repo = self.repos.iter().find(|(_, r)| {
                     r.owner
@@ -1186,6 +1246,18 @@ impl Respond for Rest {
                     None => ResponseTemplate::new(401)
                         .set_body_json(json!({"message": "Bad credentials"})),
                 }
+            }
+            ["installation", "repositories"] => {
+                let repos: Vec<Value> = s
+                    .repos
+                    .iter()
+                    .map(|(id, r)| {
+                        json!({"node_id": id, "name": r.name, "owner": {"login": r.owner},
+                            "private": r.private, "archived": r.archived})
+                    })
+                    .collect();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count": repos.len(), "repositories": repos}))
             }
             ["users", login] => match s.user_by_login(login) {
                 Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),

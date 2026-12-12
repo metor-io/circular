@@ -161,6 +161,8 @@ impl FoundProject {
     ) -> Workspace {
         let stored = Workspace {
             name: self.project.title.clone(),
+            slug: Default::default(),
+            former_slugs: Vec::new(),
             project: self.project_ref(owner),
             installation_id: self.installation,
             mapping,

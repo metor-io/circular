@@ -23,6 +23,8 @@
 | CIR-1015 | `mapping_invalid` | 422 | a mapped field is missing from the Project or has the wrong type for its role |
 | CIR-1016 | `patch_invalid` | 422 | the edit names a field, option or value this workspace doesn't have; see the message |
 | CIR-1017 | `query_invalid` | 422 | the search query has a term that doesn't parse or names nothing in this workspace; see the message |
+| CIR-1018 | `slug_invalid` | 422 | a workspace slug is 2 to 40 lowercase letters, digits and single dashes, and not a reserved path |
+| CIR-1019 | `slug_taken` | 409 | another workspace uses that slug; pick another |
 
 ## Auth (2000–2999)
 

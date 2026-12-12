@@ -61,6 +61,8 @@ impl Env {
         let ws = WorkspaceId::from_ulid(ulid::Ulid::new());
         let spec = Workspace {
             name: "Metor".into(),
+            slug: Default::default(),
+            former_slugs: Vec::new(),
             project: ProjectRef {
                 id: ProjectId::from(project.clone()),
                 owner: ORG.into(),

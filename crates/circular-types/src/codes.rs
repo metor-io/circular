@@ -91,6 +91,8 @@ codes! {
     MappingInvalid = 1015, "mapping_invalid", 422, "a mapped field is missing from the Project or has the wrong type for its role";
     PatchInvalid = 1016, "patch_invalid", 422, "the edit names a field, option or value this workspace doesn't have; see the message";
     QueryInvalid = 1017, "query_invalid", 422, "the search query has a term that doesn't parse or names nothing in this workspace; see the message";
+    SlugInvalid = 1018, "slug_invalid", 422, "a workspace slug is 2 to 40 lowercase letters, digits and single dashes, and not a reserved path";
+    SlugTaken = 1019, "slug_taken", 409, "another workspace uses that slug; pick another";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";

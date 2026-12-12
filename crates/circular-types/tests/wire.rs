@@ -304,6 +304,8 @@ fn workspace_and_member() {
         ws_id.as_str(),
         Workspace {
             name: "Metor".into(),
+            slug: "metor".parse().unwrap(),
+            former_slugs: vec!["metor-old".parse().unwrap()],
             project: ProjectRef {
                 id: node("PVT_kwDOproj"),
                 owner: "metor-io".into(),
@@ -349,6 +351,8 @@ fn workspace_and_member() {
             ws_id.as_str(),
             json!({
                 "name": "Metor",
+                "slug": "metor",
+                "former_slugs": ["metor-old"],
                 "project": {"id": "PVT_kwDOproj", "owner": "metor-io",
                             "number": 3, "title": "Roadmap"},
                 "installation_id": 99,
@@ -454,4 +458,25 @@ fn event_shape() {
         serde_json::to_value(&e).unwrap(),
         json!({"op": "delete", "seq": 9, "id": "U_x"})
     );
+}
+
+#[test]
+fn slugs() {
+    let ok = |s: &str| s.parse::<Slug>().map(|x| x.to_string());
+    assert_eq!(ok("metor").unwrap(), "metor");
+    assert_eq!(ok("a1-b2").unwrap(), "a1-b2");
+    for bad in ["", "a", "Metor", "a--b", "-a", "a-", "a_b", "api", "settings", "ws-01", &"a".repeat(41)] {
+        assert!(bad.parse::<Slug>().is_err(), "{bad:?} parsed");
+    }
+    assert_eq!(Slug::from_name("Metor CI: Roadmap!").as_str(), "metor-ci-roadmap");
+    assert_eq!(Slug::from_name("  Ünïcode  ").as_str(), "n-code");
+    assert_eq!(Slug::from_name("!!").as_str(), "workspace");
+    assert_eq!(Slug::from_name("API").as_str(), "workspace");
+    let long = Slug::from_name(&"abc-".repeat(20));
+    assert!(long.as_str().len() <= 40 && !long.as_str().ends_with('-'));
+    assert_eq!(long.with_suffix(12).as_str().len(), 40);
+    assert!(long.with_suffix(12).as_str().ends_with("-12"));
+    // Slugs are checked when read, and a missing one reads as empty.
+    assert!(serde_json::from_value::<Slug>(json!("Bad Slug")).is_err());
+    assert!(Slug::default().is_empty());
 }

@@ -481,3 +481,45 @@ As metor-ci (D66):
   recorded.
 
 ## Implementation notes
+
+1. **Step 1: toolchain and pins.** The workspace is on Rust 1.100. gpui (`metor-io/gpui`
+   `2f9c11f7`), metor-gpui (`ec690bff`, metor's `sphw/official-gpui`) and the `[patch.crates-io]`
+   entries match metor-ci's `official-gpui` branch. `gpui_platform` and the workspace entry for
+   `circular-ui` join with `circular-web` in step 5, since cargo 1.100 warns about unused
+   dependencies; until then the calloop and khronos-egl patches warn as unused. A skeleton
+   `circular-ui` (`init` only) proves the pins build natively and for wasm, and `just check`
+   checks it for wasm32.
+   - Clippy 1.100 flags `result_large_err`. The client's `Error::Api` now boxes its `ApiError`,
+     and the hub's `Stop` boxes `Fatal` and `Failed`.
+   - Cargo 1.100 moved test binaries (metor-ci's runner tests needed a fix); nothing here looks
+     binaries up, so nothing changed.
+2. **Step 2: slugs.** `circular_types::Slug` is a validated newtype (`TryFrom<String>`,
+   `FromStr`, `Slug::from_name`, `with_suffix`), checked when read off the wire. The API takes
+   `Slug`s, so a malformed slug in a body is a body error; `slug_invalid` is `SlugError`'s code,
+   for the GUI's own checks. Reserved slugs also include anything starting with `ws-`.
+   - **No backfill in the migration.** A SQL backfill would write `objects` outside `Tx`, with
+     no version or event. The migration only adds the unique index (over workspaces that have a
+     slug); `Workspace.slug` defaults to empty for old payloads, and `http::backfill_slugs` gives
+     each such workspace a slug through `Tx` when `circular serve` starts.
+   - `claim_slug` runs in the create or update transaction. A derived slug avoids current and
+     former slugs; a wanted one may take another workspace's former slug, which that workspace
+     loses in the same transaction. A unique-index race reads as `slug_taken`.
+   - Tests: `wire.rs` (golden and `slugs`), `tests/slugs.rs` (create, derive, rename, takeover,
+     members refused, backfill through `Tx` and idempotent).
+   - `db_api_retention` was flaky: it prunes up to the head, and the hub's head can trail it
+     while other databases in the cluster hold transactions open. It now waits for a snapshot
+     past the watermark. `db_api_watch`'s re-apply assertion prints the frame if it ever fails
+     again (it failed once in about 17 full runs after the tombstone fix, with no message).
+3. **Step 3: lookups.** `circular-github` gains `LookupLabels`, `LookupMilestones` and
+   `LookupAssignees` (user token, `node(id:)` on the repo, `query: $q`, first 50), `LookupIssues`
+   (user token, `search(type: ISSUE)` with `org:<Project owner> is:issue`), and the REST
+   `installation/repositories` shape. `FakeGitHub` answers all of them.
+   - **Repos use the installation, not the caller's token.** Only repos the App reaches can hold
+     Circular's issues, so that list is the right one to offer; it's read in pages of 100 (up
+     to 1,000), archived repos dropped, filtered by `owner/name`. Gap-fill 1 holds for the rest.
+   - Results are small `Found*` types in `circular_types::api`, not mirrored kinds: a lookup
+     has no version, and an issue from a search has none of `IssueHead`'s detail.
+   - `http::lookup::LookupCache` keeps answers for 60s per (user, lookup, query), as JSON, and
+     drops expired ones on each access. `AppState.lookups` holds it.
+   - Client: `lookup_repos`, `lookup_labels`, `lookup_milestones`, `lookup_assignees`,
+     `lookup_issues`. Test: `tests/lookup.rs`.

@@ -16,6 +16,8 @@
 1015 mapping_invalid
 1016 patch_invalid
 1017 query_invalid
+1018 slug_invalid
+1019 slug_taken
 2001 unauthenticated
 2002 token_expired
 2003 forbidden

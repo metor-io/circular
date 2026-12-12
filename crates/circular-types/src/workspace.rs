@@ -10,6 +10,7 @@ use crate::ids::{
 };
 use crate::object::spec;
 use crate::project::Priority;
+use crate::slug::Slug;
 
 /// A workspace: one GitHub Project (D6), with the configuration Circular layers on top.
 ///
@@ -18,6 +19,13 @@ use crate::project::Priority;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Workspace {
     pub name: String,
+    /// Its URL name (D99). Empty only for a workspace stored before slugs, until the server
+    /// gives it one at startup.
+    #[serde(default, skip_serializing_if = "Slug::is_empty")]
+    pub slug: Slug,
+    /// Slugs it had before, newest first, so old links still resolve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_slugs: Vec<Slug>,
     pub project: ProjectRef,
     /// The GitHub App installation on the organization that owns the Project (D65).
     pub installation_id: u64,

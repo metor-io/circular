@@ -19,7 +19,7 @@ use crate::workspace::{
     EstimateScale, FieldMapping, Member, ProjectRef, Role, StatusOption, Workspace,
 };
 use crate::write::WriteJob;
-use crate::{ClientKind, IssueRef};
+use crate::{ClientKind, IssueRef, Slug};
 
 /// The WebSocket subprotocol. Clients may also offer `bearer.<token>` to authenticate.
 pub const SUBPROTOCOL: &str = "circular.v1";
@@ -297,6 +297,9 @@ pub struct Me {
 pub struct MeWorkspace {
     pub id: WorkspaceId,
     pub name: String,
+    pub slug: Slug,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_slugs: Vec<Slug>,
     pub role: Role,
 }
 
@@ -369,6 +372,9 @@ pub struct ProjectCandidate {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CreateWorkspace {
     pub name: String,
+    /// Derived from the name when absent (D99).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<Slug>,
     pub project: FindProject,
     pub mapping: FieldMapping,
     #[serde(default)]
@@ -389,6 +395,9 @@ pub struct CreateWorkspace {
 pub struct UpdateWorkspace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// A new slug; the old one is kept in `former_slugs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<Slug>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping: Option<FieldMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -489,4 +498,54 @@ pub enum SnippetSource {
     Title,
     Body,
     Comment { id: CommentId },
+}
+
+/// A repository a picker offers (plan 07 §3.1): one the GitHub App's installation reaches.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FoundRepo {
+    pub id: RepoId,
+    pub owner: String,
+    pub name: String,
+    pub private: bool,
+}
+
+/// A label a picker offers, from GitHub rather than the store (D71).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FoundLabel {
+    pub id: LabelId,
+    pub name: String,
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// An open milestone a picker offers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FoundMilestone {
+    pub id: MilestoneId,
+    pub number: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_on: Option<DateTime<Utc>>,
+}
+
+/// A user who can be assigned in a repository.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FoundUser {
+    pub id: UserId,
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub avatar_url: String,
+}
+
+/// An issue a parent or relation picker offers, possibly outside the Project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FoundIssue {
+    pub id: IssueId,
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub open: bool,
 }

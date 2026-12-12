@@ -26,6 +26,8 @@ pub(super) async fn me(State(s): State<AppState>, Caller(p): Caller) -> Result<J
             Some(MeWorkspace {
                 id: w.id,
                 name: w.spec.name,
+                slug: w.spec.slug,
+                former_slugs: w.spec.former_slugs,
                 role,
             })
         })

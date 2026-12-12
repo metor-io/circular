@@ -29,4 +29,4 @@ gen-errors:
 
 check:
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo check -p circular-types -p circular-client --target wasm32-unknown-unknown
+    cargo check -p circular-types -p circular-client -p circular-ui --target wasm32-unknown-unknown

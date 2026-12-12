@@ -10,9 +10,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Every error the client produces.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The server answered with an error body.
+    /// The server answered with an error body. Boxed, so `Result`s stay small.
     #[error("{error}")]
-    Api { status: u16, error: ApiError },
+    Api { status: u16, error: Box<ApiError> },
     /// The server couldn't be reached, or the connection failed.
     #[error("transport: {0}")]
     Transport(String),
@@ -45,7 +45,10 @@ impl Error {
     /// The error for a non-2xx response: its `ApiError` body, or `client_decode` with the text.
     pub(crate) fn from_body(status: u16, body: &[u8]) -> Self {
         match serde_json::from_slice::<ApiError>(body) {
-            Ok(error) => Self::Api { status, error },
+            Ok(error) => Self::Api {
+                status,
+                error: Box::new(error),
+            },
             Err(_) => Self::Decode(format!(
                 "HTTP {status}: {}",
                 String::from_utf8_lossy(body).chars().take(200).collect::<String>()

@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use circular_types::api::{
     CreateWorkspace, Exchange, FindProject, Invite, LoginParams, Me, ProjectCandidate,
-    SearchResults, SessionInfo, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
+    FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser, SearchResults, SessionInfo,
+    SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
 use circular_types::{
     BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
-    IssueId, IssuePatch, Object, SessionId, UserId, Workflow, Workspace, WorkspaceId, WriteJob,
+    IssueId, IssuePatch, Object, RepoId, SessionId, UserId, Workflow, Workspace, WorkspaceId,
+    WriteJob,
     WriteJobId, WriteResult,
 };
 use futures_util::StreamExt;
@@ -385,6 +387,43 @@ impl Client {
             req = req.query(&[("after", a)]);
         }
         Self::json(req).await
+    }
+
+    /// Repos the workspace's installation reaches, for pickers (plan 07 §3.1).
+    pub async fn lookup_repos(&self, ws: &WorkspaceId, q: &str) -> Result<Vec<FoundRepo>> {
+        self.lookup(&format!("api/v1/workspaces/{ws}/lookup/repos"), q).await
+    }
+
+    /// Labels in `repo`, read from GitHub with the caller's token.
+    pub async fn lookup_labels(&self, ws: &WorkspaceId, repo: &RepoId, q: &str) -> Result<Vec<FoundLabel>> {
+        self.lookup(&format!("api/v1/workspaces/{ws}/lookup/repos/{repo}/labels"), q)
+            .await
+    }
+
+    /// Open milestones in `repo`.
+    pub async fn lookup_milestones(
+        &self,
+        ws: &WorkspaceId,
+        repo: &RepoId,
+        q: &str,
+    ) -> Result<Vec<FoundMilestone>> {
+        self.lookup(&format!("api/v1/workspaces/{ws}/lookup/repos/{repo}/milestones"), q)
+            .await
+    }
+
+    /// Users who can be assigned in `repo`.
+    pub async fn lookup_assignees(&self, ws: &WorkspaceId, repo: &RepoId, q: &str) -> Result<Vec<FoundUser>> {
+        self.lookup(&format!("api/v1/workspaces/{ws}/lookup/repos/{repo}/assignees"), q)
+            .await
+    }
+
+    /// Issues in the Project's organization whose titles match `q`.
+    pub async fn lookup_issues(&self, ws: &WorkspaceId, q: &str) -> Result<Vec<FoundIssue>> {
+        self.lookup(&format!("api/v1/workspaces/{ws}/lookup/issues"), q).await
+    }
+
+    async fn lookup<T: DeserializeOwned>(&self, path: &str, q: &str) -> Result<T> {
+        Self::json(self.request(Method::GET, path)?.query(&[("q", q)])).await
     }
 
     /// Watches `ws`, resuming after `since` (a snapshot's version), or live from now.

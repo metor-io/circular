@@ -459,6 +459,8 @@ mod tests {
     fn workspace() -> Workspace {
         Workspace {
             name: "W".into(),
+            slug: "metor".parse().unwrap(),
+            former_slugs: Vec::new(),
             project: ProjectRef {
                 id: "PVT_1".to_owned().into(),
                 owner: "metor-io".into(),

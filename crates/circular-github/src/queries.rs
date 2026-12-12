@@ -849,6 +849,123 @@ pub struct GhTeamMembership {
     /// `active`, or `pending` for an invitation not yet accepted.
     pub state: String,
 }
+// --- Picker lookups (plan 07 §3.1, D71) ------------------------------------------------------
+
+/// Variables of the per-repo lookups: the repo's node id and the text typed so far.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RepoLookup {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+/// A repository's labels, as a picker lists them.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RepoLabels {
+    pub labels: Connection<GhLabel>,
+}
+
+/// A repository's open milestones.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RepoMilestones {
+    pub milestones: Connection<GhMilestone>,
+}
+
+/// The users who can be assigned in a repository.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoAssignees {
+    pub assignable_users: Connection<GhUser>,
+}
+
+macro_rules! repo_lookup {
+    ($ty:ident, $name:literal, $body:literal, $data:ty) => {
+        #[doc = concat!("`", $name, "`: up to 50 matches in one repository, by node id.")]
+        pub struct $ty;
+        impl Query for $ty {
+            const NAME: &'static str = $name;
+            const TEXT: &'static str = concat!(
+                "query ", $name, "($id: ID!, $q: String) { node(id: $id) { __typename ... on Repository { ",
+                $body, " } } }"
+            );
+            type Vars = RepoLookup;
+            type Data = NodeData<$data>;
+        }
+    };
+}
+
+repo_lookup!(
+    LookupLabels,
+    "LookupLabels",
+    "labels(first: 50, query: $q, orderBy: {field: NAME, direction: ASC}) { nodes { id name color description } }",
+    RepoLabels
+);
+repo_lookup!(
+    LookupMilestones,
+    "LookupMilestones",
+    "milestones(first: 50, query: $q, states: [OPEN], orderBy: {field: DUE_DATE, direction: ASC}) { nodes { id number title dueOn state } }",
+    RepoMilestones
+);
+repo_lookup!(
+    LookupAssignees,
+    "LookupAssignees",
+    "assignableUsers(first: 50, query: $q) { nodes { id login name avatarUrl } }",
+    RepoAssignees
+);
+
+/// Variables of [`LookupIssues`]: a GitHub search string.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct SearchVars {
+    pub q: String,
+}
+
+/// An issue as a search lists it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhFoundIssue {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    pub state: GhIssueState,
+    pub repository: GhRepo,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct FoundIssues {
+    pub search: Connection<GhFoundIssue>,
+}
+
+/// Issues matching a GitHub search, for parent and relation pickers.
+pub struct LookupIssues;
+impl Query for LookupIssues {
+    const NAME: &'static str = "LookupIssues";
+    const TEXT: &'static str = "query LookupIssues($q: String!) { search(type: ISSUE, query: $q, first: 50) {
+  nodes { ... on Issue { id number title state repository { id name owner { login } isPrivate isArchived } } } } }";
+    type Vars = SearchVars;
+    type Data = FoundIssues;
+}
+
+/// One page of `GET /installation/repositories`.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InstallationRepos {
+    pub total_count: u32,
+    pub repositories: Vec<RestRepo>,
+}
+
+/// A repository as REST returns it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RestRepo {
+    pub node_id: String,
+    pub name: String,
+    pub owner: RestOwner,
+    pub private: bool,
+    pub archived: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RestOwner {
+    pub login: String,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -871,6 +988,10 @@ mod tests {
         check::<IssueQuery>();
         check::<IssuesQuery>();
         check::<IssueByRefQuery>();
+        check::<LookupLabels>();
+        check::<LookupMilestones>();
+        check::<LookupAssignees>();
+        check::<LookupIssues>();
         check::<IssueAssigneesPage>();
         check::<IssueLabelsPage>();
         check::<IssueSubIssuesPage>();

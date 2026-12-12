@@ -192,7 +192,7 @@ impl Watch {
                         WatchFrame::Error { error } => {
                             return Err(Error::Api {
                                 status: 0,
-                                error: error.clone(),
+                                error: Box::new(error.clone()),
                             });
                         }
                     }

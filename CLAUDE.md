@@ -26,20 +26,21 @@ built.
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, aliased mutation batches, webhook verification. `FakeGitHub` behind the `testing` feature. |
 | `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup, and writes to GitHub: inline edits, the write-job queue, status sync), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci), `replica` (what a workspace snapshot holds) and `search` (the index of issue text and vectors, the indexer, hybrid queries). |
 | `circular-client` | The typed HTTP client, the reconnecting workspace `Watch`, `Replica`, the pure reducer the GUI wraps, and `Pending`, the optimistic overlay beside it. Builds for wasm. |
+| `circular-ui` | The GUI (plan 07): a platform-neutral gpui app on metor-gpui. Web only for now (D100). Builds for wasm. |
 | `circular` | The binary: `serve`, `migrate` and `auth init`. |
 
 Plans 01–06 built these. Later plans add the GUI and the rest of the CLI (D50).
 
 ## Commands
 
-Everything runs inside `nix develop`. It provides the toolchain (stable 1.98, with the wasm32
+Everything runs inside `nix develop`. It provides the toolchain (stable 1.100, with the wasm32
 target), Postgres 17 with pgvector, just and cargo-nextest. Nix only sees files git knows about,
 so `git add` new files before building through the flake.
 
 ```sh
 just db-up          # dev Postgres on 127.0.0.1:54339, data in .dev/pg (DATABASE_URL is set by the shell)
 just test           # cargo nextest run --workspace (needs db-up)
-just check          # clippy -D warnings, plus a wasm32 check of circular-types
+just check          # clippy -D warnings, plus a wasm32 check of circular-types, circular-client and circular-ui
 just gen-errors     # after adding error codes: updates codes.lock and docs/errors.md
 just migrate        # runs `circular migrate` (up by default)
 cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCULAR_LIVE_* are set (plan 02 §8.2)

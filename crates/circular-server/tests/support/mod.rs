@@ -145,6 +145,7 @@ impl Env {
         let created = root
             .create_workspace(&CreateWorkspace {
                 name: "Metor".into(),
+                slug: None,
                 project: find,
                 mapping: c.mapping,
                 statuses: c.statuses,
