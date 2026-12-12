@@ -1,0 +1,324 @@
+# Plan 10: Timeline, charts and auto-scheduling
+
+Plan 10 builds Circular's planning views on plan 09's `Plan` widget:
+
+- the **workspace timeline**, `/{slug}/timeline?q=…`: every dated issue, filtered like the list
+  (D113)
+- **charts**, `/{slug}/chart/{id}`: named plans with explicit membership and their own row
+  order (D19, D113), listed under Timeline in the sidebar
+- rows as the sub-issue tree, in a manual order on charts, with undated members in an
+  Unscheduled section (D114)
+- dates edited by dragging, resizing or drawing bars, and by keys
+- links of the four kinds (D16) drawn, edited and removed, written natively or to the
+  metadata block (D18)
+- **auto-scheduling** (D17, D49): a pure scheduler shared by client and server (D116), ghost
+  bars while dragging and a confirm bar before writing (D115), and one durable job per push
+
+## Settled
+
+Settled 2026-12-12, before the plan was written (D113–D116):
+
+- **D113, what Timeline opens:** a workspace timeline of every dated issue, filtered by the
+  query bar, plus named charts listed under it in the sidebar.
+- **D114, rows:** the sub-issue tree, collapsible; on charts in an order the user drags, stored
+  with the chart. Undated members sit in an Unscheduled section and get dates by drawing.
+- **D115, the preview:** ghost bars while dragging, for every issue that would move, with a
+  count of those off the chart. On release, a confirm bar ("Moves 7 issues, 3 not on this
+  chart") with Apply and Cancel; Enter applies. A change that pushes nothing writes at once.
+- **D116, the scheduler:** pure code in `circular-types`, run by the client for the preview
+  and again by the server, which checks the client's result and queues the writes as one job.
+
+## Decisions
+
+Open for review, each with a recommendation the rest of the plan assumes.
+
+1. **Parent rows.** A parent whose sub-issues are on the view has its own dates too.
+   - (a) It draws a summary bracket spanning its descendants' bars and its own dates. The
+     bracket isn't dragged; its own dates are edited in the peek. A parent without shown
+     children is an ordinary bar.
+   - (b) As (a), but dragging the bracket moves the parent and every descendant by the same
+     days, previewed and written as one push.
+   - (c) It draws only its own dates, as any other bar; the tree is only indentation.
+
+   **Recommendation: (a).** It shows a parent's real extent without inventing a write that
+   moves many issues by one gesture. (b) can follow once pushes are trusted. Under (c),
+   `Span::Summary` goes unused.
+
+2. **How a chart is stored.**
+   - (a) One object: `Chart { workspace, name, rows: Vec<IssueId> }`, the members in display
+     order, replaced whole by `PUT …/charts/{id}` with the version it was based on. A stale
+     version is refused, and the client replays its change on the new rows.
+   - (b) One object per member, `ChartRow { chart, issue, position }`, with fractional
+     positions as the board's (D11), so concurrent edits merge.
+   - (c) A saved view (D9) holding a query, with no explicit membership.
+
+   **Recommendation: (a).** Charts hold tens to hundreds of issues and are edited by a few
+   people, so whole-list writes are small and conflicts rare; replaying a reorder or an add on
+   a newer list is simple. Under (b) the replica gains a kind and the row order needs keys.
+   (c) contradicts D19.
+
+3. **Adding issues to a chart.**
+   - (a) "Add to chart…" in the list, board and peek menus and the palette (marked issues
+     included), and an "Add issues" field at the chart's foot that searches the workspace.
+     Adding a parent adds its sub-issues too, unless the menu's "Without sub-issues" is chosen.
+   - (b) As (a), but a parent is added alone.
+   - (c) Only from inside the chart.
+
+   **Recommendation: (a).** Charts are usually built from a parent's subtree, and the tree
+   rows (D114) assume children come with their parent.
+
+4. **The workspace timeline's scope.**
+   - (a) Open issues with a start or a target, plus closed ones within the board's completed
+     window, nested by sub-issue tree, ordered by start date then target, filtered by the query.
+     No Unscheduled section: undated issues are the list's business.
+   - (b) As (a), with an Unscheduled section of every undated open issue.
+   - (c) Every issue in the query, dated or not.
+
+   **Recommendation: (a).** A 50,000-item Project has far more undated issues than dated ones,
+   and an Unscheduled section of thousands of rows helps nobody; charts have one because their
+   members were chosen.
+
+5. **When a link is created that its dates already break.**
+   - (a) It pushes the successor (and onward), previewed and confirmed as a drag is.
+   - (b) It is saved and drawn as violated; nothing moves until the next date change.
+   - (c) It asks.
+
+   **Recommendation: (a).** A link means "this follows that"; leaving it broken makes the
+   chart lie until someone touches it. The confirm bar already asks.
+
+## 1. Shape
+
+```
+circular-types   schedule (graph, push, cycles), Chart spec, Schedule request and job kind
+circular-server  charts API, POST …/schedule, the Schedule job
+circular-client  Pending overlays for schedule and chart edits; typed calls
+circular-ui      views/timeline.rs (both pages), views/chart_menu.rs, route, keys, sidebar
+metor-gpui       plan::Plan (plan 09)
+```
+
+## 2. The scheduler (`circular_types::schedule`)
+
+### 2.1 The graph
+
+`Graph::new(issues)` takes every issue's id, `start`, `target`, state, `blocked_by` and meta
+predecessors, from the replica on the client and from the store on the server.
+
+- **Edges:** each `blocked_by` entry is an FS link with no lag. A meta predecessor adds its
+  kind and lag; an FS meta entry for a pair `blocked_by` also holds replaces the native edge's
+  lag of 0 (D18: the native link plus a lag entry).
+- **References:** meta predecessors name `owner/repo#n`; they resolve through the replica's
+  repos and numbers. One that doesn't resolve, or names an issue outside the Project, is a
+  stub (D39): drawn dashed, never constraining or pushed.
+- **Fixed nodes:** closed issues and issues missing a start or target. They are never moved
+  (D49), and pushes through them stop there; the outcome lists them as skipped.
+
+`Graph` is built once per replica change and cached beside the timeline's rows; it is O(issues
++ links).
+
+### 2.2 Push
+
+`graph.push(change) -> Outcome`, where `change` is new dates for one issue, or a new or
+changed link.
+
+- Applies `change`, then walks successors in topological order from the changed node.
+  For each, the constraint of D49 per incoming edge gives the earliest start or finish; if
+  the node violates any, it moves forward by the largest shortfall, keeping its duration.
+  Nothing moves earlier.
+- `Outcome { moves: Vec<Move { issue, from: (start, target), to: (start, target) }>, skipped:
+  Vec<(IssueId, Skip)> }`, where `Skip` is `Closed`, `Undated` or `Stub`.
+- A link whose addition closes a cycle is refused: `Err(Cycle(path))`.
+- Moves are in topological order, so writes land predecessors first.
+
+### 2.3 Link state
+
+`graph.state(edge)` is `Met`, `Violated` or `Stub`, for drawing (plan 09 §6.1). Violations
+appear only from edits made elsewhere, such as dates changed on GitHub, since Circular's own
+writes push.
+
+## 3. Charts
+
+### 3.1 The object (decision 2)
+
+```rust
+pub struct Chart {
+    pub workspace: WorkspaceId,
+    pub name: String,
+    pub rows: Vec<IssueId>,       // members, in display order
+}
+```
+
+It replaces plan 01's placeholder, streams like any workspace object, and joins the
+snapshot. Its wire form is pinned in `tests/wire.rs`.
+
+### 3.2 API
+
+| Route | What |
+| --- | --- |
+| `POST /api/v1/workspaces/{ws}/charts` | create `{ name, rows }`; returns the chart |
+| `PUT …/charts/{id}` | `{ base_version, name, rows }`; refused with `chart_stale` when `base_version` is old |
+| `DELETE …/charts/{id}` | delete |
+
+Members must be issues in the workspace's Project; unknown ids are refused with
+`chart_row_unknown`. Any member may edit any chart (as views, D9). An issue that leaves the
+Project stays in `rows` and is skipped when drawn, so returning it restores its place.
+
+### 3.3 Row order (D114)
+
+`rows` is a flat order. The tree comes from sub-issues: a member whose parent is a member
+draws under it, in the order the children appear in `rows`. Dragging a row:
+
+- **before or after** another row puts it next to that row in `rows` and keeps its parent;
+- **into** another row makes it that issue's sub-issue (a parent write, `replaceParent`, D109's
+  path), shown at once (D103), and appends it to that row's children;
+- dragging a sub-issue **out to the top level** (before or after a top-level row) removes its
+  parent.
+
+Parent changes are ordinary inline edits; only `rows` changes on the chart.
+
+## 4. Pages
+
+### 4.1 Routes and sidebar
+
+- `Route::Timeline { ws, q }` at `/{ws}/timeline[?q=]` and `Route::Chart { ws, id }` at
+  `/{ws}/chart/{id}`, with round-trip tests.
+- The sidebar's Timeline item is enabled (plan 07 left it off). Charts list under it, by
+  name, with a `+` that creates "Untitled chart" and opens it with its name in edit (edit in
+  place). `G T` opens the timeline.
+
+### 4.2 Layout
+
+Both pages are one view, `TimelineView`, over a `Plan` and a delegate that holds rows, links
+and ghosts.
+
+- **Bar:** the query field (timeline only; decision 4), the scale switcher, Today, and the
+  display menu: show links, show closed issues, show stubs. Charts show their name, editable
+  in place, and a "…" menu (rename, delete).
+- **Label:** status icon, key in `SMALL`, title, and the assignee's avatar at the right, as
+  list rows draw them. A parent has the list's chevron and folds; folds are saved per view in
+  `Settings.folded` (`timeline` or `chart:{id}`).
+- **Bars** take the status color; closed issues are faint. Issues with only one date draw a
+  one-day bar on it, `fixed` until the other date is set (D49 never moves them).
+- **Unscheduled** (charts only): undated members, under a section row; drawing a bar sets both
+  dates (a write that may push).
+- **Display** is saved per view in `Settings.displays` with the list's `Display` (D110): the
+  scale and the three toggles join it.
+
+### 4.3 Keys (D48)
+
+`Scope::Timeline`: J/K rows, Space peek, Enter open, X mark, ⌘A mark all, the property keys
+(S, P, A, L, …) on the marked or focused issues, `⇧←`/`⇧→` move the bar a day,
+`⌥⇧←`/`⌥⇧→` move its target a day, `T` today, `-`/`=` scale out and in, `⌫` remove from the
+chart (charts only), and `/` the query. The key table's shadowing test covers the scope.
+
+### 4.4 Menus (metor's `Inspector`)
+
+- **Row or bar:** the list's issue menu, plus Set dates… (the date picker for both), Add
+  predecessor… and Add successor… (an issue picker, then FS), Remove from chart.
+- **Link:** the kind (four checks), lag (a number field, days, negative for lead), Remove.
+- Changing a kind or lag, like creating a link, runs through the scheduler (decision 5).
+
+## 5. Editing and scheduling
+
+### 5.1 The preview (D115)
+
+- On `Moving`, the view runs `graph.push` on the replica with Pending applied and sets the
+  moves as ghosts; moves of issues not on the view are counted, and the count shows in the
+  plot's corner. Skipped issues aren't ghosts.
+- On `Moved` with no moves, the date edit is an ordinary inline edit (plan 05), shown at once.
+- On `Moved` with moves, the bar stays at its new days as a ghost and the **confirm bar**
+  rises at the foot of the page: "Moves 7 issues · 3 not on this chart · 2 skipped" with
+  Apply (Enter) and Cancel (Escape). The skipped count lists the issues on hover, with why.
+  Any other edit, or leaving the page, cancels.
+- `Linked` runs the same path with the new link as the change (decision 5); a link that would
+  close a cycle is refused with a toast naming the loop, and nothing is drawn.
+
+### 5.2 The write (D116)
+
+`POST /api/v1/workspaces/{ws}/schedule`:
+
+```rust
+pub struct ScheduleRequest {
+    pub change: ScheduleChange,       // Dates { issue, start, target } | Link { .. } | Unlink { .. }
+    pub expect: Vec<Move>,            // the client's outcome
+}
+```
+
+The server builds its graph from the store, runs `push`, and compares. If the moves differ,
+it answers `schedule_stale` with its own outcome, and the client replaces the preview with it,
+keeping the confirm bar open. Otherwise it queues `JobKind::Schedule { change, moves }` on the
+requester's token and answers with the job.
+
+The job writes the change first (dates through the Project fields, a link through
+`blocked_by` for an FS link with no lag, else the successor's meta `predecessors`, D18), then
+each move's dates, in order, batched as other jobs are (plan 05 §6.1). Failures are per issue
+and don't stop the rest. The client overlays the change and every move through `Pending` at
+once, as bulk patches are (D103), and the job's toast reports progress and failures.
+
+Link writes: changing FS-no-lag to any other kind or lag removes the native `blocked_by` and
+writes a meta entry, and the reverse; a meta entry is written only on a valid block (D40).
+
+## 6. Codes
+
+1xxx: `schedule_cycle` (a link would close a loop), `link_self`, `chart_row_unknown`,
+`chart_name_empty`. 3xxx: `chart_stale`, `schedule_stale`. `just gen-errors` after adding them.
+
+## 7. Performance
+
+- `Graph` building and the timeline's rows run once per replica change, coalesced per frame as
+  the board's `cells` is; target under 10 ms natively for a 50,000-item Project with 5,000 dated
+  issues and 5,000 links.
+- `push` from one node is O(reachable nodes + edges); `Moving` fires once per day crossed.
+- The server builds its graph per schedule request from an index query over dated issues with
+  links, not the whole Project.
+
+## 8. Tests
+
+- **Pure (`circular-types`):** each link kind's constraint with lag and lead; a chain; a
+  diamond pushed by its largest shortfall; nothing moves earlier; durations kept; closed,
+  undated and stub nodes skipped and listed; a cycle refused with its path; moves in
+  topological order. A proptest: after `push`, no edge between two scheduled, open nodes on
+  the moved paths is violated.
+- **Wire:** `Chart`, `ScheduleRequest`, `JobKind::Schedule`.
+- **Server (`db_api_schedule_*`, `db_api_chart_*`):** a push writes every move through one job;
+  a stale expectation is answered with the server's outcome; an FS link with no lag is native
+  and one with lag adds a meta entry; changing kinds moves between them; a cycle is refused;
+  chart create, reorder, stale version, unknown member.
+- **GUI (`db_ui_timeline_*`):** the timeline shows dated issues nested and filtered; dragging a
+  bar with no successors writes at once; dragging one with successors shows ghosts and the
+  confirm bar, Apply writes, Cancel restores; a chart: create, add a parent with its
+  sub-issues, reorder, drag into a row to reparent, draw a bar on an unscheduled member, draw a
+  link, remove from the chart.
+- **Browser pass:** drag feel, the preview on a 200-issue chain, scrolling a 2,000-row chart.
+
+## 9. Implementation steps
+
+1. `schedule` in `circular-types`, with its tests and proptest.
+2. `Chart`, the charts API, and replica and client support.
+3. `ScheduleRequest`, the endpoint, and `JobKind::Schedule`, with the server tests.
+4. Plan 09's widget pinned; `TimelineView` for the workspace timeline: rows, bars, links,
+   display, keys, peek.
+5. Editing: inline date edits, the preview and confirm bar, links and their menu.
+6. Charts: routes, sidebar, membership, Unscheduled, reordering and reparenting.
+7. Tests, the performance measurement, the browser pass, and docs (CLAUDE.md's layout table).
+
+## 10. Acceptance criteria
+
+- Timeline shows every dated open issue as the sub-issue tree, filtered by the query.
+- A chart can be created, filled from a parent's subtree, reordered, and survives a reload.
+- Dragging a bar whose successors would move shows every move before anything is written,
+  including issues off the chart; Apply writes them all, and GitHub's Project shows the new
+  dates afterwards.
+- Links of all four kinds can be drawn and edited; FS links with no lag show on GitHub as
+  "blocked by".
+- A link that would close a cycle is refused.
+- `just check` and `just test` pass.
+
+## Gap-fills (flag any you disagree with)
+
+1. **A one-date issue** draws a one-day bar and can't be dragged until its other date is set.
+2. **Any member edits any chart**, as with views.
+3. **Members that leave the Project** stay in `rows`, unseen, until they return or someone
+   removes them.
+4. **The confirm bar cancels** on any other edit or on leaving the page.
+5. **`G T`** opens the timeline; charts have no chord.
+6. **Folds and display** are saved per view in `Settings`, as the list and board save theirs.

@@ -194,6 +194,10 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D110 | Board display | **The list's `Display` gains the board's fields**, saved under the key `board` with folds in `Settings.folded` (plan 08 decision 7). |
 | D111 | Move positions | **Sync stores a confirmed move's key**: once GitHub accepts a move, the item's key goes between its new neighbours (source `circular`). A coalesced order pass per workspace, at most every 10 minutes, corrects drift. `reordered` deliveries start a pass debounced by 30 s. This is the one exception to "writes never store what they sent" (plan 08 decision 8). |
 | D112 | Token mode | **For testing, a server can run without the GitHub App**: `[github] token_path` names a personal access token that sync and system writes use, across the whole server. People sign in through a plain OAuth App (`repo`, `project` scopes) and write as themselves. Changes made on GitHub arrive by polling, through the incremental reconciliation on a short interval. D65 stands. See `plans/investigations/github-app-optional.md`. |
+| D113 | Timeline | **The sidebar's Timeline opens a workspace timeline** of every dated issue, filtered by the query bar like the list, and **named charts** (D19) list under it, each a chosen set of issues with its own row order (plan 10). |
+| D114 | Timeline rows | **Rows follow the sub-issue tree**, collapsible. On a chart they keep an order the user drags, stored with the chart, and undated members sit in an Unscheduled section where drawing a bar dates them (plan 10). |
+| D115 | Push preview | **Ghost bars, then confirm.** While a bar is dragged, every issue the push would move shows as a ghost, with a count of those off the chart. On release a confirm bar offers Apply (Enter) and Cancel. A change that pushes nothing writes at once (plan 10). |
+| D116 | Scheduler | **Shared pure code, one job.** The scheduler lives in `circular-types`; the client runs it for the preview, the server runs it again on `POST …/schedule`, refuses a stale expectation with its own outcome, and queues the change and every move as one durable job (plan 10). |
 
 ## Plan index and ordering (D51)
 
@@ -206,9 +210,9 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 05 | [Write path: optimistic edits, body splicing, durable queue, status sync and reassertion](05-writes.md) | 04 |
 | 06 | [Search: full-text, bge-small with candle, pgvector, fusion, filter syntax](06-search.md) | 02, 04 |
 | 07 | [GUI shell (web): routing, sidebar, palette and shortcuts, list, peek and issue page](07-gui-shell.md) | 04, 05, 06 |
-| 08 | Board | 07 |
-| 09 | metor-gpui planning Gantt (in the metor repo) | — |
-| 10 | Charts and auto-scheduling | 05, 07, 09 |
+| 08 | [Board](08-board.md) | 07 |
+| 09 | [metor-gpui planning Gantt](09-planning-gantt.md) (in the metor repo) | — |
+| 10 | [Timeline, charts and auto-scheduling](10-charts.md) | 05, 07, 09 |
 | 11 | Comments, cycles and burndown | 07 |
 | 12 | CLI | 04 |
 
