@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
 use circular_types::query::{Context, Resolved};
 use circular_types::{
-    Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, OptionId,
+    Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, ObjectType, OptionId,
     ProjectItem, ProjectItemId, Repo, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
 };
 
@@ -42,6 +42,7 @@ pub struct Replica {
     /// Queued and recent writes (D92).
     pub jobs: Table<WriteJob>,
     index: Index,
+    deleted: Tombstones,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,33 +55,64 @@ struct Index {
     blocking: BTreeMap<IssueId, BTreeSet<IssueId>>,
 }
 
-/// Applies `e` to `table` if it's newer than the stored object. Returns the object it replaced
-/// or removed, and whether anything changed.
-fn apply<T: Spec>(table: &mut Table<T>, e: Event<T>) -> (Option<Object<T>>, bool) {
-    let seq = e.seq();
-    if table.get(e.id()).is_some_and(|o| o.version >= seq) {
-        return (None, false);
+/// The seq each deleted object was deleted at, so a create or update replayed after its delete
+/// can't bring it back.
+///
+/// A resumed watch can replay changes the snapshot already shows, since a snapshot's version
+/// may trail what it read (plan 04 §5.1). In order, the replay ends where the snapshot was; out
+/// of order or applied twice, a create after its delete would resurrect the object. Tombstones
+/// last as long as the replica: a resync builds a new one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tombstones(BTreeMap<(ObjectType, String), i64>);
+
+impl Tombstones {
+    /// Whether `id` was deleted at `version` or later.
+    fn buries<T: Spec>(&self, id: &T::Id, version: i64) -> bool {
+        self.0
+            .get(&(T::TYPE, id.as_ref().to_owned()))
+            .is_some_and(|seq| *seq >= version)
     }
-    match e {
-        Event::Create { object, .. } | Event::Update { object, .. } => {
-            (table.insert(object.id.clone(), object), true)
+
+    /// Applies `e` to `table` if it's newer than the stored object and any delete of it.
+    /// Returns the object it replaced or removed, and whether anything changed.
+    fn apply<T: Spec>(
+        &mut self,
+        table: &mut Table<T>,
+        e: Event<T>,
+    ) -> (Option<Object<T>>, bool) {
+        let seq = e.seq();
+        match e {
+            Event::Create { object, .. } | Event::Update { object, .. } => {
+                self.upsert(table, object)
+            }
+            Event::Delete { id, .. } => {
+                let held = table.get(&id).is_some_and(|o| o.version >= seq);
+                if held || self.buries::<T>(&id, seq) {
+                    return (None, false);
+                }
+                self.0.insert((T::TYPE, id.as_ref().to_owned()), seq);
+                let old = table.remove(&id);
+                let changed = old.is_some();
+                (old, changed)
+            }
         }
-        Event::Delete { id, .. } => {
-            let old = table.remove(&id);
-            let changed = old.is_some();
-            (old, changed)
+    }
+
+    /// Stores `o` unless the table holds this version or a newer one, or `o` was deleted since.
+    fn upsert<T: Spec>(
+        &mut self,
+        table: &mut Table<T>,
+        o: Object<T>,
+    ) -> (Option<Object<T>>, bool) {
+        let held = table.get(&o.id).is_some_and(|x| x.version >= o.version);
+        if held || self.buries::<T>(&o.id, o.version) {
+            return (None, false);
         }
+        // Newer than its delete: it was created again.
+        self.0.remove(&(T::TYPE, o.id.as_ref().to_owned()));
+        (table.insert(o.id.clone(), o), true)
     }
 }
-
-/// Stores `o` unless the table already holds this version or a newer one.
-fn upsert<T: Spec>(table: &mut Table<T>, o: Object<T>) -> (Option<Object<T>>, bool) {
-    if table.get(&o.id).is_some_and(|x| x.version >= o.version) {
-        return (None, false);
-    }
-    (table.insert(o.id.clone(), o), true)
-}
-
 impl Replica {
     /// A replica from a snapshot's lines, `header` first. Fails with `client_decode` if the
     /// header is missing.
@@ -131,7 +163,7 @@ impl Replica {
     pub fn put_comments(&mut self, comments: impl IntoIterator<Item = Object<Comment>>) -> bool {
         let mut changed = false;
         for c in comments {
-            changed |= upsert(&mut self.comments, c).1;
+            changed |= self.deleted.upsert(&mut self.comments, c).1;
         }
         changed
     }
@@ -230,10 +262,10 @@ impl Replica {
                 self.workspace = Some(w);
                 true
             }
-            SnapshotLine::Member(m) => upsert(&mut self.members, m).1,
+            SnapshotLine::Member(m) => self.deleted.upsert(&mut self.members, m).1,
             SnapshotLine::ProjectItem(i) => {
                 let new = i.clone();
-                let (old, changed) = upsert(&mut self.items, i);
+                let (old, changed) = self.deleted.upsert(&mut self.items, i);
                 if changed {
                     self.reindex_item(old.as_ref(), Some(&new));
                 }
@@ -241,17 +273,17 @@ impl Replica {
             }
             SnapshotLine::Issue(i) => {
                 let new = i.clone();
-                let (old, changed) = upsert(&mut self.issues, i);
+                let (old, changed) = self.deleted.upsert(&mut self.issues, i);
                 if changed {
                     self.reindex_issue(old.as_ref(), Some(&new));
                 }
                 changed
             }
-            SnapshotLine::Repo(o) => upsert(&mut self.repos, o).1,
-            SnapshotLine::User(o) => upsert(&mut self.users, o).1,
-            SnapshotLine::Label(o) => upsert(&mut self.labels, o).1,
-            SnapshotLine::Milestone(o) => upsert(&mut self.milestones, o).1,
-            SnapshotLine::WriteJob(o) => upsert(&mut self.jobs, o).1,
+            SnapshotLine::Repo(o) => self.deleted.upsert(&mut self.repos, o).1,
+            SnapshotLine::User(o) => self.deleted.upsert(&mut self.users, o).1,
+            SnapshotLine::Label(o) => self.deleted.upsert(&mut self.labels, o).1,
+            SnapshotLine::Milestone(o) => self.deleted.upsert(&mut self.milestones, o).1,
+            SnapshotLine::WriteJob(o) => self.deleted.upsert(&mut self.jobs, o).1,
         }
     }
 
@@ -265,10 +297,10 @@ impl Replica {
                 self.workspace = e.object().cloned();
                 true
             }
-            AnyEvent::Member(e) => apply(&mut self.members, e).1,
+            AnyEvent::Member(e) => self.deleted.apply(&mut self.members, e).1,
             AnyEvent::ProjectItem(e) => {
                 let new = e.object().cloned();
-                let (old, changed) = apply(&mut self.items, e);
+                let (old, changed) = self.deleted.apply(&mut self.items, e);
                 if !changed {
                     return false;
                 }
@@ -287,7 +319,7 @@ impl Replica {
             }
             AnyEvent::Issue(e) => {
                 let new = e.object().cloned();
-                let (old, changed) = apply(&mut self.issues, e);
+                let (old, changed) = self.deleted.apply(&mut self.issues, e);
                 if changed {
                     self.reindex_issue(old.as_ref(), new.as_ref());
                 }
@@ -297,12 +329,12 @@ impl Replica {
                 Event::Create { object, .. } | Event::Update { object, .. } => self.full(object),
                 Event::Delete { seq, id } => self.event(AnyEvent::Issue(Event::Delete { seq, id })),
             },
-            AnyEvent::Comment(e) => apply(&mut self.comments, e).1,
-            AnyEvent::Repo(e) => apply(&mut self.repos, e).1,
-            AnyEvent::User(e) => apply(&mut self.users, e).1,
-            AnyEvent::Label(e) => apply(&mut self.labels, e).1,
-            AnyEvent::Milestone(e) => apply(&mut self.milestones, e).1,
-            AnyEvent::WriteJob(e) => apply(&mut self.jobs, e).1,
+            AnyEvent::Comment(e) => self.deleted.apply(&mut self.comments, e).1,
+            AnyEvent::Repo(e) => self.deleted.apply(&mut self.repos, e).1,
+            AnyEvent::User(e) => self.deleted.apply(&mut self.users, e).1,
+            AnyEvent::Label(e) => self.deleted.apply(&mut self.labels, e).1,
+            AnyEvent::Milestone(e) => self.deleted.apply(&mut self.milestones, e).1,
+            AnyEvent::WriteJob(e) => self.deleted.apply(&mut self.jobs, e).1,
         }
     }
 
@@ -317,7 +349,7 @@ impl Replica {
         }
         let head: Object<IssueHead> = issue.into();
         let new = head.clone();
-        let (old, changed) = upsert(&mut self.issues, head);
+        let (old, changed) = self.deleted.upsert(&mut self.issues, head);
         if changed {
             self.reindex_issue(old.as_ref(), Some(&new));
         }

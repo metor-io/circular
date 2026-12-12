@@ -328,3 +328,9 @@ an issue titled "Can't sign in" with no shared words.
     `api_wire.rs` pins `SearchResults`.
 11. **Nix.** `packages.bge-small` (revision `5c38ec7c`), `packages.circular`, and on Linux
     `packages.container`. The container hasn't been built or run yet.
+12. **The replica remembers deletions.** `db_api_watch` failed under load: a snapshot's version
+    can trail what it read, so a resumed watch replays changes the snapshot already shows, and
+    applying a replayed create after its delete brought the object back. `Replica` now keeps a
+    tombstone (type, id, seq) per delete and ignores creates, updates and fills at or below it;
+    a newer create clears it. Issues dropped because their item left the workspace aren't
+    tombstoned, since a new item brings them back. Tombstones last as long as the replica.

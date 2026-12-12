@@ -264,3 +264,43 @@ fn parent_and_blocker_indexes() {
     assert_eq!(r.children(&i1).count(), 0);
     assert_eq!(r.blocking(&i1).count(), 0);
 }
+
+#[test]
+fn deletes_are_remembered() {
+    let mut r = loaded();
+    let i3 = IssueId::from("I_3".to_owned());
+    let create = |v, title| {
+        event(AnyEvent::Issue(Event::Create {
+            seq: v,
+            object: head(issue("I_3", v, title)),
+        }))
+    };
+    let delete = |v| {
+        event(AnyEvent::Issue(Event::Delete {
+            seq: v,
+            id: IssueId::from("I_3".to_owned()),
+        }))
+    };
+    // A replayed backlog: created and deleted, then the same frames again.
+    let frames = [create(11, "Three"), delete(12)];
+    for f in &frames {
+        assert!(r.apply(f));
+    }
+    for f in &frames {
+        assert!(!r.apply(f), "{f:?}");
+    }
+    assert!(!r.issues.contains_key(&i3));
+    // Out of order: the delete first, then its create, then a fill from before the delete.
+    let mut r2 = loaded();
+    assert!(!r2.apply(&delete(12)));
+    assert!(!r2.apply(&create(11, "Three")));
+    let fill = WatchFrame::Fill {
+        object: SnapshotLine::Issue(head(issue("I_3", 11, "Three"))),
+    };
+    assert!(!r2.apply(&fill));
+    assert!(!r2.issues.contains_key(&i3));
+    // Created again after the delete: it's back, and its old delete can't remove it.
+    assert!(r.apply(&create(13, "Again")));
+    assert!(!r.apply(&delete(12)));
+    assert_eq!(r.issues[&i3].spec.title, "Again");
+}
