@@ -388,5 +388,9 @@ It reads the Project definition again, writes the new field ids into the workspa
 12. **Test harness.** `tests/support` holds the served API over the fake, shared by `api.rs`
     and `writes.rs`. The write tests are `db_api_write_*`, in the serial group, since they serve
     the API and watch streams. They run jobs with `SyncEngine::drain_jobs`.
-13. **Not yet written:** the `live_` write tests against the test org, and a status-sync test
-    with one issue shared by two workspaces.
+13. **Live writes** (`circular-github/tests/live_writes.rs`) run at the client level, not through
+    the server: they check the real schema's input names and that one bad mutation fails under
+    its own alias. They also need `CIRCULAR_LIVE_USER_TOKEN` and `CIRCULAR_LIVE_REPO_ID`, and
+    each run leaves two closed issues behind. Creating fields isn't covered live, since the
+    test Project would keep them; whether GitHub accepts `ITERATION` in
+    `createProjectV2Field` is still unconfirmed (§8 allows for it failing).

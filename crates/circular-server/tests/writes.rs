@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use circular_github::fake::Content;
 use circular_server::sync::JobConfig;
-use circular_types::api::{AnyEvent, FieldRole, UpdateWorkspace, WatchFrame};
+use circular_client::Replica;
+use circular_types::api::{
+    AnyEvent, CreateWorkspace, FieldRole, FindProject, UpdateWorkspace, WatchFrame,
+};
 use circular_types::codes::Code;
 use circular_types::*;
 use serde_json::json;
@@ -489,5 +492,73 @@ async fn db_api_write_fields(pool: PgPool) -> R {
         }]
     );
     assert!(env.alice.workflows(&env.ws).await.is_err());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_write_status_sync_shared(pool: PgPool) -> R {
+    let mut env = Env::new(pool).await;
+    let i1 = env.i1.0.clone();
+
+    // A second workspace whose Project also holds the first issue (D55).
+    let other = env
+        .gh
+        .add_project(ORG, 2, "Other", &["Todo", "In Progress", "Done"]);
+    env.gh.add_item(&other, Content::Issue(i1.clone()));
+    let find = FindProject {
+        owner: ORG.into(),
+        number: 2,
+    };
+    let c = env.root.find_project(&find).await?;
+    let ws2 = env
+        .root
+        .create_workspace(&CreateWorkspace {
+            name: "Other".into(),
+            project: find,
+            mapping: c.mapping,
+            statuses: c.statuses,
+            default_done: c.default_done,
+            estimate_scale: EstimateScale::default(),
+            auto_add_repos: Vec::new(),
+            create_fields: Vec::new(),
+        })
+        .await?
+        .id;
+    env.bootstrapped(&ws2).await;
+    let done2 = OptionId::from(env.gh.option(&other, "Status", "Done"));
+    let status_in = async |env: &Env, ws: &WorkspaceId| {
+        let r = Replica::load(env.root.snapshot(ws).await.unwrap()).unwrap();
+        r.item_of(&id(&i1)).and_then(|i| i.spec.status.clone())
+    };
+
+    // Done in one workspace closes the issue once; the other workspace's status follows.
+    env.alice
+        .edit_issue(&env.ws, &id(&i1), &set_status(status(&env, "Done")))
+        .await?;
+    run_jobs(&env).await;
+    let closes = env
+        .gh
+        .writes()
+        .iter()
+        .filter(|(f, _)| f == "closeIssue")
+        .count();
+    assert_eq!(closes, 1);
+    assert_eq!(env.gh.issue_json(&i1)["state"], "CLOSED");
+    assert_eq!(status_in(&env, &ws2).await, Some(done2));
+
+    // Reopened on GitHub: each workspace moves its own item back.
+    env.gh.reopen_issue(&i1);
+    env.edit_issue(&i1).await;
+    run_jobs(&env).await;
+    let todo2 = OptionId::from(env.gh.option(&other, "Status", "Todo"));
+    assert_eq!(status_in(&env, &env.ws).await, Some(status(&env, "Todo")));
+    assert_eq!(status_in(&env, &ws2).await, Some(todo2));
+    let reopens = env
+        .gh
+        .writes()
+        .iter()
+        .filter(|(f, _)| f == "reopenIssue")
+        .count();
+    assert_eq!(reopens, 0, "GitHub reopened it; Circular shouldn't");
     Ok(())
 }
