@@ -4,6 +4,8 @@
 //! what GitHub holds. A confirmed edit stays in the overlay until the replica has caught up with
 //! the versions the server returned, so the view never flickers back to the old value.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use circular_types::api::IssueHead;
 use circular_types::{
@@ -35,6 +37,9 @@ struct Entry {
     inverse: IssuePatch,
     /// The issue and item versions the server answered with, once it has.
     landed: Option<(i64, i64)>,
+    /// A move's board key, computed once against the keys shown when it was applied, so a card
+    /// placed after another pending move lands where that card shows.
+    key: Option<String>,
 }
 
 /// An issue being created, shown before GitHub has given it a number (D103).
@@ -69,11 +74,14 @@ impl Pending {
         }
         let before = self.view(replica, issue)?;
         let mut inverse = patch.inverse(&before.issue, &before.item);
-        if patch.position.is_some() {
-            // Undoing a move puts the card back after the item that preceded it.
+        let mut key = None;
+        if let Some(m) = &patch.position {
+            let shown = self.keys(replica);
+            // Undoing a move puts the card back after the card that showed before it.
             inverse.position = Some(circular_types::Move {
-                after: preceding(replica, &before.item),
+                after: preceding(&shown, &before.item.position),
             });
+            key = Some(key_after(&shown, m.after.as_ref(), issue));
         }
         let id = PendingId(self.next);
         self.next += 1;
@@ -83,6 +91,7 @@ impl Pending {
             patch,
             inverse,
             landed: None,
+            key,
         });
         Some(id)
     }
@@ -129,7 +138,14 @@ impl Pending {
 
     /// Shows `create` as a draft issue in `workspace` at once, and returns the draft's id. The
     /// draft has no number and takes no edits; [`Self::created`] records what became of it.
-    pub fn draft(&mut self, create: &CreateIssue, workspace: &WorkspaceId, now: DateTime<Utc>) -> IssueId {
+    pub fn draft(
+        &mut self,
+        replica: &Replica,
+        create: &CreateIssue,
+        workspace: &WorkspaceId,
+        now: DateTime<Utc>,
+    ) -> IssueId {
+        let shown_first = self.keys(replica).into_values().min();
         let id = IssueId::from(format!("draft_{}", self.next));
         self.next += 1;
         let mut issue = IssueHead {
@@ -161,8 +177,8 @@ impl Pending {
             start: None,
             target: None,
             cycle: None,
-            // After every real key, so a draft sits at the end of the board.
-            position: "~".into(),
+            // Above every shown key: the server adds a created issue at the top of the Project.
+            position: position::between(None, shown_first.as_deref()),
             fields: Default::default(),
             archived: false,
         };
@@ -215,6 +231,26 @@ impl Pending {
         self.entries.is_empty() && self.drafts.is_empty()
     }
 
+    /// Every card's board key as shown: the replica's, with pending moves and drafts.
+    fn keys(&self, replica: &Replica) -> BTreeMap<IssueId, String> {
+        // Only well-formed keys: `between` refuses anything else.
+        let mut shown: BTreeMap<IssueId, String> = replica
+            .items
+            .values()
+            .filter(|o| position::is_valid(&o.spec.position))
+            .map(|o| (o.spec.issue.clone(), o.spec.position.clone()))
+            .collect();
+        for e in &self.entries {
+            if let Some(k) = &e.key {
+                shown.insert(e.issue.clone(), k.clone());
+            }
+        }
+        for d in &self.drafts {
+            shown.insert(d.id.clone(), d.item.position.clone());
+        }
+        shown
+    }
+
     /// `issue` from the replica with every pending edit applied in order.
     pub fn view(&self, replica: &Replica, issue: &IssueId) -> Option<IssueView> {
         if let Some(d) = self.drafts.iter().find(|d| d.id == *issue) {
@@ -234,35 +270,30 @@ impl Pending {
             if let Some(b) = &e.patch.body {
                 view.prose = Some(b.prose.clone());
             }
-            if let Some(m) = &e.patch.position {
-                view.item.position = position_after(replica, m.after.as_ref(), issue);
+            if let Some(k) = &e.key {
+                view.item.position = k.clone();
             }
         }
         Some(view)
     }
 }
 
-/// The issue whose item comes just before `item` in board order.
-fn preceding(replica: &Replica, item: &ProjectItem) -> Option<IssueId> {
-    replica
-        .items
-        .values()
-        .filter(|o| o.spec.position < item.position)
-        .max_by(|a, b| a.spec.position.cmp(&b.spec.position))
-        .map(|o| o.spec.issue.clone())
+/// The issue whose card shows just before `key`.
+fn preceding(shown: &BTreeMap<IssueId, String>, key: &str) -> Option<IssueId> {
+    shown
+        .iter()
+        .filter(|(_, k)| k.as_str() < key)
+        .max_by(|a, b| a.1.cmp(b.1))
+        .map(|(i, _)| i.clone())
 }
 
-/// A board key just after `after`'s item, or first, skipping `own`.
-fn position_after(replica: &Replica, after: Option<&IssueId>, own: &IssueId) -> String {
-    let lower = after
-        .and_then(|a| replica.item_of(a))
-        .map(|o| o.spec.position.clone());
-    let upper = replica
-        .items
-        .values()
-        .filter(|o| o.spec.issue != *own)
-        .filter(|o| lower.as_ref().is_none_or(|l| o.spec.position > *l))
-        .map(|o| o.spec.position.clone())
+/// A board key just after `after`'s shown card, or first, skipping `own`.
+fn key_after(shown: &BTreeMap<IssueId, String>, after: Option<&IssueId>, own: &IssueId) -> String {
+    let lower = after.and_then(|a| shown.get(a));
+    let upper = shown
+        .iter()
+        .filter(|(i, k)| *i != own && lower.is_none_or(|l| *k > l))
+        .map(|(_, k)| k)
         .min();
-    position::between(lower.as_deref(), upper.as_deref())
+    position::between(lower.map(String::as_str), upper.map(String::as_str))
 }

@@ -620,4 +620,19 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
 
 ## Implementation notes
 
-None yet.
+- **Steps 1 and 2 (2026-12-12).**
+  - A successful move stores its key with `SyncEngine::store_move`. The key goes between the
+    new neighbour's and the next stored key, compared bytewise (`COLLATE "C"`) as the client
+    sorts.
+  - The move then queues one `order` target due in 10 minutes (`ORDER_CHECK`). Targets
+    coalesce to the earliest due time, so a burst costs one pass. A refused move queues the
+    pass at once.
+  - Webhook `reordered` signals queue the pass after 30 s (`ORDER_DEBOUNCE`).
+  - `db_api_write_inline` checks the key and that no `ProjectItemIds` page was read.
+  - `Pending` keeps each move's key from `apply`, computed against the shown keys: the
+    replica's, with pending moves and drafts. It skips malformed keys, which `between` refuses.
+    Undo's `after` reads the same shown order. `moves_chain_against_the_overlay` tests it.
+  - Drafts sit above the first shown key. `Pending::draft` now takes the replica.
+  - **Still to do from step 1:** the live checks, `live_position_order_matches_board`, the
+    `afterId` live move and a recorded `reordered` payload. They need the `CIRCULAR_LIVE_*`
+    credentials.

@@ -38,6 +38,9 @@ pub use setup::FoundProject;
 /// How long a new signal waits before it is refetched, so a burst becomes one refetch
 /// (gap-fill 2).
 const COALESCE: Duration = Duration::from_secs(2);
+/// How long a `reordered` delivery waits before the order pass it starts: a burst of moves,
+/// Circular's own included, then costs one pass (D111).
+const ORDER_DEBOUNCE: Duration = Duration::from_secs(30);
 /// How often idle workers look for work they weren't woken for.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
@@ -476,7 +479,8 @@ impl SyncEngine {
             }
         }
         for t in &targets {
-            store::enqueue(conn, t, COALESCE).await?;
+            let delay = if t.kind == Kind::Order { ORDER_DEBOUNCE } else { COALESCE };
+            store::enqueue(conn, t, delay).await?;
         }
         Ok(())
     }

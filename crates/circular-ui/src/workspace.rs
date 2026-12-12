@@ -260,7 +260,7 @@ impl WorkspaceState {
         create: CreateIssue,
         cx: &mut Context<Self>,
     ) -> Task<Result<WriteResult, Option<circular_client::Error>>> {
-        let draft = self.pending.draft(&create, &self.id, crate::platform::now());
+        let draft = self.pending.draft(&self.replica, &create, &self.id, crate::platform::now());
         cx.notify();
         let (client, ws) = (self.client.clone(), self.id.clone());
         cx.spawn(async move |this, cx| {

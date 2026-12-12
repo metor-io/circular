@@ -20,6 +20,10 @@ use super::SyncEngine;
 use super::store::{self, select_objects};
 use crate::error::{Result, ServerError};
 
+/// How long after a move the board's order is read again from GitHub, to correct any drift in
+/// the keys moves store (D111). Order targets coalesce, so a burst of moves costs one pass.
+const ORDER_CHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// An issue as one workspace holds it.
 pub(crate) struct Target {
     pub ws: Object<Workspace>,
@@ -242,8 +246,34 @@ impl SyncEngine {
             self.refetch_item(&t.ws.id, t.item.id.as_str(), None, p)
                 .await?;
         }
-        if patch.position.is_some() {
-            self.refetch_order(&t.ws.id, p).await?;
+        if let Some(m) = &patch.position {
+            // The key between the new neighbours now (D111), and an order pass later to correct
+            // any drift; or the pass at once if GitHub refused the move.
+            let moved = batch
+                .iter()
+                .zip(results)
+                .any(|(m, r)| matches!(m, Mutation::MoveItem { .. }) && r.is_ok());
+            let mut check = ORDER_CHECK;
+            if moved {
+                let after = match &m.after {
+                    Some(a) => {
+                        let mut conn = self.pool().acquire().await?;
+                        item_for(&mut conn, &t.ws.id, a).await?.map(|o| o.id)
+                    }
+                    None => None,
+                };
+                self.store_move(&t.ws.id, &t.item.id, after.as_ref(), p).await?;
+            } else {
+                check = std::time::Duration::ZERO;
+            }
+            let order = store::Target::new(
+                store::Kind::Order,
+                t.ws.spec.project.id.as_str(),
+                installation,
+                p.clone(),
+            )
+            .with_workspace(&t.ws.id);
+            store::enqueue(&mut *self.pool().acquire().await?, &order, check).await?;
         }
         if let Some(Some(option)) = &patch.status
             && failure.is_none()

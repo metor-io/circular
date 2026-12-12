@@ -488,6 +488,50 @@ impl SyncEngine {
     }
 
     /// Rekeys the stored items among `ids` (GitHub's order) and writes the keys that change.
+    /// Records a move GitHub has accepted: the item's key goes between its new neighbours'
+    /// (D111), so the move costs no order pass on the request path. `after` is the item it now
+    /// follows, or `None` for the top. A coalesced pass later corrects any drift.
+    pub(super) async fn store_move(
+        &self,
+        ws: &WorkspaceId,
+        item: &ProjectItemId,
+        after: Option<&ProjectItemId>,
+        p: &Provenance,
+    ) -> Result<()> {
+        // Keys compare bytewise, as the client sorts them.
+        const KEY: &str = "SELECT payload->>'position' FROM objects
+             WHERE type = 'project_item' AND id = $1";
+        const NEXT: &str = "SELECT min(payload->>'position' COLLATE \"C\") FROM objects
+             WHERE type = 'project_item' AND workspace = $1 AND id <> $2
+               AND ($3::text IS NULL OR payload->>'position' COLLATE \"C\" > $3)";
+        with_retry(self.pool(), |mut tx| async move {
+            let Some(old) = store::lock::<ProjectItem>(&mut tx, item, LockMode::NoKeyUpdate).await?
+            else {
+                return tx.commit().await;
+            };
+            let lower: Option<String> = match after {
+                Some(a) => sqlx::query_scalar(KEY).bind(a.as_str()).fetch_optional(tx.conn()).await?,
+                None => None,
+            };
+            let upper: Option<String> = sqlx::query_scalar(NEXT)
+                .bind(ws.as_str())
+                .bind(item.as_str())
+                .bind(lower.as_deref())
+                .fetch_one(tx.conn())
+                .await?;
+            let key = position::between(lower.as_deref(), upper.as_deref());
+            if key != old.spec.position {
+                let spec = ProjectItem {
+                    position: key,
+                    ..old.spec.clone()
+                };
+                tx.update(&old, &spec, p).await?;
+            }
+            tx.commit().await
+        })
+        .await
+    }
+
     pub(super) async fn apply_order(
         &self,
         ws: &WorkspaceId,

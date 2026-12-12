@@ -82,6 +82,11 @@ async fn db_api_write_inline(pool: PgPool) -> R {
     assert_eq!(env.gh.issue_json(&i1)["title"], "Renamed");
     assert_eq!(env.gh.order(&env.project), vec![item2, item1]);
     assert_eq!(env.gh.calls("Batch"), 1);
+    // The move stored its key after its new neighbour without paging the order (D111).
+    assert_eq!(env.gh.calls("ProjectItemIds"), 0);
+    let replica = env.replica(&env.root).await;
+    let key = |issue: &str| replica.item_of(&id(issue)).map(|i| i.spec.position.clone());
+    assert!(key(&i1) > key(&i2), "{:?} after {:?}", key(&i1), key(&i2));
     assert!(env.gh.writes().iter().all(|(_, actor)| *actor == env.alice_id));
 
     // The field log names alice and Circular.

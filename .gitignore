@@ -2,3 +2,4 @@
 /.dev
 /dist
 /dist-dev
+/.claude/worktrees

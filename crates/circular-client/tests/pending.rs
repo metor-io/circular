@@ -77,9 +77,9 @@ fn replica() -> Replica {
             version: 3,
             workspace: id("ws_1"),
         },
-        SnapshotLine::ProjectItem(item("PVTI_1", 1, "I_1", "todo", "a0")),
-        SnapshotLine::ProjectItem(item("PVTI_2", 2, "I_2", "todo", "a1")),
-        SnapshotLine::ProjectItem(item("PVTI_3", 2, "I_3", "todo", "a2")),
+        SnapshotLine::ProjectItem(item("PVTI_1", 1, "I_1", "todo", "a1")),
+        SnapshotLine::ProjectItem(item("PVTI_2", 2, "I_2", "todo", "a2")),
+        SnapshotLine::ProjectItem(item("PVTI_3", 2, "I_3", "todo", "a3")),
         SnapshotLine::Issue(head("I_1", 1, "One")),
         SnapshotLine::Issue(head("I_2", 2, "Two")),
         SnapshotLine::Issue(head("I_3", 3, "Three")),
@@ -150,7 +150,7 @@ fn success_holds_until_the_replica_catches_up() {
     let a = p.apply(&r, &i1, title("A")).unwrap();
     let answer = WriteResult {
         issue: head("I_1", 7, "A"),
-        item: item("PVTI_1", 1, "I_1", "todo", "a0"),
+        item: item("PVTI_1", 1, "I_1", "todo", "a1"),
     };
     p.resolve(a, Ok::<_, ()>(&answer));
     p.settle(&r);
@@ -190,7 +190,7 @@ fn moves_and_bodies() {
         )
         .unwrap();
     let view = p.view(&r, &i1).unwrap();
-    assert!(view.item.position.as_str() > "a1" && view.item.position.as_str() < "a2");
+    assert!(view.item.position.as_str() > "a2" && view.item.position.as_str() < "a3");
     assert_eq!(view.prose.as_deref(), Some("New"));
 
     // Undo moves it back to the top and restores the prose, with the edit as its base.
@@ -219,11 +219,13 @@ fn drafts_show_until_the_issue_arrives() {
             ..IssuePatch::default()
         },
     };
-    let draft = p.draft(&create, &id("ws_1"), t());
+    let draft = p.draft(&r, &create, &id("ws_1"), t());
     let view = p.view(&r, &draft).unwrap();
     assert_eq!(view.issue.title, "New");
     assert_eq!(view.item.status, Some(id("doing")));
     assert!(p.is_draft(&draft));
+    // At the top, where the server puts a created issue.
+    assert!(r.items.values().all(|o| view.item.position < o.spec.position));
     assert_eq!(p.drafts().count(), 1);
     // A draft isn't on GitHub, so it takes no edits.
     assert!(p.apply(&r, &draft, title("x")).is_none());
@@ -246,7 +248,7 @@ fn drafts_show_until_the_issue_arrives() {
     assert!(p.is_empty());
 
     // A failure drops the draft at once.
-    let failed = p.draft(&create, &id("ws_1"), t());
+    let failed = p.draft(&r, &create, &id("ws_1"), t());
     p.created(&failed, Err::<&WriteResult, ()>(()));
     assert!(p.view(&r, &failed).is_none());
 }
@@ -261,4 +263,24 @@ fn discard_drops_an_edit() {
     p.discard(a);
     assert!(p.is_empty());
     assert_eq!(p.view(&r, &i1).unwrap().issue.title, "One");
+}
+
+/// A card placed after another pending move lands after where that card shows, as a board
+/// drop of several cards needs (plan 08 §8.5).
+#[test]
+fn moves_chain_against_the_overlay() {
+    let r = replica();
+    let (i1, i2, i3): (IssueId, IssueId, IssueId) = (id("I_1"), id("I_2"), id("I_3"));
+    let after = |a: &IssueId| IssuePatch {
+        position: Some(Move { after: Some(a.clone()) }),
+        ..IssuePatch::default()
+    };
+    let mut p = Pending::default();
+    p.apply(&r, &i1, after(&i3)).unwrap();
+    let second = p.apply(&r, &i2, after(&i1)).unwrap();
+    let key = |i: &IssueId| p.view(&r, i).unwrap().item.position;
+    assert!(key(&i3) < key(&i1) && key(&i1) < key(&i2), "{} {} {}", key(&i3), key(&i1), key(&i2));
+    // Undoing the second puts I_2 back first: I_1 no longer shows before it.
+    let (_, undo) = p.undo(second).unwrap();
+    assert_eq!(undo.position, Some(Move { after: None }));
 }
