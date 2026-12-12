@@ -845,7 +845,6 @@ impl IssueView {
         if let Some(e) = &self.history_error {
             col = col.child(div().text_size(px(12.0)).text_color(theme.state_color(StateTone::Failure)).child(format!("Couldn't read the history: {e}")));
         }
-        let now = platform::now();
         for e in self.history.iter().filter(|e| e.field != "position") {
             let who = e
                 .actor
@@ -869,7 +868,7 @@ impl IssueView {
                         div()
                             .flex_none()
                             .text_color(theme.text_tertiary)
-                            .child(format!("{source} · {}", ago(e.github_at.unwrap_or(e.observed_at), now))),
+                            .child(format!("{source} · {}", crate::views::account::AccountPage::when(e.github_at.unwrap_or(e.observed_at), cx))),
                     ),
             );
         }

@@ -484,3 +484,66 @@ async fn db_ui_keys_palette_chord_and_sheet(pool: PgPool) {
     })
     .await;
 }
+
+fn root(env: &Env) -> Option<Client> {
+    Some(env.root.clone())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_setup_and_settings(pool: PgPool) {
+    Ui::run(pool, "/setup", root, |ui| {
+        ui.env.gh.add_project(ORG, 2, "Planning", &["Todo", "Doing", "Done"]);
+        let w = ui.open();
+        ui.wait("the setup page", |cx| {
+            w.read_with(cx, |root, _| root.setup_page().is_some()).unwrap()
+        });
+        let page = w.read_with(&ui.cx, |root, _| root.setup_page().cloned()).unwrap().unwrap();
+
+        // Look up the Project, then create the workspace from what was found.
+        ui.cx.update(|cx| {
+            page.update(cx, |p, cx| {
+                p.set_project(ORG, 2);
+                p.look_up(cx);
+            })
+        });
+        ui.wait("the candidate", |cx| {
+            cx.read(|cx| {
+                let p = page.read(cx);
+                assert_eq!(p.error(), None);
+                p.candidate().is_some()
+            })
+        });
+        ui.cx.update(|cx| page.update(cx, |p, cx| p.submit(cx)));
+        ui.wait("the new workspace", |cx| {
+            w.read_with(cx, |root, _| root.route().to_string() == "/planning/issues").unwrap()
+        });
+        ui.live(w);
+
+        // Rename it in its settings; /me follows.
+        ui.cx.update(|cx| navigate(Route::from("/planning/settings"), cx));
+        ui.wait("the settings page", |cx| {
+            w.read_with(cx, |root, _| root.settings_page().is_some()).unwrap()
+        });
+        let settings = w.read_with(&ui.cx, |root, _| root.settings_page().cloned()).unwrap().unwrap();
+        ui.wait("the settings to load", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).replica.workspace.is_some())
+                .unwrap()
+        });
+        ui.cx.update(|cx| settings.update(cx, |p, cx| p.rename("Plans", cx)));
+        ui.wait("the new name", |cx| {
+            cx.read(|cx| {
+                assert_eq!(settings.read(cx).error(), None);
+                Session::get(cx)
+                    .me
+                    .as_ref()
+                    .is_some_and(|me| me.workspaces.iter().any(|w| w.name == "Plans"))
+            })
+        });
+
+        // The account page lists this session.
+        ui.cx.update(|cx| navigate(Route::Account, cx));
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w), Route::Account);
+    })
+    .await;
+}

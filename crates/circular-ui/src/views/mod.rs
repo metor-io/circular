@@ -1,13 +1,17 @@
 //! The pages and the pieces they share. The issue list, issue page, settings and setup are
 //! later steps of plan 07; until then their routes show what the replica holds in plain form.
 
+pub mod account;
 pub mod common;
 pub mod create;
 pub mod fields;
+pub mod form;
 pub mod issue;
 pub mod list;
 pub mod palette;
+pub mod setup;
 pub mod sidebar;
+pub mod workspace_settings;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
 use metor_gpui::{DialogButton, PageHeader, StateTone, Tab, Tabs, theme};
@@ -83,8 +87,8 @@ pub fn page(
     match route {
         Route::Home => home(cx),
         Route::SignIn => message("Signing in…", cx),
-        Route::Setup => message("Setting up a workspace in the browser isn't built yet.", cx),
-        Route::Account => account(cx),
+        Route::Setup => with_header("Set up a workspace", None, body(), cx),
+        Route::Account => with_header("Account", None, body(), cx),
         Route::Issues { ws, view, q } => {
             let tabs = Tabs::new(
                 "issues-view",
@@ -158,7 +162,7 @@ pub fn page(
             with_header(
                 "Settings",
                 Some(tabs.into_any_element()),
-                message("Workspace settings aren't built yet.", cx),
+                body(),
                 cx,
             )
         }
@@ -204,29 +208,6 @@ fn home(cx: &App) -> AnyElement {
                 .on_click(|_, _, cx| navigate(Route::Setup, cx)),
         )
         .into_any_element()
-}
-
-fn account(cx: &App) -> AnyElement {
-    let login = Session::get(cx)
-        .me
-        .as_ref()
-        .map(|m| m.login.clone())
-        .unwrap_or_default();
-    let body = centered(cx)
-        .child(format!("Signed in as {login}"))
-        .child(DialogButton::new("sign-out", "Sign out", None).on_click(|_, _, cx| {
-            let client = Session::get(cx).client().cloned();
-            cx.update_global::<Session, _>(|s, _| s.sign_out());
-            if let Some(client) = client {
-                // Ends the session on the server too; the local token is gone either way.
-                cx.spawn(async move |_| {
-                    let _ = client.sign_out().await;
-                })
-                .detach();
-            }
-        }))
-        .into_any_element();
-    with_header("Settings", None, body, cx)
 }
 
 

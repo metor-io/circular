@@ -34,6 +34,8 @@ pub struct Settings {
     pub folded: BTreeMap<String, BTreeSet<String>>,
     /// The repo the create modal last created in, which it starts with (§8).
     pub last_repo: Option<RepoId>,
+    /// Show dates rather than "3h ago" (§9.1).
+    pub absolute_times: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             displays: BTreeMap::new(),
             folded: BTreeMap::new(),
             last_repo: None,
+            absolute_times: false,
         }
     }
 }

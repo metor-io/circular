@@ -20,6 +20,9 @@ use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
 use crate::keys::{self, Action, Scope};
 use crate::views::palette::{self, Command};
+use crate::views::account::AccountPage;
+use crate::views::setup::SetupPage;
+use crate::views::workspace_settings::WorkspaceSettingsPage;
 use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::Values;
 use crate::views::issue::{IssueEvent, IssueView, Mode};
@@ -56,6 +59,36 @@ pub fn navigate_with(route: Route, history: History, cx: &mut App) {
     });
 }
 
+/// Reads `/me` again, after a change to the caller's workspaces such as a new slug or a
+/// new workspace.
+pub fn refresh_me(cx: &mut App) {
+    let Some(root) = cx.try_global::<RootHandle>().map(|r| r.0.clone()) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Some(root) = root.upgrade() {
+            root.update(cx, |root, cx| root.load_me(cx));
+        }
+    });
+}
+
+/// A page of settings, which keeps its unsaved edits while it is shown.
+enum FormPage {
+    Account(Entity<AccountPage>),
+    Workspace(Entity<WorkspaceSettingsPage>),
+    Setup(Entity<SetupPage>),
+}
+
+impl FormPage {
+    fn element(&self) -> AnyElement {
+        match self {
+            Self::Account(p) => p.clone().into_any_element(),
+            Self::Workspace(p) => p.clone().into_any_element(),
+            Self::Setup(p) => p.clone().into_any_element(),
+        }
+    }
+}
+
 /// The root view, for [`navigate`].
 struct RootHandle(WeakEntity<Root>);
 
@@ -74,6 +107,8 @@ pub struct Root {
     issue: Option<Entity<IssueView>>,
     /// The create modal, while open.
     create: Option<Entity<CreateModal>>,
+    /// The account, workspace settings or setup page, while the route is one.
+    form_page: Option<FormPage>,
     /// The ⌘K palette, while open.
     palette: Option<Entity<Picker>>,
     /// The `G` chord, while open.
@@ -113,6 +148,7 @@ impl Root {
             peek: None,
             issue: None,
             create: None,
+            form_page: None,
             palette: None,
             chord: None,
             sheet: false,
@@ -255,6 +291,12 @@ impl Root {
     /// Settles the route against `/me`: picks the workspace for `/`, follows a former slug,
     /// opens the workspace the route names, and sets the title.
     fn resolve(&mut self, cx: &mut Context<Self>) {
+        self.resolve_route(cx);
+        self.sync_page(cx);
+    }
+
+    /// Applies redirects, sets the title and opens the workspace the route names.
+    fn resolve_route(&mut self, cx: &mut Context<Self>) {
         let session = Session::get(cx);
         let Some(me) = session.me.as_ref() else {
             platform::set_title(&self.route.title());
@@ -345,6 +387,46 @@ impl Root {
     /// The create modal, while open.
     pub fn create_modal(&self) -> Option<&Entity<CreateModal>> {
         self.create.as_ref()
+    }
+
+    /// Keeps the settings or setup page in step with the route.
+    fn sync_page(&mut self, cx: &mut Context<Self>) {
+        self.form_page = match (&self.route, self.form_page.take()) {
+            (Route::Account, Some(p @ FormPage::Account(_))) => Some(p),
+            (Route::Account, _) => Some(FormPage::Account(cx.new(AccountPage::new))),
+            (Route::Setup, Some(p @ FormPage::Setup(_))) => Some(p),
+            (Route::Setup, _) => Some(FormPage::Setup(cx.new(SetupPage::new))),
+            (Route::WorkspaceSettings { ws, tab }, previous) => {
+                let (ws, tab) = (ws.clone(), *tab);
+                match (previous, self.workspace.clone()) {
+                    (Some(FormPage::Workspace(p)), _) if p.read(cx).slug() == &ws => {
+                        p.update(cx, |p, cx| p.set_tab(tab, cx));
+                        Some(FormPage::Workspace(p))
+                    }
+                    (_, Some(workspace)) => Some(FormPage::Workspace(
+                        cx.new(|cx| WorkspaceSettingsPage::new(workspace, ws, tab, cx)),
+                    )),
+                    (_, None) => None,
+                }
+            }
+            _ => None,
+        };
+    }
+
+    /// The workspace settings page, while the route is one.
+    pub fn settings_page(&self) -> Option<&Entity<WorkspaceSettingsPage>> {
+        match &self.form_page {
+            Some(FormPage::Workspace(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The setup page, while the route is `/setup`.
+    pub fn setup_page(&self) -> Option<&Entity<SetupPage>> {
+        match &self.form_page {
+            Some(FormPage::Setup(p)) => Some(p),
+            _ => None,
+        }
     }
 
     /// Keeps the issue page in step with the route and the replica, which may not hold the
@@ -702,6 +784,9 @@ impl Root {
         }
         let body = match &self.route {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
+            Route::Account | Route::Setup | Route::WorkspaceSettings { .. } => {
+                self.form_page.as_ref().map(FormPage::element)
+            }
             _ => self.list.clone().map(IntoElement::into_any_element),
         };
         views::page(&self.route, self.workspace.as_ref(), body, cx)

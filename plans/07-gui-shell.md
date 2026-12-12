@@ -635,3 +635,26 @@ As metor-ci (D66):
      hits matching only body text would be hidden. Server search stays in the list's query
      field until the Picker gains an unfiltered item kind (a metor-gpui change).
    - GUI test `db_ui_keys_palette_chord_and_sheet`.
+9. **Step 9: settings and setup.** `views::account::AccountPage`,
+   `views::workspace_settings::WorkspaceSettingsPage` and `views::setup::SetupPage`, held by
+   `Root` while their route shows, so unsaved edits survive redraws. `views::form` has the
+   shared pieces: `Form` (a page's text fields, one active), rows, buttons and segmented
+   choices.
+   - **Account:** theme (every palette in metor-gpui's registry), motion, and timestamps
+     (`Settings::absolute_times`; the activity list follows it), all in `localStorage`; the
+     sessions list with Sign out each and Sign out everywhere else; Sign out. **Density** isn't
+     there: metor-gpui has no density setting yet.
+   - **Workspace settings:** General (name, URL name, estimate scale, auto-add repos), Members
+     (teams, invites with a role, the member list with each member's sources, removing
+     invites, and the D29 notice), Statuses (categories and the default done status), Fields
+     (which roles are mapped, creating the missing fields, and GitHub's workflows with a
+     warning when any are on). Members see it all read-only.
+   - **The field mapping is read-only** in settings: the workspace object doesn't hold the
+     Project's field list with names, so remapping waits for a route that lists them.
+     Setup shows the names, from `find_project`.
+   - A new URL name reloads `/me` (`app::refresh_me`) and replaces the route with the new
+     slug; the old one keeps redirecting.
+   - **Setup:** look up, review (each role's field, or "a new field will be created", and the
+     status categories), name, create. One `create_workspace` call, with `create_fields` for
+     the missing roles; then `/me` reloads and the new workspace opens.
+   - GUI test `db_ui_setup_and_settings`: setup from a new Project, then a rename in settings.
