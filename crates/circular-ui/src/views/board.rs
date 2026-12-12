@@ -9,11 +9,11 @@ use std::collections::BTreeSet;
 use circular_types::{IssueId, IssueState, Slug, StatusCategory};
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Pixels, Point, Render, Subscription, WeakEntity, Window, div, prelude::*, px,
+    KeyDownEvent, Pixels, Point, Render, Stateful, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use metor_gpui::board::{Board, BoardDelegate, BoardEvent};
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
-use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, theme};
+use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, TooltipText, theme};
 
 use crate::app::{History, navigate, navigate_with};
 use crate::board::{Card, Cells, Column, Direction, Drop, Focus, Inputs, Lane, cells, default_folds, place};
@@ -275,36 +275,47 @@ pub fn column_header(w: &WorkspaceState, column: &Column, display: &Display, but
         )
 }
 
-/// A folded column (§3.2): a rail with the icon, the count and the name top to bottom.
-pub fn rail(w: &WorkspaceState, column: &Column, cx: &App) -> Div {
+/// A folded column (§3.2): a rail with the icon, the count and the name top to bottom. With
+/// lanes the rail is a header tall, in the header row, so it holds the icon and the count and
+/// names the column on hover; each lane shows the column as a plain strip under it.
+pub fn rail(w: &WorkspaceState, ix: usize, column: &Column, lanes: bool, cx: &App) -> Stateful<Div> {
     let theme = theme(cx);
-    div()
+    let base = div()
+        .id(("rail", ix))
         .w(px(RAIL_WIDTH))
         .h_full()
-        .pt(px(10.0))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.0))
         .rounded(px(6.0))
         .bg(theme.bg_secondary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.selection_bg))
-        .child(column_icon(w, column, &theme))
-        .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(column.count.to_string()))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .text_size(px(TEXT))
-                .line_height(px(TEXT + 2.0))
-                .text_color(theme.text_secondary)
-                .children(column.label.chars().map(|c| div().child(c.to_string()))),
-        )
+        .child(column_icon(w, column, &theme));
+    let count = div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(column.count.to_string());
+    if lanes {
+        let name = gpui::SharedString::from(column.label.clone());
+        return base
+            .justify_center()
+            .gap(px(2.0))
+            .tooltip(move |_, cx| TooltipText::build(name.clone(), cx))
+            .child(count);
+    }
+    base.pt(px(10.0)).gap(px(8.0)).child(count).child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .text_size(px(TEXT))
+            .line_height(px(TEXT + 2.0))
+            .text_color(theme.text_secondary)
+            .children(column.label.chars().map(|c| div().child(c.to_string()))),
+    )
 }
 
-/// A lane's header band (§4): its icon, name, count and fold chevron.
+/// A lane's header band (§4): its fold chevron, icon, name and count, drawn as the list heads
+/// its groups (`IssueList::group_header`), so lanes and groups read as one design. It sits at the
+/// top of the lane's card, which the board draws.
 pub fn lane_header(w: &WorkspaceState, lane: &Lane, cx: &App) -> Div {
     let theme = theme(cx);
     let replica = &w.replica;
@@ -313,7 +324,7 @@ pub fn lane_header(w: &WorkspaceState, lane: &Lane, cx: &App) -> Div {
             .users
             .values()
             .find(|u| &u.spec.login == login)
-            .map(|u| Avatar::new(login.clone()).url(u.spec.avatar_url.clone()).size(18.0).into_any_element()),
+            .map(|u| Avatar::new(login.clone()).url(u.spec.avatar_url.clone()).size(14.0).into_any_element()),
         GroupValue::Priority(p) => Some(priority_icon(*p, &theme).into_any_element()),
         GroupValue::Parent(Some(p)) => {
             let head = replica.issues.get(p);
@@ -342,19 +353,18 @@ pub fn lane_header(w: &WorkspaceState, lane: &Lane, cx: &App) -> Div {
     };
     div()
         .h(px(HEADER_HEIGHT))
-        .px(px(8.0))
+        .px(px(12.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
+        .text_size(px(TEXT))
+        .text_color(theme.text_secondary)
         .cursor_pointer()
-        .child(
-            (if lane.folded { Icon::ChevronRight } else { Icon::ChevronDown }).svg(12.0, theme.text_tertiary),
-        )
+        .child((if lane.folded { Icon::ChevronRight } else { Icon::ChevronDown }).svg(10.0, theme.text_tertiary))
         .children(icon)
-        .child(div().flex_none().text_size(px(TEXT)).text_color(theme.text_primary).child(lane.label.clone()))
-        .child(div().flex_none().text_size(px(SMALL)).text_color(theme.text_tertiary).child(lane.count.to_string()))
-        .rounded(px(CONTROL_RADIUS))
+        .child(div().flex_none().child(lane.label.clone()))
+        .child(div().flex_none().text_color(theme.text_tertiary).child(lane.count.to_string()))
 }
 
 /// The board widget's delegate: the laid-out cells and what drawing them needs.
@@ -485,7 +495,7 @@ impl BoardDelegate for Cards {
             .into_any_element();
         let w = self.workspace.read(cx);
         if folded {
-            return rail(w, c, cx).id(("rail", column)).on_click(fold).into_any_element();
+            return rail(w, column, c, !self.cells.lanes.is_empty(), cx).on_click(fold).into_any_element();
         }
         let button = icon_action(("fold", column), Icon::ChevronLeft, "Fold", cx)
             .on_click(move |e, window, cx| {

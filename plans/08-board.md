@@ -719,3 +719,28 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
     replica's 50,000 `BTreeMap` lookups and the per-cell sorts, run once per change (watch
     frames are coalesced), never while scrolling or dragging. Browser timings and
     scrolling frame times wait for the manual pass.
+
+- **Board and create design pass (2026-12-12).** After a look at the web build.
+  - **Drop targets** (metor-gpui `08a2fbad`, `sphw/board-design`): a cell or folded column that takes
+    the drag is outlined, not tinted: a 1px line in `Theme::drop_outline()` (the
+    `text_selection` hue at full strength, a muted blue in Dark) round a faint
+    `Theme::drop_fill()` (the same hue at 12%), at the card radius, 6. `theme.drop_target`
+    is unchanged, since metor-panel's outline, pivot and value strip use it.
+  - **Lanes are cards.** Each lane is a card (radius 6, `border_primary` hairline,
+    `bg_elevated` at half strength) holding its band and its row of cells, 8px from the next
+    (`LANE_GAP`), with a 4px foot under its cells so an outline clears its edge. The columns
+    sit a gutter in from the board's edge with lanes, so the first and last cells clear the
+    card's sides. The band has no fill or rule: its content is drawn as the list heads its
+    groups (chevron 10px `text_tertiary`, the icon, the name in `TEXT` `text_secondary`, the
+    count `text_tertiary`, 6px apart), and still holds to the viewport's left edge.
+  - **Folded columns with lanes:** the rail sits once in the header row, a header tall, with
+    the status icon and the count; it names the column on hover and unfolds on a click. Each
+    lane shows the column as a plain `bg_secondary` strip, so nothing crosses the lanes'
+    cards and no text is cut. Without lanes the rail is as before.
+  - **The create modal** is the sub-issue composer's card, 640px wide (never wider than the
+    window less 24px each side), over the scrim: the repo chip and "New issue" head it, then
+    the status and a borderless `HEADING` title, the description (at least 96px), the
+    property chips, and a footer with Create more (metor's switch), Cancel and "Create issue
+    ⌘↵". It no longer uses metor's `Modal`, whose 520px cap the 620px fields overflowed.
+    The board's quick-create card shares its parts and draws its border in
+    `Theme::focus_ring()` instead of `control_active`.
