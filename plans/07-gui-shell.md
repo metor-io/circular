@@ -288,9 +288,9 @@ inline over the text.
 
 ## 6. Peek and issue page (D22, D23)
 
-`Space` or a click on a row opens the **peek**: a panel over the right of the page, 560px wide
-and resizable. `Enter`, or its expand button, goes to the **issue page**. Both are one view,
-`IssueView`, in two layouts.
+`Space` or a click on a row opens the **peek**: a popup centered over the page (D101, which
+replaced the original side panel; see the revision notes at the end). `Enter`, or its expand
+button, goes to the **issue page**. Both are one view, `IssueView`, sharing one layout.
 
 - **Header:** `repo#123`, Open on GitHub, copy link, and close (peek only).
 - **Title:** click to edit, as a single-line `TextField`. Enter saves through `Pending`.
@@ -688,3 +688,52 @@ As metor-ci (D66):
       redirect to GitHub. A malformed PKCE challenge answers 502 (`signin_failed`, CIR-2005, a
       plan 03 code), where a 400 might fit better: left for review.
     - `just web` now prints sizes from byte counts.
+
+### Revision after the first browser pass (D101, D102)
+
+The first look in a browser (2026-12-12) brought two fixes and a restyle toward metor-ci.
+
+- **Fixes found in the browser:**
+  - The snapshot stream panicked under the compression layer, which polls a body again
+    after it ends; it is fused now (`db_api_snapshot_compressed`).
+  - The browser's WebSocket refused the token as a subprotocol because of its `=` padding;
+    the browser strips it and the server pads it back (`unpadded_tokens_verify`).
+- **Peek popup (D101):** `Root` draws the peek centered over `theme.scrim()`, in
+  `surface_bg` with a 6px radius, a border and `shadow_lg`, as metor-gpui's `Modal` is drawn.
+  A mouse-down on the scrim closes it.
+- **Issue view (D102, Linear's layout):** both modes share one layout.
+  - **Header:** the page shows a breadcrumb (Issues › `repo#n` and the title); the peek
+    shows `owner/repo#n`. Both have a "GitHub" text button and icon buttons: copy link
+    (`Icon::Link`), show or hide properties (`Icon::RightSideBar`), and, in the peek only,
+    expand (`Icon::Maximize`) and close.
+  - **Main column:** centered and at most 760px wide. It holds the title at 22px, the
+    description (with "Add description…" when empty), sub-issues ("Add sub-issues"),
+    relations ("Add blocked by"), then a rule and Activity, each entry with the actor's
+    avatar.
+  - **Properties column:** 280px on `bg_secondary`, Linear's rows: an icon and the value, or
+    "Set priority" and the like, with the field name as a tooltip. Labels have their own
+    heading. Hiding it is saved as `properties_collapsed`.
+  - metor-gpui has no external-link or copy icon, which is why "Open on GitHub" stays text.
+- **Frame:** the root is `bg_primary`, as metor-ci's is. The sidebar has metor-ci's chevron
+  toggle: in the header row when expanded, at the foot of the rail when collapsed (`[` as
+  before). The collapse isn't animated yet; metor-ci slides it with a `Fade`.
+- **Page bars:** metor-ci's 44px bar with the title at 15px. Tabs are `common::selector`,
+  metor-ci's `Switch::choice` wrapper, fitted to its labels: the issue views, My issues'
+  Assigned/Created and the settings tabs. The settings forms' choices are sliders too, and
+  their one-option toggles are switches. metor-gpui's `Tabs` and `PageHeader` are no longer
+  used.
+- **Lists:** `Display.style` (`ListStyle::Table` by default, or `Cards`) is set by a List/Table
+  switch in the page bar and saved with the view's display options.
+  - **Table rows:** flat rows on half-strength rules; the focused row is `selection_bg`
+    across, with no accent bar.
+  - **Cards:** metor-ci's list mode. Each row is a 4px-radius card tinted with its status
+    color (fill at 10%, border at 45%); the focused card's border takes the full color.
+  - **Group headers:** plain muted text with no fill or rule.
+  - **Marking:** while any rows are marked, every row shows a check box.
+- **Shapes:**
+  - Status icons are rounded-square badges in metor-ci's `state_badge` style: backlog a
+    dashed empty square; unstarted Pause, started Play, done Check and canceled Cancel, on
+    the status color at 25%.
+  - Label swatches are small squares.
+  - Avatars are rounded squares, changed in metor-gpui (`9312c6a` on `sphw/circular-widgets`,
+    pushed and pinned).

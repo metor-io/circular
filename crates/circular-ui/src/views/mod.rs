@@ -14,11 +14,13 @@ pub mod sidebar;
 pub mod workspace_settings;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
-use metor_gpui::{DialogButton, PageHeader, StateTone, Tab, Tabs, theme};
+use metor_gpui::{DialogButton, StateTone, theme};
 
 use crate::app::{History, navigate, navigate_with};
 use crate::route::{IssuesView, MyTab, Route, SettingsTab};
+use crate::layout::{ListStyle, Scope};
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::workspace::{Status, WorkspaceState};
 
 /// A centered line of text filling the page.
@@ -87,15 +89,12 @@ pub fn page(
     match route {
         Route::Home => home(cx),
         Route::SignIn => message("Signing in…", cx),
-        Route::Setup => with_header("Set up a workspace", None, body(), cx),
-        Route::Account => with_header("Account", None, body(), cx),
+        Route::Setup => with_header("Set up a workspace", None, Vec::new(), body(), cx),
+        Route::Account => with_header("Account", None, Vec::new(), body(), cx),
         Route::Issues { ws, view, q } => {
-            let tabs = Tabs::new(
-                "issues-view",
-                IssuesView::ALL.iter().map(|v| Tab::new(v.label())).collect(),
-                IssuesView::ALL.iter().position(|v| v == view).unwrap_or(0),
-            )
-            .on_select({
+            let labels: Vec<&str> = IssuesView::ALL.iter().map(|v| v.label()).collect();
+            let chosen = IssuesView::ALL.iter().position(|v| v == view);
+            let tabs = common::selector("issues-view", &labels, chosen, {
                 let (ws, q) = (ws.clone(), q.clone());
                 move |ix, _, cx| {
                     let route = Route::Issues {
@@ -105,28 +104,26 @@ pub fn page(
                     };
                     navigate_with(route, History::Replace, cx);
                 }
-            });
-            with_header("Issues", Some(tabs.into_any_element()), body(), cx)
+            }, cx);
+            let style = style_selector(Scope::View(*view), cx);
+            with_header("Issues", Some(tabs.into_any_element()), vec![style], body(), cx)
         }
         Route::MyIssues { ws, tab } => {
-            let tabs = Tabs::new(
+            let tabs = common::selector(
                 "my-issues-tab",
-                vec![Tab::new("Assigned"), Tab::new("Created")],
-                usize::from(*tab == MyTab::Created),
-            )
-            .on_select({
-                let ws = ws.clone();
-                move |ix, _, cx| {
-                    let tab = if ix == 0 { MyTab::Assigned } else { MyTab::Created };
-                    navigate_with(Route::MyIssues { ws: ws.clone(), tab }, History::Replace, cx);
-                }
-            });
-            with_header(
-                "My issues",
-                Some(tabs.into_any_element()),
-                body(),
+                &["Assigned", "Created"],
+                Some(usize::from(*tab == MyTab::Created)),
+                {
+                    let ws = ws.clone();
+                    move |ix, _, cx| {
+                        let tab = if ix == 0 { MyTab::Assigned } else { MyTab::Created };
+                        navigate_with(Route::MyIssues { ws: ws.clone(), tab }, History::Replace, cx);
+                    }
+                },
                 cx,
-            )
+            );
+            let style = style_selector(Scope::Mine(*tab), cx);
+            with_header("My issues", Some(tabs.into_any_element()), vec![style], body(), cx)
         }
         Route::Issue { issue: path, .. } => {
             let Some(w) = workspace.map(|w| w.read(cx)) else {
@@ -144,12 +141,9 @@ pub fn page(
             )
         }
         Route::WorkspaceSettings { ws, tab } => {
-            let tabs = Tabs::new(
-                "settings-tab",
-                SettingsTab::ALL.iter().map(|t| Tab::new(t.label())).collect(),
-                SettingsTab::ALL.iter().position(|t| t == tab).unwrap_or(0),
-            )
-            .on_select({
+            let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
+            let chosen = SettingsTab::ALL.iter().position(|t| t == tab);
+            let tabs = common::selector("settings-tab", &labels, chosen, {
                 let ws = ws.clone();
                 move |ix, _, cx| {
                     let route = Route::WorkspaceSettings {
@@ -158,13 +152,8 @@ pub fn page(
                     };
                     navigate(route, cx);
                 }
-            });
-            with_header(
-                "Settings",
-                Some(tabs.into_any_element()),
-                body(),
-                cx,
-            )
+            }, cx);
+            with_header("Settings", Some(tabs.into_any_element()), Vec::new(), body(), cx)
         }
         Route::NotFound(path) => centered(cx)
             .child(format!("Nothing at {path}"))
@@ -176,18 +165,45 @@ pub fn page(
     }
 }
 
+/// A list page's List/Table switch, saved with the view's other display options.
+fn style_selector(scope: Scope, cx: &App) -> AnyElement {
+    let key = scope.key();
+    let style = Settings::get(cx).displays.get(&key).map(|d| d.style).unwrap_or_default();
+    common::selector(
+        "list-style",
+        &["List", "Table"],
+        Some(usize::from(style == ListStyle::Table)),
+        move |ix, _, cx| {
+            let style = if ix == 0 { ListStyle::Cards } else { ListStyle::Table };
+            let key = key.clone();
+            Settings::update(cx, move |s| s.displays.entry(key).or_default().style = style);
+        },
+        cx,
+    )
+    .into_any_element()
+}
+
+/// A page under metor-ci's 44px bar: the title and `tabs` on the left, `controls` on the
+/// right.
 fn with_header(
-    title: impl Into<SharedString>,
+    title: &'static str,
     tabs: Option<AnyElement>,
+    controls: Vec<AnyElement>,
     body: AnyElement,
     cx: &App,
 ) -> AnyElement {
+    let heading = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .child(title)
+        .children(tabs);
     div()
         .size_full()
         .flex()
         .flex_col()
-        .bg(theme(cx).bg_primary)
-        .child(PageHeader::new(title.into()).tabs(tabs))
+        .child(common::page_bar(heading, controls, cx))
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
 }

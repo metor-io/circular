@@ -21,13 +21,13 @@ use gpui::{
 };
 use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
 use metor_gpui::{
-    Avatar, Icon, Palette, Picker, PickerEvent, PickerItem,
+    Avatar, CONTROL_RADIUS, Icon, Palette, Picker, PickerEvent, PickerItem,
     StateTone, TextField, TextFieldHost, Theme, theme,
 };
 
 use crate::app::{History, navigate, navigate_with};
 use crate::layout::{
-    Display, GroupValue, Grouping, Inputs, Order, Prop, Row, Scope, layout, ordered_statuses,
+    Display, GroupValue, Grouping, Inputs, ListStyle, Order, Prop, Row, Scope, layout, ordered_statuses,
 };
 use crate::keys::{self, Action};
 use crate::platform;
@@ -150,10 +150,7 @@ impl IssueList {
 
     /// The display options' key: one per view.
     fn view_key(&self) -> String {
-        match self.scope {
-            Scope::View(v) => format!("issues:{}", v.as_str()),
-            Scope::Mine(t) => format!("my-issues:{}", t.as_str()),
-        }
+        self.scope.key()
     }
 
     fn display(&self, cx: &App) -> Display {
@@ -579,25 +576,29 @@ impl IssueList {
                     GroupValue::Priority(p) => Some(priority_icon(*p, &theme).into_any_element()),
                     _ => None,
                 };
+                // Plain muted text, as metor-ci heads a list's sections: no fill or rule.
                 div()
                     .id(("group", ix))
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
+                    .items_end()
+                    .gap(px(6.0))
                     .h(px(ROW_HEIGHT))
-                    .px(px(12.0))
-                    .bg(theme.bg_secondary)
-                    .border_b_1()
-                    .border_color(theme.border_primary)
+                    .px(px(16.0))
+                    .pb(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
                     .cursor_pointer()
+                    .hover(|s| s.text_color(theme.text_primary))
                     .on_click(cx.listener(move |list, _, _, cx| list.fold(key.clone(), cx)))
                     .child(
-                        if *folded { Icon::ChevronRight } else { Icon::ChevronDown }
-                            .svg(10.0, theme.text_tertiary),
+                        div().h(px(14.0)).flex().items_center().child(
+                            if *folded { Icon::ChevronRight } else { Icon::ChevronDown }
+                                .svg(10.0, theme.text_tertiary),
+                        ),
                     )
                     .children(icon)
-                    .child(div().text_color(theme.text_primary).child(label.clone()))
+                    .child(label.clone())
                     .child(div().text_color(theme.text_tertiary).child(count.to_string()))
                     .into_any_element()
             }
@@ -665,39 +666,28 @@ impl IssueList {
             .filter(|_| !display.nested)
             .and_then(|p| issue_path(replica, p))
             .map(|p| format!("↳ {}#{}", p.repo, p.number));
-        let bg = if marked {
-            theme.selection_bg
-        } else if focused {
-            Theme::dim(theme.selection_bg, 0.5)
-        } else {
-            theme.bg_primary
-        };
-        let id_click = id.clone();
-        let id_menu = id.clone();
-        div()
-            .id(("issue-row", ix))
+        let status_color = status.map_or(theme.text_tertiary, |s| option_color(&s.color));
+        // While some rows are marked, every row shows whether it is.
+        let any_marked = !self.marked.is_empty();
+        let mark = div()
+            .flex_none()
+            .size(px(14.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(if marked { theme.control_active } else { theme.border_primary })
+            .when(marked, |m| {
+                m.bg(Theme::dim(theme.control_active, 0.25))
+                    .child(Icon::Check.svg(10.0, theme.control_active))
+            });
+        let content = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .h(px(ROW_HEIGHT))
-            .pl(px(12.0 + 20.0 * f32::from(depth)))
-            .pr(px(12.0))
-            .bg(bg)
-            .border_b_1()
-            .border_color(Theme::dim(theme.border_primary, 0.5))
-            .when(focused, |r| r.border_l_2().border_color(theme.control_active))
-            .cursor_pointer()
-            .hover(|s| s.bg(Theme::dim(theme.selection_bg, 0.7)))
-            .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
-                list.click(id_click.clone(), event.modifiers(), cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |list, event: &MouseDownEvent, _, cx| {
-                    list.open_menu(id_menu.clone(), event.position, cx);
-                }),
-            )
+            .when(any_marked, |r| r.child(mark))
             .when(shows(Prop::Priority), |r| r.child(priority_icon(item.priority, &theme)))
             .when(shows(Prop::Key), |r| {
                 r.child(
@@ -791,11 +781,59 @@ impl IssueList {
                         .flex_row()
                         .w(px(60.0))
                         .justify_end()
-                        .gap(px(-4.0))
+                        .gap(px(2.0))
                         .children(avatars),
                 )
-            })
-            .into_any_element()
+            });
+        let id_click = id.clone();
+        let id_menu = id.clone();
+        let indent = 20.0 * f32::from(depth);
+        let row = div()
+            .id(("issue-row", ix))
+            .h(px(ROW_HEIGHT))
+            .cursor_pointer()
+            .on_click(cx.listener(move |list, event: &gpui::ClickEvent, _, cx| {
+                list.click(id_click.clone(), event.modifiers(), cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |list, event: &MouseDownEvent, _, cx| {
+                    list.open_menu(id_menu.clone(), event.position, cx);
+                }),
+            );
+        match display.style {
+            // metor-ci's table: flat rows on rules, the focused one lit across.
+            ListStyle::Table => row
+                .pl(px(16.0 + indent))
+                .pr(px(16.0))
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(Theme::dim(theme.border_primary, 0.5))
+                .when(focused, |r| r.bg(theme.selection_bg))
+                .when(!focused, |r| r.hover(|s| s.bg(Theme::dim(theme.selection_bg, 0.5))))
+                .child(content.flex_1().min_w_0())
+                .into_any_element(),
+            // metor-ci's list: a card per issue, tinted with its status's color, the focused
+            // one's border in the full color.
+            ListStyle::Cards => {
+                let rest = Theme::dim(status_color, 0.45);
+                row.pl(px(16.0 + indent))
+                    .pr(px(16.0))
+                    .py(px(2.0))
+                    .child(
+                        content
+                            .size_full()
+                            .px(px(10.0))
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .bg(Theme::dim(status_color, if focused { 0.16 } else { 0.10 }))
+                            .border_color(if focused { status_color } else { rest })
+                            .hover(|s| s.border_color(status_color)),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 }
 
@@ -914,8 +952,8 @@ impl Render for IssueList {
             .gap(px(8.0))
             .h(px(32.0))
             .px(px(10.0))
-            .mx(px(12.0))
-            .mt(px(8.0))
+            .mx(px(16.0))
+            .mt(px(12.0))
             .rounded(px(4.0))
             .border_1()
             .border_color(if field_focused {
@@ -1019,7 +1057,7 @@ impl Render for IssueList {
                         )),
                 )
             })
-            .child(div().mt(px(8.0)).flex_1().min_h_0().border_t_1().border_color(theme.border_primary).child(body))
+            .child(div().mt(px(8.0)).flex_1().min_h_0().child(body))
             .children(overlay)
     }
 }

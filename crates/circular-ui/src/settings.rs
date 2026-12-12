@@ -36,6 +36,8 @@ pub struct Settings {
     pub last_repo: Option<RepoId>,
     /// Show dates rather than "3h ago" (§9.1).
     pub absolute_times: bool,
+    /// The issue view's properties column is folded away.
+    pub properties_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +52,7 @@ impl Default for Settings {
             folded: BTreeMap::new(),
             last_repo: None,
             absolute_times: false,
+            properties_collapsed: false,
         }
     }
 }

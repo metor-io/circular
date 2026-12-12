@@ -83,7 +83,7 @@ impl Render for AccountPage {
         let chosen = names.iter().position(|n| n.as_ref() == settings.theme);
         let themes = choice("theme", &labels, chosen, true, cx, {
             let names = names.clone();
-            move |ix, _, _, cx| {
+            move |ix, _, cx| {
                 let name = names[ix].to_string();
                 Settings::update(cx, |s| s.theme = name);
             }
@@ -94,7 +94,7 @@ impl Render for AccountPage {
             Some(usize::from(settings.reduced_motion)),
             true,
             cx,
-            |ix, _, _, cx| Settings::update(cx, |s| s.reduced_motion = ix == 1),
+            |ix, _, cx| Settings::update(cx, |s| s.reduced_motion = ix == 1),
         );
         let times = choice(
             "times",
@@ -102,7 +102,7 @@ impl Render for AccountPage {
             Some(usize::from(settings.absolute_times)),
             true,
             cx,
-            |ix, _, _, cx| Settings::update(cx, |s| s.absolute_times = ix == 1),
+            |ix, _, cx| Settings::update(cx, |s| s.absolute_times = ix == 1),
         );
         let mut sessions = div().flex().flex_col().gap(px(4.0));
         match &self.sessions {

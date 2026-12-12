@@ -352,7 +352,7 @@ impl WorkspaceSettingsPage {
         let chosen = SCALES.iter().position(|(s, _)| *s == draft.estimate_scale);
         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
         let this = cx.entity().downgrade();
-        let scale = choice("scale", &labels, chosen, admin, cx, move |ix, _, _, cx| {
+        let scale = choice("scale", &labels, chosen, admin, cx, move |ix, _, cx| {
             let _ = this.update(cx, |page, cx| {
                 if let Some(d) = &mut page.draft {
                     d.estimate_scale = SCALES[ix].0;
@@ -363,7 +363,7 @@ impl WorkspaceSettingsPage {
         let auto_add = repos.into_iter().map(|(id, name)| {
             let on = draft.auto_add.contains(&id);
             let this = cx.entity().downgrade();
-            choice("auto-add", &[&name], on.then_some(0), admin, cx, move |_, _, _, cx| {
+            choice("auto-add", &[&name], on.then_some(0), admin, cx, move |_, _, cx| {
                 let id = id.clone();
                 let _ = this.update(cx, |page, cx| {
                     if let Some(d) = &mut page.draft
@@ -454,7 +454,7 @@ impl WorkspaceSettingsPage {
             cx,
             {
                 let this = cx.entity().downgrade();
-                move |ix, _, _, cx| {
+                move |ix, _, cx| {
                     let _ = this.update(cx, |page, cx| {
                         page.invite_role = if ix == 1 { Role::Admin } else { Role::Member };
                         cx.notify();
@@ -500,7 +500,7 @@ impl WorkspaceSettingsPage {
         let rows = draft.statuses.iter().enumerate().map(|(n, s)| {
             let chosen = CATEGORIES.iter().position(|(c, _)| *c == s.category);
             let this = cx.entity().downgrade();
-            let category = choice("category", &labels, chosen, admin, cx, move |ix, _, _, cx| {
+            let category = choice("category", &labels, chosen, admin, cx, move |ix, _, cx| {
                 let _ = this.update(cx, |page, cx| {
                     if let Some(d) = &mut page.draft {
                         d.statuses[n].category = CATEGORIES[ix].0;
@@ -512,7 +512,7 @@ impl WorkspaceSettingsPage {
             let done = s.category == StatusCategory::Done;
             let id = s.id.clone();
             let this = cx.entity().downgrade();
-            let default = choice("default-done", &["Closed issues go here"], is_default.then_some(0), admin && done, cx, move |_, _, _, cx| {
+            let default = choice("default-done", &["Closed issues go here"], is_default.then_some(0), admin && done, cx, move |_, _, cx| {
                 let id = id.clone();
                 let _ = this.update(cx, |page, cx| {
                     if let Some(d) = &mut page.draft {

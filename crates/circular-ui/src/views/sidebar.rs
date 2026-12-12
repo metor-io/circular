@@ -6,6 +6,8 @@ use metor_gpui::menu::floating;
 use metor_gpui::{Avatar, Icon, Picker, side_tab, side_tabs, theme};
 
 use crate::app::{Root, navigate};
+use crate::settings::Settings;
+use crate::views::common::collapse_toggle;
 use crate::route::{MyTab, Route, Section, SettingsTab};
 use crate::session::Session;
 use crate::workspace::WorkspaceState;
@@ -56,6 +58,22 @@ pub fn sidebar(
         .when_some(switcher, |h, picker| {
             h.child(floating("workspace-switcher-menu", None, Anchor::TopLeft, div().mt(px(34.0)).child(picker), cx))
         });
+    let toggle = || {
+        let (icon, label) = if compact {
+            (Icon::ChevronRight, "Expand sidebar ([)")
+        } else {
+            (Icon::ChevronLeft, "Collapse sidebar ([)")
+        };
+        collapse_toggle("sidebar-toggle", icon, label, cx).on_click(|_, _, cx| toggle_sidebar(cx))
+    };
+    // Expanded, the toggle sits beside the switcher; collapsed, at the foot of the rail.
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(header.flex_1().min_w_0())
+        .when(!compact, |row| row.child(toggle()));
 
     let page = |id: &'static str, label: &'static str, icon: Icon, active: bool, to: Option<Route>| {
         side_tab(id, label)
@@ -106,4 +124,12 @@ pub fn sidebar(
                 .active(section == Section::Account)
                 .on_click(|_, _, cx| navigate(Route::Account, cx)),
         )
+        .when(compact, |tabs| {
+            tabs.child(div().flex().justify_center().pt(px(6.0)).child(toggle()))
+        })
+}
+
+/// Collapses the sidebar to its rail of icons, or expands it again, and remembers the choice.
+pub fn toggle_sidebar(cx: &mut gpui::App) {
+    Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
 }

@@ -4,7 +4,11 @@
 use chrono::NaiveDate;
 use circular_types::{Priority, StatusCategory};
 use gpui::{Div, Hsla, IntoElement, Styled, div, prelude::*, px};
-use metor_gpui::{Theme, row::accent_pill};
+use std::rc::Rc;
+
+use gpui::{App, ElementId, SharedString, Stateful, Window};
+use metor_gpui::button::{icon_button, pressable};
+use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, row::accent_pill, theme};
 
 /// A Project option color, by GitHub's name, as a color.
 pub fn option_color(name: &str) -> Hsla {
@@ -28,37 +32,27 @@ pub fn hex_color(hex: &str) -> Hsla {
     gpui::rgb(n).into()
 }
 
-/// A status's icon, in Linear's shapes: a dotted ring for backlog, a ring for unstarted, a
-/// half-filled ring for started, a filled disc for done and a crossed disc for canceled.
+/// A status's badge: a rounded square tinted with the status's color, as metor-ci draws job
+/// states. Backlog is an empty dashed square; the others carry metor-ci's state icons, so
+/// unstarted reads as queued, started as running, done as passed and canceled as cancelled.
 pub fn status_icon(category: Option<StatusCategory>, color: Hsla, size: f32) -> Div {
-    let ring = div()
+    let badge = div()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded_full()
-        .border_1()
-        .border_color(color);
-    match category {
-        None | Some(StatusCategory::Backlog) => ring.border_dashed(),
-        Some(StatusCategory::Unstarted) => ring,
-        Some(StatusCategory::Started) => ring.child(div().size(px(size / 2.0)).rounded_full().bg(color)),
-        Some(StatusCategory::Done) => ring.bg(color).child(
-            div()
-                .text_size(px(size * 0.7))
-                .line_height(px(size))
-                .text_color(gpui::black())
-                .child("✓"),
-        ),
-        Some(StatusCategory::Canceled) => ring.bg(Theme::dim(color, 0.6)).child(
-            div()
-                .text_size(px(size * 0.7))
-                .line_height(px(size))
-                .text_color(gpui::black())
-                .child("×"),
-        ),
-    }
+        .rounded(px(size * 0.2));
+    let icon = match category {
+        None | Some(StatusCategory::Backlog) => {
+            return badge.border_1().border_dashed().border_color(color);
+        }
+        Some(StatusCategory::Unstarted) => Icon::Pause,
+        Some(StatusCategory::Started) => Icon::Play,
+        Some(StatusCategory::Done) => Icon::Check,
+        Some(StatusCategory::Canceled) => Icon::Cancel,
+    };
+    badge.bg(Theme::dim(color, 0.25)).child(icon.svg(size * 0.6, color))
 }
 
 /// A priority's icon: three bars filled to its level, or an exclamation mark for urgent.
@@ -106,13 +100,13 @@ pub fn priority_icon(priority: Option<Priority>, theme: &Theme) -> Div {
         .when(level > 0, |d| d.children(bars))
 }
 
-/// A label pill: a dot of the label's color and its name.
+/// A label pill: a square of the label's color and its name.
 pub fn label_pill(name: &str, color: &str, cx: &gpui::App) -> impl IntoElement + use<> {
     let color = hex_color(color);
     accent_pill(Theme::dim(color, 0.6), cx)
         .gap(px(4.0))
         .h(px(18.0))
-        .child(div().size(px(6.0)).rounded_full().bg(color))
+        .child(div().size(px(6.0)).rounded(px(1.5)).bg(color))
         .child(name.to_string())
 }
 
@@ -143,4 +137,66 @@ pub fn fill(field: &mut metor_gpui::TextField, text: &str) {
     field.set_text(text);
     field.press(text.len(), 1, false);
     field.release();
+}
+
+/// A slider between named choices, metor-ci's `selector`: the page's tabs, a list's List/Table
+/// switch and the settings' choices. `pick` gets the chosen position.
+pub fn selector(
+    id: impl Into<ElementId>,
+    labels: &[&str],
+    chosen: Option<usize>,
+    pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let labels = labels.iter().map(|l| SharedString::from(l.to_string())).collect();
+    Switch::choice(labels, chosen, CONTROL_HEIGHT - 4.0, cx)
+        .fit()
+        .on_pick(Rc::new(pick))
+        .apply(div().id(id), &theme(cx))
+}
+
+/// A 22px icon button with a tooltip, as metor-ci's headers draw them. The caller adds the
+/// click.
+pub fn icon_action(id: impl Into<ElementId>, icon: Icon, tooltip: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let theme = theme(cx);
+    pressable(
+        icon_button(id, icon, theme.text_secondary, gpui::transparent_black(), tooltip, CONTROL_HEIGHT - 6.0),
+        &theme,
+    )
+}
+
+/// The chevron that collapses or expands a column, metor-ci's `collapse_toggle`. The caller
+/// adds the click.
+pub fn collapse_toggle(id: impl Into<ElementId>, icon: Icon, label: &'static str, cx: &App) -> Stateful<Div> {
+    let theme = theme(cx);
+    let hover = theme.bg_primary;
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(CONTROL_HEIGHT - 6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(CONTROL_RADIUS))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .tooltip(move |_, cx| TooltipText::build(label.into(), cx))
+        .child(icon.svg(12.0, theme.text_secondary))
+}
+
+/// A page's top bar, metor-ci's list header: 44px, the title, then `controls` on the right.
+pub fn page_bar(title: impl IntoElement, controls: Vec<gpui::AnyElement>, cx: &App) -> Div {
+    let theme = theme(cx);
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(44.0))
+        .px(px(16.0))
+        .border_b_1()
+        .border_color(theme.border_primary)
+        .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(15.0)).text_color(theme.text_primary).child(title))
+        .children(controls)
 }

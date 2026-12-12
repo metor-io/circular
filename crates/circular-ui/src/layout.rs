@@ -145,6 +145,19 @@ pub struct Display {
     pub show_closed: bool,
     /// Properties the rows leave out.
     pub hidden: BTreeSet<Prop>,
+    /// Cards or table rows, picked with the page's List/Table switch.
+    pub style: ListStyle,
+}
+
+/// How a list draws its rows, metor-ci's two list modes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ListStyle {
+    /// Each issue a bordered card tinted with its status color.
+    Cards,
+    /// Flat rows with dividers, the focused one highlighted across.
+    #[default]
+    Table,
 }
 
 impl Default for Display {
@@ -155,6 +168,7 @@ impl Default for Display {
             nested: false,
             show_closed: false,
             hidden: BTreeSet::new(),
+            style: ListStyle::Table,
         }
     }
 }
@@ -170,6 +184,16 @@ impl Display {
 pub enum Scope {
     View(IssuesView),
     Mine(MyTab),
+}
+
+impl Scope {
+    /// The key a list's display options and folded groups are saved under: one per view.
+    pub fn key(self) -> String {
+        match self {
+            Self::View(v) => format!("issues:{}", v.as_str()),
+            Self::Mine(t) => format!("my-issues:{}", t.as_str()),
+        }
+    }
 }
 
 /// One line of the list.

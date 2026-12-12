@@ -199,7 +199,7 @@ impl SetupPage {
             .map(|(n, s)| {
                 let chosen = CATEGORIES.iter().position(|(c, _)| *c == s.category);
                 let this = cx.entity().downgrade();
-                let category = choice("setup-category", &labels, chosen, true, cx, move |ix, _, _, cx| {
+                let category = choice("setup-category", &labels, chosen, true, cx, move |ix, _, cx| {
                     let _ = this.update(cx, |page, cx| {
                         page.statuses[n].category = CATEGORIES[ix].0;
                         cx.notify();
@@ -209,7 +209,7 @@ impl SetupPage {
                 let is_default = self.default_done.as_ref() == Some(&s.id);
                 let id = s.id.clone();
                 let this = cx.entity().downgrade();
-                let default = choice("setup-default", &["Closed issues go here"], is_default.then_some(0), done, cx, move |_, _, _, cx| {
+                let default = choice("setup-default", &["Closed issues go here"], is_default.then_some(0), done, cx, move |_, _, cx| {
                     let id = id.clone();
                     let _ = this.update(cx, |page, cx| {
                         page.default_done = Some(id);

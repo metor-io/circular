@@ -1,4 +1,6 @@
-//! One issue, shown as the peek over the list or as the issue page (plan 07 §6, D22).
+//! One issue, shown as the peek popup over the list or as the issue page (plan 07 §6, D22,
+//! D101). Both lay it out as Linear does: the title, description, sub-issues, relations and
+//! activity in a main column, and the properties in a column on the right that folds away.
 //!
 //! Both layouts are this view. It reads the description and field history when it opens,
 //! and drops the description again when it closes, since a snapshot holds only issue heads.
@@ -16,13 +18,15 @@ use gpui::{
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Icon, Markdown, Palette, Picker, PickerEvent, PickerItem, StateTone, TextField, TextFieldHost,
-    Theme, Toasts, primary_modifier, theme,
+    Avatar, CONTROL_RADIUS, Icon, Markdown, Palette, Picker, PickerEvent, PickerItem, StateTone,
+    TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
 use crate::keys::{self, Action};
 use crate::platform;
-use crate::views::common::{fill, option_color, status_icon};
+use crate::route::{IssuePath, Route};
+use crate::settings::Settings;
+use crate::views::common::{fill, icon_action, label_pill, option_color, priority_icon, status_icon};
 use crate::views::fields::{Field, FieldOverlay, Values, open_for_issues, value_text};
 use crate::views::list::{issue_path, issue_route};
 use crate::workspace::WorkspaceState;
@@ -30,7 +34,7 @@ use crate::workspace::WorkspaceState;
 /// Where the view is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// A panel over the right of the list.
+    /// A popup over the list (D101).
     Peek,
     /// The issue page.
     Page,
@@ -447,90 +451,155 @@ impl IssueView {
         cx.notify();
     }
 
+    /// The bar over the view: where the issue is, then its actions as icons. The page names
+    /// its place under Issues; the peek names the issue and can grow into the page or close.
     fn render_header(
         &self,
-        path: Option<String>,
+        path: Option<IssuePath>,
+        title: String,
         github: Option<String>,
         link: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = theme(cx);
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .px(px(8.0))
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .rounded(px(4.0))
-                .text_size(px(12.0))
+        let collapsed = Settings::get(cx).properties_collapsed;
+        let key = path.as_ref().map(|p| format!("{}#{}", p.repo, p.number));
+        let place = match self.mode {
+            Mode::Page => {
+                let slug = self.slug.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("crumb-issues")
+                            .flex_none()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.text_primary))
+                            .on_click(move |_, _, cx| crate::app::navigate(Route::issues(slug.clone()), cx))
+                            .child("Issues"),
+                    )
+                    .child(div().flex_none().text_color(theme.text_tertiary).child("›"))
+                    .child(div().flex_none().text_color(theme.text_primary).children(key))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(theme.text_secondary)
+                            .child(title),
+                    )
+            }
+            Mode::Peek => div()
                 .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.selection_bg).text_color(theme.text_primary))
-                .child(label)
+                .children(path.map(|p| format!("{}/{}#{}", p.owner, p.repo, p.number))),
         };
         div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .h(px(40.0))
+            .h(px(44.0))
             .px(px(16.0))
             .border_b_1()
             .border_color(theme.border_primary)
-            .child(div().flex_1().text_color(theme.text_tertiary).children(path))
-            .child(button("open-github", "Open on GitHub").on_click(move |_, _, _| {
-                if let Some(url) = &github {
-                    platform::open_tab(url);
-                }
-            }))
-            .child(button("copy-link", "Copy link").on_click(move |_, _, cx| {
+            .child(place.flex_1().min_w_0().text_size(px(13.0)))
+            .child(
+                div()
+                    .id("open-github")
+                    .flex_none()
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.selection_bg).text_color(theme.text_primary))
+                    .on_click(move |_, _, _| {
+                        if let Some(url) = &github {
+                            platform::open_tab(url);
+                        }
+                    })
+                    .child("GitHub"),
+            )
+            .child(icon_action("copy-link", Icon::Link, "Copy link", cx).on_click(move |_, _, cx| {
                 if let Some(link) = &link {
                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                     Toasts::push(StateTone::Success, "Copied the link", cx);
                 }
             }))
+            .child(
+                icon_action(
+                    "toggle-properties",
+                    Icon::RightSideBar,
+                    if collapsed { "Show properties" } else { "Hide properties" },
+                    cx,
+                )
+                .on_click(|_, _, cx| Settings::update(cx, |s| s.properties_collapsed = !s.properties_collapsed)),
+            )
             .when(self.mode == Mode::Peek, |row| {
                 row.child(
-                    button("expand", "Expand")
+                    icon_action("expand", Icon::Maximize, "Open as a page (Enter)", cx)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(IssueEvent::Expand))),
                 )
                 .child(
-                    div()
-                        .id("close-peek")
-                        .size(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.selection_bg))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(IssueEvent::Close)))
-                        .child(Icon::Close.svg(12.0, theme.text_secondary)),
+                    icon_action("close-peek", Icon::Close, "Close (Esc)", cx)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(IssueEvent::Close))),
                 )
             })
     }
 
+    /// The properties column, as Linear lays it out: each property its icon and value, or what
+    /// setting it would do, and the labels as pills under their own heading.
     fn render_properties(&self, values: &Values, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
-        let texts: Vec<Option<String>> = {
-            let replica = &self.workspace.read(cx).replica;
-            Field::ALL.iter().map(|f| value_text(*f, values, replica)).collect()
-        };
-        let rows = Field::ALL.into_iter().zip(texts).enumerate().map(|(ix, (field, value))| {
+        let w = self.workspace.read(cx);
+        let replica = &w.replica;
+        let ws = replica.workspace.as_ref().map(|w| &w.spec);
+        let status = values
+            .status
+            .as_ref()
+            .and_then(|s| ws?.status(s))
+            .map(|s| (s.category, option_color(&s.color)));
+        let assignees: Vec<(String, String)> = values
+            .assignees
+            .iter()
+            .filter_map(|u| replica.users.get(u))
+            .map(|u| (u.spec.login.clone(), u.spec.avatar_url.clone()))
+            .collect();
+        let labels: Vec<AnyElement> = values
+            .labels
+            .iter()
+            .filter_map(|l| replica.labels.get(l))
+            .map(|l| label_pill(&l.spec.name, &l.spec.color, cx).into_any_element())
+            .collect();
+        let texts: Vec<(Field, Option<String>)> =
+            Field::ALL.iter().map(|f| (*f, value_text(*f, values, replica))).collect();
+        let icon_box = || div().flex_none().w(px(16.0)).flex().items_center().justify_center();
+        let row = |field: Field, lead: AnyElement, text: Option<String>, cx: &mut Context<Self>| {
+            let set = text.is_some();
             div()
-                .id(("property", ix))
+                .id(SharedString::from(format!("property-{}", field.label())))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .h(px(28.0))
-                .px(px(6.0))
-                .rounded(px(4.0))
+                .gap(px(10.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(CONTROL_RADIUS))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.selection_bg))
+                .tooltip(move |_, cx| TooltipText::build(field.label().into(), cx))
                 .on_click(cx.listener(move |view, _, window, cx| view.open(field, window, cx)))
-                .child(div().w(px(90.0)).flex_none().text_color(theme.text_tertiary).child(field.label()))
+                .child(lead)
                 .child(
                     div()
                         .flex_1()
@@ -538,11 +607,53 @@ impl IssueView {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(if value.is_some() { theme.text_primary } else { theme.text_tertiary })
-                        .child(value.unwrap_or_else(|| "—".into())),
+                        .text_color(if set { theme.text_primary } else { theme.text_tertiary })
+                        .child(text.unwrap_or_else(|| unset(field).to_string())),
                 )
-        });
-        div().flex().flex_col().text_size(px(12.0)).children(rows).into_any_element()
+        };
+        let mut properties = div().flex().flex_col().child(heading("Properties", &theme));
+        for (field, text) in texts {
+            let lead = match field {
+                Field::Labels => continue,
+                Field::Status => status_icon(
+                    status.map(|(c, _)| c),
+                    status.map_or(theme.text_tertiary, |(_, color)| color),
+                    14.0,
+                )
+                .into_any_element(),
+                Field::Priority => priority_icon(values.priority, &theme).into_any_element(),
+                Field::Assignees => match assignees.first() {
+                    Some((login, url)) => Avatar::new(login.clone()).url(url.clone()).size(16.0).into_any_element(),
+                    None => Icon::Entity.svg(13.0, theme.text_tertiary).into_any_element(),
+                },
+                Field::Estimate => Icon::Gauge.svg(13.0, theme.text_tertiary).into_any_element(),
+                Field::Cycle => Icon::Loop.svg(13.0, theme.text_tertiary).into_any_element(),
+                Field::Start => Icon::JumpToStart.svg(13.0, theme.text_tertiary).into_any_element(),
+                Field::Target => Icon::JumpToEnd.svg(13.0, theme.text_tertiary).into_any_element(),
+            };
+            properties = properties.child(row(field, icon_box().child(lead).into_any_element(), text, cx));
+        }
+        let labels = div()
+            .flex()
+            .flex_col()
+            .mt(px(16.0))
+            .child(heading("Labels", &theme))
+            .when(!labels.is_empty(), |col| {
+                col.child(div().flex().flex_row().flex_wrap().gap(px(4.0)).px(px(8.0)).pb(px(4.0)).children(labels))
+            })
+            .child(row(
+                Field::Labels,
+                icon_box().child(Icon::Label.svg(13.0, theme.text_tertiary)).into_any_element(),
+                None,
+                cx,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .text_size(px(12.0))
+            .child(properties)
+            .child(labels)
+            .into_any_element()
     }
 
     fn render_description(&self, prose: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
@@ -598,9 +709,10 @@ impl IssueView {
             Some(p) if p.trim().is_empty() => div()
                 .id("empty-description")
                 .text_color(theme.text_tertiary)
+                .text_size(px(14.0))
                 .cursor_pointer()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
-                .child("Add a description…")
+                .child("Add description…")
                 .into_any_element(),
             Some(p) => Markdown::parse(p).render(format!("description-{}", self.issue), cx).into_any_element(),
         };
@@ -626,8 +738,8 @@ impl IssueView {
 
     fn section(title: &str, theme: &Theme) -> gpui::Div {
         div()
-            .mt(px(20.0))
-            .mb(px(6.0))
+            .mt(px(8.0))
+            .mb(px(4.0))
             .text_size(px(12.0))
             .text_color(theme.text_secondary)
             .child(title.to_string())
@@ -704,18 +816,8 @@ impl IssueView {
             let predecessors: Vec<Predecessor> = v.issue.meta.meta().map(|m| m.predecessors).unwrap_or_default();
             (v.issue.blocked_by, blocking, predecessors)
         };
-        let mut col = div().flex().flex_col();
-        col = col.child(
-            Self::section("Relations", &theme).flex().flex_row().gap(px(8.0)).child(
-                div()
-                    .id("add-blocker")
-                    .text_color(theme.text_tertiary)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.text_primary))
-                    .on_click(cx.listener(|view, _, window, cx| view.add_blocker(window, cx)))
-                    .child("+ Blocked by"),
-            ),
-        );
+        let any = !(blocked_by.is_empty() && blocking.is_empty() && predecessors.is_empty());
+        let mut col = div().flex().flex_col().when(any, |col| col.child(Self::section("Relations", &theme)));
         for (ix, b) in blocked_by.iter().enumerate() {
             let remove = IssuePatch {
                 blocked_by: Some(SetEdit::Change {
@@ -773,9 +875,10 @@ impl IssueView {
                     ),
             );
         }
-        if blocked_by.is_empty() && blocking.is_empty() && predecessors.is_empty() {
-            col = col.child(div().text_size(px(12.0)).text_color(theme.text_tertiary).child("None."));
-        }
+        col = col.child(
+            add_button("add-blocker", "Add blocked by", &theme)
+                .on_click(cx.listener(|view, _, window, cx| view.add_blocker(window, cx))),
+        );
         col.into_any_element()
     }
 
@@ -795,12 +898,12 @@ impl IssueView {
                 .count();
             (subs, done)
         };
-        let title = if subs.is_empty() {
-            "Sub-issues".to_string()
-        } else {
-            format!("Sub-issues  {done}/{}", subs.len())
-        };
-        let mut col = div().flex().flex_col().child(Self::section(&title, &theme));
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .when(!subs.is_empty(), |col| {
+                col.child(Self::section(&format!("Sub-issues  {done}/{}", subs.len()), &theme))
+            });
         for (n, s) in subs.iter().enumerate() {
             col = col.child(self.issue_line(n, s, None, cx));
         }
@@ -821,18 +924,8 @@ impl IssueView {
             );
         } else {
             col = col.child(
-                div()
-                    .id("add-sub-issue")
-                    .h(px(28.0))
-                    .px(px(6.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_tertiary)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.text_primary))
-                    .on_click(cx.listener(|view, _, window, cx| view.add_sub_issue(window, cx)))
-                    .child("+ Add sub-issue"),
+                add_button("add-sub-issue", "Add sub-issues", &theme)
+                    .on_click(cx.listener(|view, _, window, cx| view.add_sub_issue(window, cx))),
             );
         }
         col.into_any_element()
@@ -841,16 +934,18 @@ impl IssueView {
     fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let replica = &self.workspace.read(cx).replica;
-        let mut col = div().flex().flex_col().gap(px(4.0)).child(Self::section("Activity", &theme));
+        let mut col = div().flex().flex_col().gap(px(6.0)).child(
+            div().mt(px(8.0)).mb(px(4.0)).text_size(px(14.0)).text_color(theme.text_primary).child("Activity"),
+        );
         if let Some(e) = &self.history_error {
             col = col.child(div().text_size(px(12.0)).text_color(theme.state_color(StateTone::Failure)).child(format!("Couldn't read the history: {e}")));
         }
         for e in self.history.iter().filter(|e| e.field != "position") {
-            let who = e
-                .actor
-                .as_ref()
-                .and_then(|u| replica.users.get(u))
-                .map_or("GitHub".to_string(), |u| u.spec.login.clone());
+            let actor = e.actor.as_ref().and_then(|u| replica.users.get(u));
+            let who = actor.map_or("GitHub".to_string(), |u| u.spec.login.clone());
+            let avatar = Avatar::new(who.clone())
+                .when_some(actor, |a, u| a.url(u.spec.avatar_url.clone()))
+                .size(16.0);
             let what = describe(e, replica);
             let source = match e.source {
                 FieldSource::Circular => "in Circular",
@@ -860,8 +955,10 @@ impl IssueView {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(6.0))
+                    .items_center()
+                    .gap(px(8.0))
                     .text_size(px(12.0))
+                    .child(avatar)
                     .child(div().text_color(theme.text_primary).child(who))
                     .child(div().flex_1().min_w_0().text_color(theme.text_secondary).child(what))
                     .child(
@@ -941,7 +1038,6 @@ impl Render for IssueView {
         };
         let values = Values::of(&w.replica, &w.pending, &self.issue).unwrap_or_default();
         let path = issue_path(&w.replica, &self.issue);
-        let key = path.as_ref().map(|p| format!("{}/{}#{}", p.owner, p.repo, p.number));
         let github = path
             .as_ref()
             .map(|p| format!("https://github.com/{}/{}/issues/{}", p.owner, p.repo, p.number));
@@ -955,37 +1051,36 @@ impl Render for IssueView {
                 .id("title-editor")
                 .px(px(6.0))
                 .py(px(4.0))
-                .rounded(px(4.0))
+                .rounded(px(CONTROL_RADIUS))
                 .border_1()
                 .border_color(theme.control_active)
-                .text_size(px(20.0))
+                .text_size(px(22.0))
                 .track_focus(&self.edit_focus)
                 .on_key_down(cx.listener(Self::on_edit_key))
                 .child(field.input_element(&self.edit_focus, cx.entity().downgrade()))
                 .into_any_element(),
             _ => div()
                 .id("title")
-                .text_size(px(20.0))
+                .text_size(px(22.0))
                 .text_color(theme.text_primary)
                 .cursor_text()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_title(window, cx)))
-                .child(SharedString::from(issue_title))
+                .child(SharedString::from(issue_title.clone()))
                 .into_any_element(),
         };
-        let properties = self.render_properties(&values, cx);
         let description = self.render_description(prose.as_deref(), cx);
         let sub_issues = self.render_sub_issues(cx);
         let relations = self.render_relations(cx);
         let activity = self.render_activity(cx);
-        let main = div()
-            .id("issue-main")
-            .flex_1()
-            .min_w_0()
-            .overflow_y_scroll()
-            .p(px(20.0))
+        let collapsed = Settings::get(cx).properties_collapsed;
+        let content = div()
+            .w_full()
+            .max_w(px(760.0))
+            .px(px(if self.mode == Mode::Page { 48.0 } else { 32.0 }))
+            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(12.0))
             .child(title)
             .when(closed, |col| {
                 col.child(div().text_size(px(12.0)).text_color(theme.text_tertiary).child("Closed"))
@@ -998,31 +1093,34 @@ impl Render for IssueView {
                         .child("This issue's Circular metadata block doesn't parse. Fix it on GitHub, or edit a relation here to replace it."),
                 )
             })
-            .when(self.mode == Mode::Peek, |col| col.child(properties).child(div().h(px(12.0))))
             .child(description)
             .child(sub_issues)
             .child(relations)
+            .child(div().mt(px(12.0)).border_t_1().border_color(theme.border_primary))
             .child(activity);
-        let body = if self.mode == Mode::Page {
-            let properties = self.render_properties(&values, cx);
+        let main = div()
+            .id("issue-main")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(content);
+        let properties = (!collapsed).then(|| {
             div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_row()
-                .child(main)
-                .child(
-                    div()
-                        .w(px(260.0))
-                        .flex_none()
-                        .border_l_1()
-                        .border_color(theme.border_primary)
-                        .p(px(12.0))
-                        .child(properties),
-                )
-        } else {
-            div().flex_1().min_h_0().flex().flex_col().child(main)
-        };
+                .id("issue-properties")
+                .w(px(280.0))
+                .flex_none()
+                .h_full()
+                .overflow_y_scroll()
+                .border_l_1()
+                .border_color(theme.border_primary)
+                .bg(theme.bg_secondary)
+                .p(px(12.0))
+                .child(self.render_properties(&values, cx))
+        });
         let overlay = match &self.overlay {
             Some(Overlay::Field(o)) => Some(o.render(cx)),
             Some(Overlay::Relation(p)) => Some(Palette::new(p.clone()).into_any_element()),
@@ -1033,10 +1131,64 @@ impl Render for IssueView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
-            .child(self.render_header(key, github, link, cx))
-            .child(body)
+            .child(self.render_header(path, issue_title, github, link, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(main)
+                    .children(properties),
+            )
             .children(overlay)
             .into_any_element()
     }
+}
+
+/// What a property's row says while it is unset.
+fn unset(field: Field) -> &'static str {
+    match field {
+        Field::Status => "Set status",
+        Field::Priority => "Set priority",
+        Field::Assignees => "Assign",
+        Field::Labels => "Add label",
+        Field::Estimate => "Set estimate",
+        Field::Cycle => "Add to cycle",
+        Field::Start => "Set start date",
+        Field::Target => "Set target date",
+    }
+}
+
+/// A muted heading over a group of rows, as metor-ci heads its side lists.
+fn heading(text: &'static str, theme: &Theme) -> gpui::Div {
+    div()
+        .h(px(24.0))
+        .px(px(8.0))
+        .flex()
+        .items_end()
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .text_color(theme.text_tertiary)
+        .child(text)
+}
+
+/// A quiet "+ label" row that adds something, as Linear's "Add sub-issues". The caller adds
+/// the click.
+fn add_button(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.text_primary;
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .px(px(4.0))
+        .text_size(px(12.0))
+        .text_color(theme.text_tertiary)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover))
+        .child(Icon::Add.svg(11.0, theme.text_tertiary))
+        .child(label)
 }

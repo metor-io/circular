@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
     KeyDownEvent, MouseButton, MouseMoveEvent, Render, Subscription, Task, WeakEntity, Window,
-    div, prelude::*, px,
+    div, prelude::*, px, relative,
 };
 use metor_gpui::chord::{ChordNode, Transient};
 use metor_gpui::{
@@ -29,8 +29,10 @@ use crate::views::issue::{IssueEvent, IssueView, Mode};
 use crate::views::list::{IssueList, ListEvent, find_issue, scope_of};
 use crate::workspace::WorkspaceState;
 
-/// The peek's width (§6).
-const PEEK_WIDTH: f32 = 560.0;
+/// The peek popup's widest (D101).
+const PEEK_WIDTH: f32 = 960.0;
+/// The peek popup's share of the window's height.
+const PEEK_HEIGHT: f32 = 0.86;
 
 /// How a navigation changes the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,9 +575,7 @@ impl Root {
                 Action::Palette => self.open_palette(window, cx),
                 Action::Create if self.workspace.is_some() => self.open_create(window, cx),
                 Action::GoTo => self.open_chord(window, cx),
-                Action::ToggleSidebar => {
-                    Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
-                }
+                Action::ToggleSidebar => views::sidebar::toggle_sidebar(cx),
                 Action::Shortcuts => {
                     self.sheet = true;
                     cx.notify();
@@ -821,7 +821,7 @@ impl Render for Root {
             .flex()
             .flex_row()
             .font_family(font_family(cx))
-            .bg(theme.bg_secondary)
+            .bg(theme.bg_primary)
             .text_color(theme.text_secondary)
             .text_size(px(12.0));
         let session = Session::get(cx);
@@ -921,28 +921,52 @@ impl Render for Root {
                         .relative()
                         .flex_1()
                         .min_h_0()
-                        .child(self.page(cx))
-                        .when_some(self.peek.clone(), |page, peek| {
-                            page.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .w(px(PEEK_WIDTH))
-                                    .max_w_full()
-                                    .border_l_1()
-                                    .border_color(theme.border_primary)
-                                    .shadow_lg()
-                                    .child(peek),
-                            )
-                        }),
+                        .child(self.page(cx)),
                 ),
         )
+        .when_some(self.peek.clone(), |root, peek| root.child(peek_popup(peek, cx)))
         .children(self.create.clone())
         .children(self.palette.clone().map(Palette::new))
         .children(self.chord.clone())
         .when(self.sheet, |root| root.child(views::shortcuts(cx)))
         .children(Toasts::render(window, cx))
     }
+}
+
+/// The peek as a popup (D101): centered over a scrim, which closes it on a click, in metor-ci's
+/// dialog surface.
+fn peek_popup(peek: Entity<IssueView>, cx: &mut Context<Root>) -> impl IntoElement + use<> {
+    let theme = theme(cx);
+    div()
+        .id("peek-scrim")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .bg(theme.scrim())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|root, _, _, cx| {
+                root.peek = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .id("peek")
+                .w(px(PEEK_WIDTH))
+                .max_w_full()
+                .h(relative(PEEK_HEIGHT))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border_primary)
+                .bg(theme.surface_bg())
+                .shadow_lg()
+                // Clicks inside stay inside.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(peek),
+        )
 }

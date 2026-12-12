@@ -182,6 +182,8 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D98 | New widgets | **Generic widgets go into metor-gpui** on a coordinated branch (`sphw/circular-widgets`), pinned by rev, as D21 does for the Gantt: the palette, picker, date picker, avatar, toast and tabs. One copy serves Circular, metor-ci and metor-panel. |
 | D99 | URLs | **Workspace slugs.** A workspace has a unique, renameable URL slug and keeps its former slugs so old links redirect. Paths are `/{slug}/issues`, `/{slug}/issue/{owner}/{repo}/{n}` and so on. API paths keep workspace ids. |
 | D100 | Targets | **Plan 07 is web only.** The native desktop app (D2) is deferred to a later plan; `circular-ui` stays platform-neutral so it needs only a new entry crate. |
+| D101 | Peek | **A popup, not a side panel** (replaces D22's panel). Space or a click opens the issue centered over a scrim, at most 960px wide and 86% of the window tall, with the same layout as the issue page. Enter or its expand icon goes to the page; Esc, its close icon or a click on the scrim closes it. J/K still page through the list behind it. |
+| D102 | Look | **Follow metor-ci** (and through it metor-panel): tabs are `Switch::choice` sliders; sidebars collapse (the nav sidebar to its icon rail, the issue view's properties column away); shapes are rounded rectangles, never circles (status badges, avatars, label swatches); list pages offer metor-ci's two styles behind a List/Table switch saved per view, with plain-text group headers; backgrounds follow metor-ci's layering. The issue page is laid out like Linear's: a main column and a properties column. |
 
 ## Plan index and ordering (D51)
 

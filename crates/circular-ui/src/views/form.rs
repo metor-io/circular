@@ -1,11 +1,13 @@
-//! Pieces of the settings and setup forms: labelled rows, buttons, segmented choices, and
+//! Pieces of the settings and setup forms: labelled rows, buttons, sliders, and
 //! [`Form`], a page's text fields with one focus between them.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, FocusHandle, IntoElement, KeyDownEvent,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, IntoElement, KeyDownEvent,
     SharedString, Stateful, Window, div, prelude::*, px,
 };
-use metor_gpui::{TextField, TextFieldHost, theme};
+use metor_gpui::{CONTROL_HEIGHT, Switch, TextField, TextFieldHost, theme};
+
+use crate::views::common;
 
 /// A page's text fields. One has the keys at a time: the one last clicked.
 pub struct Form {
@@ -150,36 +152,40 @@ pub fn button(
         .child(label.into())
 }
 
-/// One choice of several, as a row of pills with the chosen one lit.
+/// One choice of several, as metor-ci's slider. A single label is a toggle instead: a switch,
+/// on when `chosen` is `Some(0)`, with the label beside it. Disabled, it's dimmed and inert.
 pub fn choice(
     id: &'static str,
     labels: &[&str],
     chosen: Option<usize>,
     enabled: bool,
     cx: &App,
-    on_pick: impl Fn(usize, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let theme = theme(cx);
-    let pills = labels.iter().enumerate().map(|(ix, label)| {
-        let on = chosen == Some(ix);
-        let pick = on_pick.clone();
-        div()
-            .id((id, ix))
-            .h(px(24.0))
-            .px(px(10.0))
+    if let [label] = labels {
+        let switch = Switch::new(chosen == Some(0), CONTROL_HEIGHT - 12.0, cx).apply(div(), &theme);
+        return div()
+            .id(id)
             .flex()
+            .flex_row()
             .items_center()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(if on { theme.control_active } else { theme.border_primary })
-            .bg(if on { theme.selection_bg } else { theme.bg_primary })
-            .text_size(px(11.0))
-            .text_color(if on { theme.text_primary } else { theme.text_secondary })
-            .when(enabled, |p| {
-                p.cursor_pointer()
-                    .on_click(move |event, window, cx| pick(ix, event, window, cx))
+            .gap(px(8.0))
+            .h(px(24.0))
+            .when(enabled, |row| {
+                row.cursor_pointer().on_click(move |_, window, cx| on_pick(0, window, cx))
             })
-            .child(label.to_string())
-    });
-    div().flex().flex_row().flex_wrap().gap(px(4.0)).children(pills).into_any_element()
+            .when(!enabled, |row| row.opacity(0.5))
+            .child(switch)
+            .child(div().text_color(theme.text_primary).child(label.to_string()))
+            .into_any_element();
+    }
+    let pick = move |ix, window: &mut Window, cx: &mut App| {
+        if enabled {
+            on_pick(ix, window, cx);
+        }
+    };
+    common::selector(id, labels, chosen, pick, cx)
+        .when(!enabled, |s| s.opacity(0.5))
+        .into_any_element()
 }
