@@ -337,6 +337,13 @@ fn workspace_and_member() {
             }],
             estimate_scale: EstimateScale::TShirt,
             auto_add_repos: vec![node("R_kgDOrepo")],
+            access: Access {
+                members_team: Some(TeamRef {
+                    id: node("T_kwDOteam"),
+                    slug: "eng".into(),
+                }),
+                admins_team: None,
+            },
         },
         envelope(
             ws_id.as_str(),
@@ -357,6 +364,7 @@ fn workspace_and_member() {
                                 "duration_days": 14}],
                 "estimate_scale": "t_shirt",
                 "auto_add_repos": ["R_kgDOrepo"],
+                "access": {"members_team": {"id": "T_kwDOteam", "slug": "eng"}},
             }),
         ),
     );
@@ -366,17 +374,22 @@ fn workspace_and_member() {
             workspace: ws(),
             user: node("U_kgDOme"),
             role: Role::Admin,
+            sources: MemberSources {
+                admins_team: true,
+                invited: Some(Role::Member),
+                ..MemberSources::default()
+            },
         },
         envelope(
             "mem_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
             json!({"workspace": "ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D", "user": "U_kgDOme",
-                   "role": "admin"}),
+                   "role": "admin", "sources": {"admins_team": true, "invited": "member"}}),
         ),
     );
 }
 
 #[test]
-fn placeholders_are_scoped_correctly() {
+fn placeholders_and_private_kinds() {
     golden(
         "view_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
         View { workspace: ws() },
@@ -387,8 +400,35 @@ fn placeholders_are_scoped_correctly() {
     );
     golden(
         "ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
-        Session {},
-        envelope("ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D", json!({})),
+        Session {
+            user: node("U_kgDOme"),
+            login: "sphw".into(),
+            client: ClientKind::Native,
+            signed_in_at: "2026-12-12T10:00:00Z".parse().unwrap(),
+            last_seen_at: "2026-12-12T11:00:00Z".parse().unwrap(),
+            expires_at: "2027-01-11T11:00:00Z".parse().unwrap(),
+        },
+        envelope(
+            "ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"user": "U_kgDOme", "login": "sphw", "client": "native",
+                   "signed_in_at": "2026-12-12T10:00:00Z", "last_seen_at": "2026-12-12T11:00:00Z",
+                   "expires_at": "2027-01-11T11:00:00Z"}),
+        ),
+    );
+    golden(
+        "tok_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        UserToken {
+            user: node("U_kgDOme"),
+            access: Sealed::new("k1:AAAA"),
+            access_expires_at: Some("2026-12-12T18:00:00Z".parse().unwrap()),
+            refresh: Some(Sealed::new("k1:BBBB")),
+            refresh_expires_at: None,
+        },
+        envelope(
+            "tok_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"user": "U_kgDOme", "access": "k1:AAAA",
+                   "access_expires_at": "2026-12-12T18:00:00Z", "refresh": "k1:BBBB"}),
+        ),
     );
 }
 

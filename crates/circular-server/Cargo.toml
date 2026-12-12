@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 circular-types.workspace = true
 circular-github.workspace = true
+circular-auth.workspace = true
+sha2.workspace = true
 http.workspace = true
 serde.workspace = true
 tokio-util.workspace = true

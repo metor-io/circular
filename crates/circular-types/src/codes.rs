@@ -88,6 +88,19 @@ codes! {
     EmptyNodeId = 1012, "empty_node_id", 422, "GitHub node ids are non-empty strings";
     MetaUnterminatedBlock = 1013, "meta_unterminated_block", 422, "the metadata block has no closing `-->` line, which hides the rest of the body on GitHub";
     // 2000–2999: auth (plan 03)
+    Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
+    TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
+    Forbidden = 2003, "forbidden", 403, "your role doesn't allow this here; ask a workspace or server admin";
+    SessionEnded = 2004, "session_ended", 401, "the session was signed out, revoked or expired; sign in again";
+    SigninFailed = 2005, "signin_failed", 502, "GitHub couldn't complete the sign-in; try again, and check the App's client id and secret if it persists";
+    SigninNotMember = 2006, "signin_not_member", 403, "you aren't in a workspace team, invited, or a server admin; ask an admin to add you";
+    SigninExpired = 2007, "signin_expired", 400, "this sign-in expired or was already used; start again";
+    ReturnToInvalid = 2008, "return_to_invalid", 400, "return_to must be a path on this server or http://127.0.0.1:<port>/…";
+    UserTokenMissing = 2009, "user_token_missing", 401, "Circular has no working GitHub token for you; sign in again to write to GitHub";
+    KeyFileInvalid = 2010, "key_file_invalid", -, "check the key file path and that it holds a key `circular auth init` wrote";
+    KeyExists = 2011, "key_exists", -, "a key file is already there; pass --force to replace it, which ends every session or makes stored tokens unreadable";
+    SealFailed = 2012, "seal_failed", 500, "a stored GitHub token couldn't be decrypted; the data key may have changed, so the user must sign in again";
+    MintFailed = 2013, "mint_failed", 500, "internal: the server couldn't build a session token";
     // 3000–3999: server and database
     DbWrongObjectType = 3001, "db_wrong_object_type", 500, "internal: row type mismatch";
     DbCorruptPayload = 3002, "db_corrupt_payload", 500, "internal: stored payload failed to decode";
@@ -107,6 +120,7 @@ codes! {
     GithubUnexpected = 4007, "github_unexpected", 502, "GitHub returned a response Circular doesn't understand";
     WebhookBadPayload = 4008, "webhook_bad_payload", 400, "the delivery is missing headers or isn't JSON";
     GithubConfig = 4009, "github_config", -, "check the paths in [server.github]: the App's private key and webhook secret must be readable files";
+    GithubOauth = 4010, "github_oauth", 502, "GitHub refused an OAuth exchange or refresh; see the message";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
     // 5100–5299: CLI and config (plan 12)

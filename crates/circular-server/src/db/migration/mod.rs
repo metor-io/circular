@@ -4,6 +4,7 @@ use sea_orm_migration::prelude::*;
 
 mod m20261212_000001_init;
 mod m20261212_000002_sync;
+mod m20261212_000003_auth;
 
 /// Every migration, oldest first.
 pub struct Migrator;
@@ -14,6 +15,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261212_000001_init::Migration),
             Box::new(m20261212_000002_sync::Migration),
+            Box::new(m20261212_000003_auth::Migration),
         ]
     }
 }

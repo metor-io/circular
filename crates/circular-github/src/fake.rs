@@ -51,6 +51,25 @@ struct State {
     projects: BTreeMap<String, Project>,
     items: BTreeMap<String, Item>,
     calls: HashMap<String, usize>,
+    teams: BTreeMap<String, Team>,
+    oauth: OAuth,
+}
+
+struct Team {
+    org: String,
+    slug: String,
+    members: Vec<String>,
+}
+
+/// The fake's OAuth server: codes, live tokens and their users.
+#[derive(Default)]
+struct OAuth {
+    /// Code to (user, S256 challenge).
+    codes: HashMap<String, (String, String)>,
+    access: HashMap<String, String>,
+    refresh: HashMap<String, String>,
+    /// `expires_in` for new access tokens; `None` issues tokens that don't expire.
+    lifetime: Option<i64>,
 }
 
 struct Repo {
@@ -112,11 +131,27 @@ impl FakeGitHub {
         let server = MockServer::start().await;
         let state = Arc::new(Mutex::new(State {
             page_size: 100,
+            oauth: OAuth {
+                lifetime: Some(8 * 3600),
+                ..OAuth::default()
+            },
             ..State::default()
         }));
         Mock::given(method("POST"))
             .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
             .respond_with(Tokens)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/login/oauth/access_token"))
+            .respond_with(OAuthToken(state.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/(user|users/[^/]+|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
+            ))
+            .respond_with(Rest(state.clone()))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -218,6 +253,73 @@ impl FakeGitHub {
         id
     }
 
+    /// Adds a team to an org and returns its id.
+    pub fn add_team(&self, org: &str, slug: &str) -> String {
+        let mut s = self.lock();
+        let id = s.next_id("T");
+        s.teams.insert(
+            id.clone(),
+            Team {
+                org: org.into(),
+                slug: slug.into(),
+                members: Vec::new(),
+            },
+        );
+        id
+    }
+
+    pub fn add_team_member(&self, team: &str, user: &str) {
+        let mut s = self.lock();
+        let t = s.teams.get_mut(team).expect("team");
+        if !t.members.iter().any(|m| m == user) {
+            t.members.push(user.into());
+        }
+    }
+
+    pub fn remove_team_member(&self, team: &str, user: &str) {
+        let mut s = self.lock();
+        s.teams
+            .get_mut(team)
+            .expect("team")
+            .members
+            .retain(|m| m != user);
+    }
+
+    pub fn delete_team(&self, team: &str) {
+        self.lock().teams.remove(team);
+    }
+
+    /// Plays the user approving sign-in at `authorize_url` and returns the code GitHub would
+    /// send to the callback.
+    pub fn authorize(&self, user: &str, authorize_url: &Url) -> String {
+        let challenge = authorize_url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.into_owned())
+            .expect("authorize URL without a challenge");
+        let mut s = self.lock();
+        let code = format!("code_{}", s.next_hex());
+        s.oauth.codes.insert(code.clone(), (user.into(), challenge));
+        code
+    }
+
+    /// Sets `expires_in` for access tokens issued from now on; `None` issues tokens that don't
+    /// expire.
+    pub fn set_token_lifetime(&self, seconds: Option<i64>) {
+        self.lock().oauth.lifetime = seconds;
+    }
+
+    /// Plays the user revoking the App: every token they hold stops working.
+    pub fn revoke(&self, user: &str) {
+        let mut s = self.lock();
+        s.oauth.access.retain(|_, u| u != user);
+        s.oauth.refresh.retain(|_, u| u != user);
+    }
+
+    /// Whether `token` is a live access token.
+    pub fn token_is_live(&self, token: &str) -> bool {
+        self.lock().oauth.access.contains_key(token)
+    }
     /// Adds a label to a repository and returns its id.
     pub fn add_label(&self, repo: &str, name: &str, color: &str) -> String {
         let mut s = self.lock();
@@ -857,6 +959,27 @@ impl State {
                     json!({"__typename": "Repository", "issues": self.page(all, after)}),
                 ))
             }
+            "Team" => {
+                let Some(t) = self.teams.get(id) else {
+                    return typed(None);
+                };
+                let all = t
+                    .members
+                    .iter()
+                    .filter_map(|u| self.users.get(u).cloned())
+                    .collect();
+                typed(Some(json!({"__typename": "Team", "id": id, "slug": t.slug,
+                    "organization": {"login": t.org}, "members": self.page(all, after)})))
+            }
+            "TeamBySlug" => {
+                let (org, slug) = (vars["org"].as_str(), vars["slug"].as_str());
+                let team = self
+                    .teams
+                    .iter()
+                    .find(|(_, t)| Some(t.org.as_str()) == org && Some(t.slug.as_str()) == slug)
+                    .map(|(id, t)| json!({"id": id, "slug": t.slug}));
+                json!({"organization": {"team": team}})
+            }
             _ => json!({"__unknown": op}),
         }
     }
@@ -892,4 +1015,129 @@ impl Respond for GraphQl {
         }
         ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
     }
+}
+
+impl State {
+    fn user_by_login(&self, login: &str) -> Option<&Value> {
+        self.users.values().find(|u| {
+            u["login"]
+                .as_str()
+                .is_some_and(|l| l.eq_ignore_ascii_case(login))
+        })
+    }
+
+    /// A REST user, as `GET /user` returns it.
+    fn rest_user(u: &Value) -> Value {
+        json!({"node_id": u["id"], "login": u["login"], "name": u["name"],
+            "avatar_url": u["avatarUrl"]})
+    }
+
+    fn issue_tokens(&mut self, user: String) -> Value {
+        let access = format!("ghu_{}", self.next_hex());
+        let refresh = format!("ghr_{}", self.next_hex());
+        self.oauth.access.insert(access.clone(), user.clone());
+        let mut body = json!({"access_token": access, "token_type": "bearer", "scope": ""});
+        if let Some(life) = self.oauth.lifetime {
+            self.oauth.refresh.insert(refresh.clone(), user);
+            body["expires_in"] = json!(life);
+            body["refresh_token"] = json!(refresh);
+            body["refresh_token_expires_in"] = json!(15_811_200);
+        }
+        body
+    }
+}
+
+/// `POST /login/oauth/access_token`: the code grant with a PKCE check, and the refresh grant,
+/// which retires the old refresh token as GitHub does.
+struct OAuthToken(Arc<Mutex<State>>);
+
+impl Respond for OAuthToken {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let form: HashMap<String, String> = url::form_urlencoded::parse(&req.body)
+            .into_owned()
+            .collect();
+        let mut s = self.0.lock().expect("fake lock");
+        let error = |e: &str| {
+            ResponseTemplate::new(200).set_body_json(json!({"error": e,
+            "error_description": format!("fake: {e}")}))
+        };
+        if form.get("client_secret").is_none_or(String::is_empty) {
+            return error("incorrect_client_credentials");
+        }
+        let body = if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+            *s.calls.entry("oauth:refresh".into()).or_default() += 1;
+            let token = form.get("refresh_token").cloned().unwrap_or_default();
+            let Some(user) = s.oauth.refresh.remove(&token) else {
+                return error("bad_refresh_token");
+            };
+            s.issue_tokens(user)
+        } else {
+            *s.calls.entry("oauth:code".into()).or_default() += 1;
+            let code = form.get("code").cloned().unwrap_or_default();
+            let Some((user, challenge)) = s.oauth.codes.remove(&code) else {
+                return error("bad_verification_code");
+            };
+            let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+            if s256(&verifier) != challenge {
+                return error("invalid_grant");
+            }
+            s.issue_tokens(user)
+        };
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+}
+
+/// The REST endpoints sign-in uses: `/user`, `/users/{login}` and team memberships.
+struct Rest(Arc<Mutex<State>>);
+
+impl Respond for Rest {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let s = self.0.lock().expect("fake lock");
+        let not_found =
+            || ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"}));
+        let parts: Vec<&str> = req.url.path().trim_start_matches('/').split('/').collect();
+        match parts.as_slice() {
+            ["user"] => {
+                let token = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                match s.oauth.access.get(token).and_then(|u| s.users.get(u)) {
+                    Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
+                    None => ResponseTemplate::new(401)
+                        .set_body_json(json!({"message": "Bad credentials"})),
+                }
+            }
+            ["users", login] => match s.user_by_login(login) {
+                Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
+                None => not_found(),
+            },
+            ["orgs", org, "teams", slug, "memberships", login] => {
+                let Some(user) = s.user_by_login(login).and_then(|u| u["id"].as_str()) else {
+                    return not_found();
+                };
+                let member = s.teams.values().any(|t| {
+                    t.org.eq_ignore_ascii_case(org)
+                        && t.slug == *slug
+                        && t.members.iter().any(|m| m == user)
+                });
+                if member {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"state": "active", "role": "member"}))
+                } else {
+                    not_found()
+                }
+            }
+            _ => not_found(),
+        }
+    }
+}
+
+/// PKCE's S256 transform.
+fn s256(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier))
 }

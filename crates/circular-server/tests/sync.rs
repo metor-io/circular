@@ -49,6 +49,7 @@ impl Env {
             iterations: Vec::new(),
             estimate_scale: EstimateScale::default(),
             auto_add_repos: Vec::new(),
+            access: Default::default(),
         };
         let mut tx = Tx::begin(&pool).await.unwrap();
         tx.insert(ws.clone(), &spec, &Provenance::new(FieldSource::Circular))

@@ -22,10 +22,11 @@ built.
 | Crate | What it is |
 | --- | --- |
 | `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. Builds for wasm. |
+| `circular-auth` | Session keys, biscuit minting and the policy, AES-GCM sealing of stored tokens, PKCE. Adapted from metor-ci-auth. |
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, webhook verification. `FakeGitHub` behind the `testing` feature. |
-| `circular-server` | `db` (schema, migrations, the write transaction `Tx`) and `sync` (webhook inbox, refetch queue, writers, reconciliation). |
+| `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync) and `auth` (sign-in, sessions, membership, user tokens). |
 
-Plans 01 and 02 built these. Later plans add auth, the API, the clients and the GUI
+Plans 01–03 built these. Later plans add the API, the clients and the GUI
 (D50).
 
 ## Commands

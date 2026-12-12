@@ -131,6 +131,10 @@ pub enum Kind {
     Order,
     /// An issue known only by `owner/repo#N`, such as a predecessor outside every workspace.
     Ref,
+    /// A GitHub team's members, keyed by the team (plan 03 §6.5).
+    Team,
+    /// A user who revoked the App, keyed by the user: their token and sessions go.
+    Revoked,
 }
 
 impl Kind {
@@ -144,6 +148,8 @@ impl Kind {
             Self::Repo => "repo",
             Self::Order => "order",
             Self::Ref => "ref",
+            Self::Team => "team",
+            Self::Revoked => "revoked",
         }
     }
 
@@ -157,6 +163,8 @@ impl Kind {
             "repo" => Self::Repo,
             "order" => Self::Order,
             "ref" => Self::Ref,
+            "team" => Self::Team,
+            "revoked" => Self::Revoked,
             _ => return None,
         })
     }

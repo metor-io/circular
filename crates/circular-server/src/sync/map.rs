@@ -487,6 +487,7 @@ mod tests {
             iterations: Vec::new(),
             estimate_scale: EstimateScale::default(),
             auto_add_repos: Vec::new(),
+            access: Default::default(),
         }
     }
 

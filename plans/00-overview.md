@@ -130,13 +130,25 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D71 | Mirror scope | **Only what's referenced.** Repos, users, labels and milestones are mirrored when an issue references them. Pickers for anything else ask GitHub live (plan 07). |
 | D72 | Sync testing | A **fake GitHub (wiremock)** with hand-built GraphQL and REST responses and signed deliveries runs in CI. An **opt-in live suite** against a real test org runs only when its environment variables are set. |
 
+### Plan 03 round: auth
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D73 | Signing key | **One server key.** The server holds a single Ed25519 key that signs session biscuits. There is no root key and no delegation certificate (unlike metor-ci D104). |
+| D74 | Membership | **GitHub teams.** Each workspace names a **members team** and optionally an **admins team** in the Project's org. Admins can also invite individuals by GitHub login, including people outside the org. |
+| D75 | Team checks | Team membership is applied from **`membership` and `team` webhooks**, re-checked at **sign-in**, and re-read **hourly** with reconciliation. Removal ends access at once. The App needs the organization **Members: read** permission. |
+| D76 | Token contents | **Identity only.** The biscuit names the session and the GitHub user. Each request reads that user's Member objects, so role changes apply immediately and one token serves every workspace. |
+| D77 | Session lifetime | **30 days, sliding.** Each use extends a session. Sign-out and revocation from settings end it at the next request. |
+| D78 | Server admins | **A config list** of GitHub logins (`[server.auth] admins`). Only server admins create workspaces and set their teams. |
+| D79 | API tokens | **None in v1.** The CLI signs in through the loopback redirect (D42) and saves its session. |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
 |---|------|------------|
 | 01 | [Model, metadata block and schema](01-model-and-schema.md) | — |
 | 02 | [GitHub client and sync](02-github-sync.md) | 01 |
-| 03 | Auth: GitHub sign-in (web and loopback), biscuit sessions, roles, token storage | 01 |
+| 03 | [Auth: sign-in, sessions, membership and user tokens](03-auth.md) | 01, 02 |
 | 04 | API server, watch stream, typed client | 01–03 |
 | 05 | Write path: optimistic edits, body splicing, durable queue, status sync and reassertion | 04 |
 | 06 | Search: full-text, bge-small with candle, pgvector, fusion, filter syntax | 02, 04 |

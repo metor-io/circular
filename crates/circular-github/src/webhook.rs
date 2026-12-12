@@ -74,6 +74,12 @@ pub enum Signal {
     Label(String),
     /// The issues in a milestone, which embed it.
     Milestone(String),
+    /// A team's members, by the team's node id.
+    Team(String),
+    /// A user left the organization: every team's members need checking.
+    OrgMember(String),
+    /// A user revoked the App's authorization, by user node id: their token and sessions go.
+    AuthorizationRevoked(String),
 }
 
 /// A parsed delivery.
@@ -164,6 +170,13 @@ impl Delivery {
             "repository" => vec![id("/repository").map(Signal::Repo)],
             "label" => vec![id("/label").map(Signal::Label)],
             "milestone" => vec![id("/milestone").map(Signal::Milestone)],
+            "membership" | "team" => vec![id("/team").map(Signal::Team)],
+            "organization" if self.action() == Some("member_removed") => {
+                vec![id("/membership/user").map(Signal::OrgMember)]
+            }
+            "github_app_authorization" if self.action() == Some("revoked") => {
+                vec![id("/sender").map(Signal::AuthorizationRevoked)]
+            }
             _ => vec![],
         };
         signals.into_iter().flatten().collect()
@@ -346,5 +359,36 @@ mod tests {
         }
         assert!(Delivery::new("d", "issues", b"not json").is_err());
         assert!(Delivery::new("", "issues", b"{}").is_err());
+    }
+
+    #[test]
+    fn access_signals() {
+        let d = delivery(
+            "membership",
+            json!({"action": "removed", "scope": "team", "team": {"node_id": "T_1"},
+            "member": {"node_id": "U_1"}}),
+        );
+        assert_eq!(d.signals(), [Signal::Team("T_1".into())]);
+        let d = delivery(
+            "team",
+            json!({"action": "deleted", "team": {"node_id": "T_1"}}),
+        );
+        assert_eq!(d.signals(), [Signal::Team("T_1".into())]);
+        let d = delivery(
+            "organization",
+            json!({"action": "member_removed",
+            "membership": {"user": {"node_id": "U_1", "login": "a"}}}),
+        );
+        assert_eq!(d.signals(), [Signal::OrgMember("U_1".into())]);
+        let d = delivery(
+            "organization",
+            json!({"action": "member_added", "membership": {"user": {"node_id": "U_1"}}}),
+        );
+        assert!(d.signals().is_empty());
+        let d = delivery(
+            "github_app_authorization",
+            json!({"action": "revoked", "sender": {"node_id": "U_1"}}),
+        );
+        assert_eq!(d.signals(), [Signal::AuthorizationRevoked("U_1".into())]);
     }
 }

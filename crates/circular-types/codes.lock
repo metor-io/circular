@@ -12,6 +12,19 @@
 1011 bad_local_id
 1012 empty_node_id
 1013 meta_unterminated_block
+2001 unauthenticated
+2002 token_expired
+2003 forbidden
+2004 session_ended
+2005 signin_failed
+2006 signin_not_member
+2007 signin_expired
+2008 return_to_invalid
+2009 user_token_missing
+2010 key_file_invalid
+2011 key_exists
+2012 seal_failed
+2013 mint_failed
 3001 db_wrong_object_type
 3002 db_corrupt_payload
 3003 db_bad_event_op
@@ -29,4 +42,5 @@
 4007 github_unexpected
 4008 webhook_bad_payload
 4009 github_config
+4010 github_oauth
 5010 client_unknown_code

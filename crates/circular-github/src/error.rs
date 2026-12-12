@@ -33,6 +33,9 @@ pub enum GitHubError {
     /// A response that parsed as HTTP but not as what the query expects.
     #[error("unexpected GitHub response for {what}: {message}")]
     Unexpected { what: String, message: String },
+    /// GitHub refused an OAuth code exchange or refresh.
+    #[error("GitHub OAuth: {0}")]
+    OAuth(String),
     /// A file `[server.github]` names couldn't be read.
     #[error("GitHub App configuration: {0}")]
     Config(String),
@@ -55,4 +58,17 @@ coded_diagnostic!(GitHubError, |e| match e {
     GitHubError::BadPayload(_) => Code::WebhookBadPayload,
     GitHubError::Unexpected { .. } => Code::GithubUnexpected,
     GitHubError::Config(_) => Code::GithubConfig,
+    GitHubError::OAuth(_) => Code::GithubOauth,
 });
+
+impl GitHubError {
+    /// Whether GitHub answered 404, which some REST endpoints use for "no such membership".
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Http { status: 404, .. })
+    }
+
+    /// Whether GitHub rejected the credentials (401), such as a revoked user token.
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Http { status: 401, .. })
+    }
+}

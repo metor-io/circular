@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    FieldId, IterationId, MemberId, OptionId, ProjectId, RepoId, UserId, WorkspaceId,
+    FieldId, IterationId, MemberId, OptionId, ProjectId, RepoId, TeamId, UserId, WorkspaceId,
 };
 use crate::object::spec;
 use crate::project::Priority;
@@ -36,6 +36,9 @@ pub struct Workspace {
     /// Repos whose new issues are added to the Project automatically (D6).
     #[serde(default)]
     pub auto_add_repos: Vec<RepoId>,
+    /// The teams that admit members (D74).
+    #[serde(default)]
+    pub access: Access,
 }
 spec!(Workspace, Workspace, WorkspaceId, unscoped);
 
@@ -174,13 +177,73 @@ impl EstimateScale {
 }
 
 /// A user's membership in a workspace, which is the read boundary (D29).
+///
+/// A member exists while some source grants it (D74). `role` is the highest role its sources
+/// give; build one with [`Member::new`] so the two agree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub workspace: WorkspaceId,
     pub user: UserId,
     pub role: Role,
+    #[serde(default)]
+    pub sources: MemberSources,
 }
 spec!(Member, Member, MemberId, scoped);
+
+impl Member {
+    /// The membership `sources` grant, or `None` if they grant nothing.
+    pub fn new(workspace: WorkspaceId, user: UserId, sources: MemberSources) -> Option<Self> {
+        Some(Self {
+            workspace,
+            user,
+            role: sources.role()?,
+            sources,
+        })
+    }
+}
+
+/// Why a user is a member (D74).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MemberSources {
+    /// In the workspace's members team.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub members_team: bool,
+    /// In the workspace's admins team.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admins_team: bool,
+    /// Invited by an admin, with this role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited: Option<Role>,
+}
+
+impl MemberSources {
+    /// The highest role the sources grant, if any.
+    pub fn role(&self) -> Option<Role> {
+        if self.admins_team || self.invited == Some(Role::Admin) {
+            Some(Role::Admin)
+        } else if self.members_team || self.invited.is_some() {
+            Some(Role::Member)
+        } else {
+            None
+        }
+    }
+}
+
+/// Which GitHub teams admit members to a workspace (D74). Both are in the Project's org.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_team: Option<TeamRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admins_team: Option<TeamRef>,
+}
+
+/// A GitHub team. The id is stable; the slug changes with the name and is refreshed by sync.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TeamRef {
+    pub id: TeamId,
+    pub slug: String,
+}
 
 /// What a member may do with Circular-only state (D28).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

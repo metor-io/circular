@@ -5,6 +5,9 @@
 //! - `CIRCULAR_LIVE_INSTALLATION_ID`: its installation on the test org
 //! - `CIRCULAR_LIVE_PROJECT_ID`: the test Project's node id
 //!
+//! `CIRCULAR_LIVE_TEAM`, optional, names a team in the test org as `org/slug` with at least one
+//! member, for the team queries (plan 03 §8).
+//!
 //! `CIRCULAR_LIVE_BOARD_ORDER`, optional, lists the issue numbers of the Project's first items
 //! as the board shows them (`3,1,2`), to check gap-fill 7: that `orderBy: POSITION` is the
 //! board's manual order. The tests never write.
@@ -226,4 +229,58 @@ async fn live_position_order_matches_board() {
         .map(|n| n.trim().parse().expect("issue number"))
         .collect();
     assert_eq!(numbers[..expected.len().min(numbers.len())], expected[..]);
+}
+
+#[tokio::test]
+async fn live_team() {
+    let l = live!();
+    let Some(team) = std::env::var("CIRCULAR_LIVE_TEAM")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipping: CIRCULAR_LIVE_TEAM not set");
+        return;
+    };
+    let (org, slug) = team
+        .split_once('/')
+        .expect("CIRCULAR_LIVE_TEAM is org/slug");
+    let vars = OrgTeam {
+        org: org.into(),
+        slug: slug.into(),
+    };
+    let found =
+        l.gh.graphql::<TeamBySlugQuery>(l.installation, &vars)
+            .await
+            .unwrap()
+            .organization
+            .and_then(|o| o.team)
+            .expect("team found");
+    let t = l
+        .node::<TeamQuery, _>(&found.id, "Team")
+        .await
+        .expect("team by id");
+    assert_eq!(t.slug, found.slug);
+    let member = t
+        .members
+        .items()
+        .next()
+        .expect("the team needs a member")
+        .clone();
+    assert!(
+        l.gh.team_member(l.installation, org, slug, &member.login)
+            .await
+            .unwrap()
+    );
+    let u =
+        l.gh.user(l.installation, &member.login)
+            .await
+            .unwrap()
+            .expect("user");
+    assert_eq!(u.id, member.id);
+    assert!(
+        !l.gh
+            .team_member(l.installation, org, slug, "ghost")
+            .await
+            .unwrap()
+    );
 }

@@ -6,15 +6,17 @@
 
 mod map;
 mod reconcile;
-mod store;
+pub(crate) mod store;
+mod team;
 mod write;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use circular_github::queries::GhUser;
 use circular_github::{Delivery, GitHub, GitHubError, Signal, WebhookSecret};
-use circular_types::{FieldSource, IssueId, IssueRef, Provenance, UserId, WorkspaceId};
+use circular_types::{FieldSource, IssueId, IssueRef, Provenance, TeamId, UserId, WorkspaceId};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
@@ -305,6 +307,13 @@ impl SyncEngine {
                     Ok(_) => {}
                     Err(e) => tracing::error!(error = %e, "pruning webhook deliveries"),
                 }
+                match crate::auth::prune(self.pool()).await {
+                    Ok(n) if n > 0 => {
+                        tracing::debug!(n, "pruned sign-in state and expired sessions")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(error = %e, "pruning sign-in state"),
+                }
                 last_prune = Some(tokio::time::Instant::now());
             }
             tokio::select! {
@@ -385,7 +394,11 @@ impl SyncEngine {
             tracing::debug!(event = %delivery.event, action = ?delivery.action(), "delivery ignored");
             return Ok(());
         }
-        let Some(installation) = delivery.installation() else {
+        // Revocations come from the App, not an installation.
+        let revocations_only = signals
+            .iter()
+            .all(|s| matches!(s, Signal::AuthorizationRevoked(_)));
+        let Some(installation) = delivery.installation().or(revocations_only.then_some(0)) else {
             tracing::debug!(event = %delivery.event, "delivery has no installation; ignored");
             return Ok(());
         };
@@ -431,6 +444,14 @@ impl SyncEngine {
                         targets.push(target(Kind::Issue, &issue));
                     }
                 }
+                Signal::Team(id) => targets.push(target(Kind::Team, &id)),
+                Signal::OrgMember(_) => {
+                    let all = store::workspaces(conn).await?;
+                    for (team, _) in team::teams_of(&all, Some(installation)) {
+                        targets.push(target(Kind::Team, team.as_str()));
+                    }
+                }
+                Signal::AuthorizationRevoked(user) => targets.push(target(Kind::Revoked, &user)),
                 Signal::Milestone(id) => {
                     const SQL: &str = "SELECT id FROM objects WHERE type = 'issue' AND payload->>'milestone' = $1";
                     for issue in sqlx::query_scalar::<_, String>(SQL)
@@ -499,4 +520,26 @@ pub(crate) async fn resolve(conn: &mut PgConnection, r: &IssueRef) -> Result<Opt
         .fetch_optional(&mut *conn)
         .await?;
     Ok(id.map(IssueId::from))
+}
+
+/// Queues the team `team` for an immediate member sync.
+pub(crate) async fn enqueue_team(
+    conn: &mut PgConnection,
+    team: &TeamId,
+    installation: u64,
+    p: &Provenance,
+) -> Result<()> {
+    let t = Target::new(Kind::Team, team.as_str(), installation, p.clone());
+    store::enqueue(conn, &t, Duration::ZERO).await
+}
+
+/// Inserts or refreshes the user `u`, as sync stores users, and returns their id.
+pub(crate) async fn upsert_user(
+    tx: &mut crate::db::Tx,
+    u: &GhUser,
+    p: &Provenance,
+) -> Result<UserId> {
+    let (id, user) = map::user(u);
+    write::write_user(tx, id.clone(), user, p).await?;
+    Ok(id)
 }

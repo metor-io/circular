@@ -32,6 +32,21 @@ pub enum ServerError {
     Migration(DbErr),
     #[error(transparent)]
     GitHub(#[from] circular_github::GitHubError),
+    #[error(transparent)]
+    Auth(#[from] circular_auth::AuthError),
+    /// The session was signed out, revoked or has expired.
+    #[error("the session has ended")]
+    SessionEnded,
+    #[error("GitHub sign-in failed: {0}")]
+    SigninFailed(String),
+    #[error("{login} isn't a member of any workspace, invited, or a server admin")]
+    SigninNotMember { login: String },
+    #[error("the sign-in expired or was already used")]
+    SigninExpired,
+    #[error("return_to must be a path on this server or http://127.0.0.1:<port>/…, not {0:?}")]
+    ReturnToInvalid(String),
+    #[error("no usable GitHub token for {user}")]
+    UserTokenMissing { user: String },
 }
 
 coded_diagnostic!(ServerError, |e| e.code());
@@ -48,6 +63,13 @@ impl ServerError {
             Self::Sqlx(_) => Code::Database,
             Self::Migration(_) => Code::MigrationFailed,
             Self::GitHub(e) => e.code(),
+            Self::Auth(e) => e.code(),
+            Self::SessionEnded => Code::SessionEnded,
+            Self::SigninFailed(_) => Code::SigninFailed,
+            Self::SigninNotMember { .. } => Code::SigninNotMember,
+            Self::SigninExpired => Code::SigninExpired,
+            Self::ReturnToInvalid(_) => Code::ReturnToInvalid,
+            Self::UserTokenMissing { .. } => Code::UserTokenMissing,
         }
     }
 

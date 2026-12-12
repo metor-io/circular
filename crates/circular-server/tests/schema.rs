@@ -416,7 +416,14 @@ async fn db_events_and_versions(pool: PgPool) -> R {
     let s = tx
         .insert(
             SessionId::parse("ses_01JF8ZQK3V7W9X2Y4Z6A8B0C1D")?,
-            &Session {},
+            &Session {
+                user: node("U_a"),
+                login: "a".into(),
+                client: ClientKind::Web,
+                signed_in_at: chrono::Utc::now(),
+                last_seen_at: chrono::Utc::now(),
+                expires_at: chrono::Utc::now(),
+            },
             &Provenance::new(FieldSource::Circular),
         )
         .await?;

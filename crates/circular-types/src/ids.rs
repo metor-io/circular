@@ -184,6 +184,10 @@ node_id!(
     ProjectId
 );
 node_id!(
+    /// The node id of a GitHub team, such as `T_kwDO…`.
+    TeamId
+);
+node_id!(
     /// The node id of a Project field, such as `PVTSSF_lADO…`.
     FieldId
 );

@@ -52,6 +52,8 @@ impl SyncEngine {
                 let ws = t.workspace.as_ref().ok_or_else(|| missing_workspace(t))?;
                 self.refetch_order(ws, p).await
             }
+            Kind::Team => self.refetch_team(t.installation, id, p).await,
+            Kind::Revoked => self.revoke(id, p).await,
         }
     }
 
@@ -665,7 +667,7 @@ async fn write_repo(
 }
 
 /// Writes a user. An author carries no display name, so a stored one is kept.
-async fn write_user(
+pub(super) async fn write_user(
     tx: &mut Tx,
     id: circular_types::UserId,
     mut user: circular_types::User,

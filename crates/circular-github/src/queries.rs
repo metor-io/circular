@@ -730,6 +730,96 @@ impl Query for RepoIssuesSinceQuery {
     type Data = NodeData<RepoIssues>;
 }
 
+// --- Teams and users (plan 03 §4) ----------------------------------------------------------------
+
+/// A team with one page of its members. Membership includes child teams' members, as GitHub's
+/// team permissions do.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhTeam {
+    pub id: String,
+    pub slug: String,
+    pub organization: GhLogin,
+    pub members: Connection<GhUser>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhLogin {
+    pub login: String,
+}
+
+/// A team and a page of its members, by node id, so a renamed team is still found.
+pub struct TeamQuery;
+impl Query for TeamQuery {
+    const NAME: &'static str = "Team";
+    const TEXT: &'static str =
+        "query Team($id: ID!, $after: String) { node(id: $id) { __typename ... on Team {
+  id slug organization { login }
+  members(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor }
+    nodes { id login name avatarUrl } } } } }";
+    type Vars = ById;
+    type Data = NodeData<GhTeam>;
+}
+
+/// Variables of [`TeamBySlugQuery`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct OrgTeam {
+    pub org: String,
+    pub slug: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct OrgTeamData {
+    pub organization: Option<OrgTeamOrg>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct OrgTeamOrg {
+    pub team: Option<GhTeamRef>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhTeamRef {
+    pub id: String,
+    pub slug: String,
+}
+
+/// Resolves a team slug in an organization, for configuring a workspace's teams.
+pub struct TeamBySlugQuery;
+impl Query for TeamBySlugQuery {
+    const NAME: &'static str = "TeamBySlug";
+    const TEXT: &'static str = "query TeamBySlug($org: String!, $slug: String!) {
+  organization(login: $org) { team(slug: $slug) { id slug } } }";
+    type Vars = OrgTeam;
+    type Data = OrgTeamData;
+}
+
+/// A user as REST's `GET /user` and `GET /users/{login}` return them.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhViewer {
+    #[serde(rename = "node_id")]
+    pub id: String,
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar_url: String,
+}
+
+impl From<GhViewer> for GhUser {
+    fn from(v: GhViewer) -> Self {
+        Self {
+            id: v.id,
+            login: v.login,
+            name: v.name,
+            avatar_url: v.avatar_url,
+        }
+    }
+}
+
+/// `GET /orgs/{org}/teams/{slug}/memberships/{login}`.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhTeamMembership {
+    /// `active`, or `pending` for an invitation not yet accepted.
+    pub state: String,
+}
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -764,6 +854,8 @@ mod tests {
         check::<ProjectDefinitionQuery>();
         check::<RepoQuery>();
         check::<RepoIssuesSinceQuery>();
+        check::<TeamQuery>();
+        check::<TeamBySlugQuery>();
     }
 
     #[test]

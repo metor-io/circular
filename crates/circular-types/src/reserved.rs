@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ChartId, SessionId, UserTokenId, ViewId, WorkspaceId, WriteJobId};
+use crate::ids::{ChartId, ViewId, WorkspaceId, WriteJobId};
 use crate::object::spec;
 
 /// A saved list or board view. Defined by plans 07 and 08.
@@ -27,13 +27,3 @@ pub struct WriteJob {
     pub workspace: WorkspaceId,
 }
 spec!(WriteJob, WriteJob, WriteJobId, scoped);
-
-/// A sign-in session. Private (plan 01 §3.1). Defined by plan 03.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Session {}
-spec!(Session, Session, SessionId, unscoped);
-
-/// A user's stored GitHub token, encrypted (D41). Private. Defined by plan 03.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct UserToken {}
-spec!(UserToken, UserToken, UserTokenId, unscoped);

@@ -120,30 +120,7 @@ impl GitHub {
                 self.http.post(url.clone()).bearer_auth(token).json(&body)
             })
             .await?;
-        let parsed: GraphQlResponse<Q::Data> = decode(Q::NAME, resp).await?;
-        let errors: Vec<_> = parsed
-            .errors
-            .into_iter()
-            .filter(|e| e.kind.as_deref() != Some("NOT_FOUND"))
-            .collect();
-        if errors
-            .iter()
-            .any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))
-        {
-            return Err(GitHubError::RateLimited {
-                what: Q::NAME.into(),
-            });
-        }
-        if !errors.is_empty() {
-            return Err(GitHubError::GraphQl {
-                operation: Q::NAME,
-                messages: errors.into_iter().map(|e| e.message).collect(),
-            });
-        }
-        parsed.data.ok_or_else(|| GitHubError::Unexpected {
-            what: Q::NAME.into(),
-            message: "no data".into(),
-        })
+        graphql_data::<Q>(resp).await
     }
 
     /// Calls a REST endpoint as `installation`. `path` is relative to the API root, such as
@@ -171,6 +148,93 @@ impl GitHub {
         decode(path, resp).await
     }
 
+    /// Runs `Q` with a user's token (D41). User-authored writes use this, so GitHub records the
+    /// user and enforces their permissions. A rejected token is `Http { status: 401 }`.
+    pub async fn graphql_as_user<Q: Query>(
+        &self,
+        token: &Secret,
+        vars: &Q::Vars,
+    ) -> Result<Q::Data, GitHubError> {
+        let url = self.url("graphql");
+        let body = json!({ "query": Q::TEXT, "variables": vars, "operationName": Q::NAME });
+        let key = (Actor::user(token), Resource::GraphQl);
+        let resp = self
+            .send(Q::NAME, key, || {
+                self.http
+                    .post(url.clone())
+                    .bearer_auth(token.expose())
+                    .json(&body)
+            })
+            .await?;
+        graphql_data::<Q>(check(Q::NAME, resp).await?).await
+    }
+
+    /// Calls a REST endpoint with a user's token.
+    pub async fn rest_as_user<T: DeserializeOwned>(
+        &self,
+        token: &Secret,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, GitHubError> {
+        let url = self.url(path);
+        let key = (Actor::user(token), Resource::Core);
+        let resp = self
+            .send(path, key, || {
+                let req = self
+                    .http
+                    .request(method.clone(), url.clone())
+                    .bearer_auth(token.expose());
+                match body {
+                    Some(b) => req.json(b),
+                    None => req,
+                }
+            })
+            .await?;
+        decode(path, check(path, resp).await?).await
+    }
+
+    /// The user a token belongs to: `GET /user`.
+    pub async fn viewer(&self, token: &Secret) -> Result<crate::queries::GhViewer, GitHubError> {
+        self.rest_as_user(token, Method::GET, "user", None).await
+    }
+
+    /// Whether `login` is an active member of the team `org/slug`, checked as `installation`.
+    /// A pending invitation isn't membership.
+    pub async fn team_member(
+        &self,
+        installation: u64,
+        org: &str,
+        slug: &str,
+        login: &str,
+    ) -> Result<bool, GitHubError> {
+        let path = format!("orgs/{org}/teams/{slug}/memberships/{login}");
+        match self
+            .rest::<crate::queries::GhTeamMembership>(installation, Method::GET, &path, None)
+            .await
+        {
+            Ok(m) => Ok(m.state == "active"),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A user by login, as `installation`; `None` if there is no such user.
+    pub async fn user(
+        &self,
+        installation: u64,
+        login: &str,
+    ) -> Result<Option<crate::queries::GhViewer>, GitHubError> {
+        match self
+            .rest(installation, Method::GET, &format!("users/{login}"), None)
+            .await
+        {
+            Ok(u) => Ok(Some(u)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn url(&self, path: &str) -> Url {
         self.api.join(path).expect("API paths are relative URLs")
     }
@@ -186,7 +250,7 @@ impl GitHub {
     ) -> Result<Response, GitHubError> {
         for fresh in [false, true] {
             let token = self.installation_token(installation).await?;
-            let key = (installation, resource);
+            let key = (Actor::Installation(installation), resource);
             let resp = self.send(what, key, || build(token.expose())).await?;
             if resp.status() == StatusCode::UNAUTHORIZED && !fresh {
                 self.tokens.forget(installation).await;
@@ -205,7 +269,7 @@ impl GitHub {
                 let url = self.url(&format!("app/installations/{installation}/access_tokens"));
                 let what = format!("installation {installation} token");
                 let resp = self
-                    .send(&what, (0, Resource::Core), || {
+                    .send(&what, (Actor::App, Resource::Core), || {
                         self.http.post(url.clone()).bearer_auth(&jwt)
                     })
                     .await?;
@@ -269,6 +333,35 @@ impl GitHub {
         }
         unreachable!("the last attempt always returns")
     }
+}
+
+/// Reads a GraphQL response. Errors of type NOT_FOUND are dropped, so a `node(id:)` lookup of
+/// something deleted returns its data with the node null; any other error fails the call.
+async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> {
+    let parsed: GraphQlResponse<Q::Data> = decode(Q::NAME, resp).await?;
+    let errors: Vec<_> = parsed
+        .errors
+        .into_iter()
+        .filter(|e| e.kind.as_deref() != Some("NOT_FOUND"))
+        .collect();
+    if errors
+        .iter()
+        .any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))
+    {
+        return Err(GitHubError::RateLimited {
+            what: Q::NAME.into(),
+        });
+    }
+    if !errors.is_empty() {
+        return Err(GitHubError::GraphQl {
+            operation: Q::NAME,
+            messages: errors.into_iter().map(|e| e.message).collect(),
+        });
+    }
+    parsed.data.ok_or_else(|| GitHubError::Unexpected {
+        what: Q::NAME.into(),
+        message: "no data".into(),
+    })
 }
 
 /// Fails non-success responses with their body as the message.
@@ -348,8 +441,27 @@ impl Resource {
     }
 }
 
-/// An installation (0 for the App itself) and the limit a call draws on.
-type BudgetKey = (u64, Resource);
+/// Whose rate limit a call draws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Actor {
+    /// The App itself, with its JWT.
+    App,
+    Installation(u64),
+    /// A user token, by a hash of the token: GitHub budgets per user.
+    User(u64),
+}
+
+impl Actor {
+    fn user(token: &Secret) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        token.expose().hash(&mut h);
+        Self::User(h.finish())
+    }
+}
+
+/// An actor and the limit a call draws on.
+type BudgetKey = (Actor, Resource);
 
 /// What GitHub last reported about each rate limit.
 #[derive(Debug, Default)]
@@ -374,7 +486,7 @@ impl RateBudget {
         }
     }
 
-    fn observe(&self, installation: u64, headers: &HeaderMap) {
+    fn observe(&self, actor: Actor, headers: &HeaderMap) {
         let resource = headers
             .get("x-ratelimit-resource")
             .and_then(|v| v.to_str().ok())
@@ -385,7 +497,7 @@ impl RateBudget {
             self.seen
                 .lock()
                 .expect("budget lock")
-                .insert((installation, resource), (remaining, reset));
+                .insert((actor, resource), (remaining, reset));
         }
     }
 }

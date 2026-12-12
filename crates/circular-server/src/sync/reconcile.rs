@@ -67,6 +67,12 @@ impl SyncEngine {
         let item =
             |id: &str| Target::new(Kind::Item, id, installation, p.clone()).with_workspace(ws);
 
+        // Teams: re-check membership hourly, behind the webhooks (plan 03 §6.5).
+        for (team, inst) in super::team::teams_of(std::slice::from_ref(&workspace), None) {
+            let t = Target::new(Kind::Team, team.as_str(), inst, p.clone());
+            store::enqueue(&mut conn, &t, Duration::ZERO).await?;
+        }
+
         // Items: new, updated, or gone from the board.
         let order = self.item_order(&workspace).await?;
         let stored = workspace_items(&mut conn, ws).await?;

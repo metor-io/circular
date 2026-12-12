@@ -20,6 +20,24 @@
 | CIR-1012 | `empty_node_id` | 422 | GitHub node ids are non-empty strings |
 | CIR-1013 | `meta_unterminated_block` | 422 | the metadata block has no closing `-->` line, which hides the rest of the body on GitHub |
 
+## Auth (2000–2999)
+
+| Code | Name | HTTP | Help |
+|---|---|---|---|
+| CIR-2001 | `unauthenticated` | 401 | send a valid session token as `Authorization: Bearer …`; sign in again if it was lost |
+| CIR-2002 | `token_expired` | 401 | the token is past its expiry; sign in again |
+| CIR-2003 | `forbidden` | 403 | your role doesn't allow this here; ask a workspace or server admin |
+| CIR-2004 | `session_ended` | 401 | the session was signed out, revoked or expired; sign in again |
+| CIR-2005 | `signin_failed` | 502 | GitHub couldn't complete the sign-in; try again, and check the App's client id and secret if it persists |
+| CIR-2006 | `signin_not_member` | 403 | you aren't in a workspace team, invited, or a server admin; ask an admin to add you |
+| CIR-2007 | `signin_expired` | 400 | this sign-in expired or was already used; start again |
+| CIR-2008 | `return_to_invalid` | 400 | return_to must be a path on this server or http://127.0.0.1:<port>/… |
+| CIR-2009 | `user_token_missing` | 401 | Circular has no working GitHub token for you; sign in again to write to GitHub |
+| CIR-2010 | `key_file_invalid` | – | check the key file path and that it holds a key `circular auth init` wrote |
+| CIR-2011 | `key_exists` | – | a key file is already there; pass --force to replace it, which ends every session or makes stored tokens unreadable |
+| CIR-2012 | `seal_failed` | 500 | a stored GitHub token couldn't be decrypted; the data key may have changed, so the user must sign in again |
+| CIR-2013 | `mint_failed` | 500 | internal: the server couldn't build a session token |
+
 ## Server and database (3000–3999)
 
 | Code | Name | HTTP | Help |
@@ -46,6 +64,7 @@
 | CIR-4007 | `github_unexpected` | 502 | GitHub returned a response Circular doesn't understand |
 | CIR-4008 | `webhook_bad_payload` | 400 | the delivery is missing headers or isn't JSON |
 | CIR-4009 | `github_config` | – | check the paths in [server.github]: the App's private key and webhook secret must be readable files |
+| CIR-4010 | `github_oauth` | 502 | GitHub refused an OAuth exchange or refresh; see the message |
 
 ## Client (5000–5099)
 
