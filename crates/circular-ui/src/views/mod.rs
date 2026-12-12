@@ -112,6 +112,7 @@ pub fn page(
             let style = style_selector(Scope::View(*view), cx);
             with_header("Issues", Some(tabs.into_any_element()), vec![style], body(), cx)
         }
+        Route::Board { .. } => with_header("Board", None, Vec::new(), body(), cx),
         Route::MyIssues { ws, tab } => {
             let tabs = common::selector(
                 "my-issues-tab",

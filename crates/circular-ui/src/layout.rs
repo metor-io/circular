@@ -150,6 +150,80 @@ pub struct Display {
     pub hidden: BTreeSet<Prop>,
     /// Cards or table rows, picked with the page's List/Table switch.
     pub style: ListStyle,
+    /// The board's swimlanes (plan 08 §4). The list ignores it.
+    pub lanes: Lanes,
+    /// How far back the board's done and canceled columns reach. The list ignores it.
+    pub completed: Completed,
+}
+
+/// What the board's swimlanes split cards by (D24).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Lanes {
+    #[default]
+    None,
+    Assignee,
+    Priority,
+    Repo,
+    Parent,
+    Cycle,
+}
+
+impl Lanes {
+    pub const ALL: [Self; 6] = [Self::None, Self::Assignee, Self::Priority, Self::Repo, Self::Parent, Self::Cycle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No swimlanes",
+            Self::Assignee => "Assignee",
+            Self::Priority => "Priority",
+            Self::Repo => "Repository",
+            Self::Parent => "Parent issue",
+            Self::Cycle => "Cycle",
+        }
+    }
+
+    /// The list's grouping that splits issues the same way, for every lane kind but `Parent`.
+    pub fn grouping(self) -> Option<Grouping> {
+        match self {
+            Self::Assignee => Some(Grouping::Assignee),
+            Self::Priority => Some(Grouping::Priority),
+            Self::Repo => Some(Grouping::Repo),
+            Self::Cycle => Some(Grouping::Cycle),
+            Self::None | Self::Parent => None,
+        }
+    }
+}
+
+/// Which closed issues the board's done and canceled columns show, by when they closed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Completed {
+    #[default]
+    Days14,
+    Days30,
+    All,
+}
+
+impl Completed {
+    pub const ALL: [Self; 3] = [Self::Days14, Self::Days30, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days14 => "Past 14 days",
+            Self::Days30 => "Past 30 days",
+            Self::All => "All",
+        }
+    }
+
+    /// How many days back it reaches, or `None` for all time.
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::Days14 => Some(14),
+            Self::Days30 => Some(30),
+            Self::All => None,
+        }
+    }
 }
 
 /// How a list draws its rows, metor-ci's two list modes.
@@ -172,11 +246,23 @@ impl Default for Display {
             show_closed: false,
             hidden: BTreeSet::new(),
             style: ListStyle::Table,
+            lanes: Lanes::None,
+            completed: Completed::Days14,
         }
     }
 }
 
 impl Display {
+    /// The board's defaults (plan 08 §11): manual order, flat, no lanes, the status left off
+    /// cards since the column says it.
+    pub fn board() -> Self {
+        Self {
+            nested: false,
+            hidden: BTreeSet::from([Prop::Status]),
+            ..Self::default()
+        }
+    }
+
     pub fn shows(&self, prop: Prop) -> bool {
         !self.hidden.contains(&prop)
     }
@@ -228,19 +314,21 @@ pub enum GroupValue {
     Repo(String),
     Cycle(Option<usize>),
     Label(Option<String>),
+    /// A board lane's parent issue; `None` is "No parent". The list never groups by it.
+    Parent(Option<IssueId>),
     Results,
     All,
 }
 
 /// An issue as the list sees it: the pending view, borrowed when nothing is pending.
 pub(crate) struct Entry<'a> {
-    id: &'a IssueId,
-    issue: Cow<'a, IssueHead>,
-    item: Cow<'a, ProjectItem>,
+    pub id: &'a IssueId,
+    pub issue: Cow<'a, IssueHead>,
+    pub item: Cow<'a, ProjectItem>,
 }
 
 impl Entry<'_> {
-    fn category(&self, statuses: &[(String, StatusCategory)]) -> StatusCategory {
+    pub(crate) fn category(&self, statuses: &[(String, StatusCategory)]) -> StatusCategory {
         let found = self
             .item
             .status
@@ -294,35 +382,8 @@ pub fn layout(i: &Inputs) -> Vec<Row> {
     let statuses = ordered_statuses(i.replica);
     let by_id: Vec<(String, StatusCategory)> =
         statuses.iter().map(|(id, c, _)| (id.clone(), *c)).collect();
-    let entries: Vec<Entry> = i
-        .replica
-        .items
-        .values()
-        .filter(|item| !item.spec.archived)
-        .filter_map(|item| {
-            let id = &item.spec.issue;
-            let head = i.replica.issues.get(id)?;
-            if i.pending.touches(id) {
-                let view = i.pending.view(i.replica, id)?;
-                Some(Entry {
-                    id,
-                    issue: Cow::Owned(view.issue),
-                    item: Cow::Owned(view.item),
-                })
-            } else {
-                Some(Entry {
-                    id,
-                    issue: Cow::Borrowed(&head.spec),
-                    item: Cow::Borrowed(&item.spec),
-                })
-            }
-        })
-        // Issues being created show at once, as drafts (D103).
-        .chain(i.pending.drafts().map(|(id, issue, item)| Entry {
-            id,
-            issue: Cow::Borrowed(issue),
-            item: Cow::Borrowed(item),
-        }))
+    let entries: Vec<Entry> = entries(i.replica, i.pending)
+        .into_iter()
         .filter(|e| in_scope(e, i, &by_id))
         .filter(|e| i.query.is_none_or(|q| q.matches(e.id, &e.issue, &e.item)))
         .collect();
@@ -355,8 +416,8 @@ pub fn layout(i: &Inputs) -> Vec<Row> {
     };
     let mut groups: BTreeMap<(usize, GroupValue), Vec<&Entry>> = BTreeMap::new();
     for e in entries.iter().filter(|e| !nested_under(e)) {
-        let value = group_of(e, i, &statuses);
-        groups.entry((group_rank(&value, i), value)).or_default().push(e);
+        let value = group_of(e, i.display.grouping, i.replica, &statuses);
+        groups.entry((group_rank(&value, i.replica), value)).or_default().push(e);
     }
     let by_issue: BTreeMap<&IssueId, &Entry> = entries.iter().map(|e| (e.id, e)).collect();
     let mut rows = Vec::new();
@@ -370,10 +431,10 @@ pub fn layout(i: &Inputs) -> Vec<Row> {
             rows.extend(items);
             continue;
         }
-        let key = group_key(&value, i, &statuses);
+        let key = group_key(&value, i.replica, &statuses);
         let folded = i.folded.contains(&key);
         rows.push(Row::Header {
-            label: group_label(&value, i, &statuses),
+            label: group_label(&value, i.replica, &statuses),
             key,
             count: items.len(),
             folded,
@@ -384,6 +445,38 @@ pub fn layout(i: &Inputs) -> Vec<Row> {
         }
     }
     rows
+}
+
+/// Every non-archived item's issue through the overlay, then the drafts (D103).
+pub(crate) fn entries<'a>(replica: &'a Replica, pending: &'a Pending) -> Vec<Entry<'a>> {
+    replica
+        .items
+        .values()
+        .filter(|item| !item.spec.archived)
+        .filter_map(|item| {
+            let id = &item.spec.issue;
+            let head = replica.issues.get(id)?;
+            if pending.touches(id) {
+                let view = pending.view(replica, id)?;
+                Some(Entry {
+                    id,
+                    issue: Cow::Owned(view.issue),
+                    item: Cow::Owned(view.item),
+                })
+            } else {
+                Some(Entry {
+                    id,
+                    issue: Cow::Borrowed(&head.spec),
+                    item: Cow::Borrowed(&item.spec),
+                })
+            }
+        })
+        .chain(pending.drafts().map(|(id, issue, item)| Entry {
+            id,
+            issue: Cow::Borrowed(issue),
+            item: Cow::Borrowed(item),
+        }))
+        .collect()
 }
 
 /// `e`'s row, then its shown sub-issues' rows beneath it when nesting.
@@ -428,9 +521,13 @@ pub(crate) fn in_scope(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategor
     }
 }
 
-pub(crate) fn group_of(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> GroupValue {
-    let replica = i.replica;
-    match i.display.grouping {
+pub(crate) fn group_of(
+    e: &Entry,
+    grouping: Grouping,
+    replica: &Replica,
+    statuses: &[(String, StatusCategory, String)],
+) -> GroupValue {
+    match grouping {
         Grouping::Status => GroupValue::Status(
             e.item
                 .status
@@ -467,21 +564,21 @@ pub(crate) fn group_of(e: &Entry, i: &Inputs, statuses: &[(String, StatusCategor
 }
 
 /// Where a group goes: "none" groups go last, except "No status", which sits with the backlog.
-pub(crate) fn group_rank(value: &GroupValue, i: &Inputs) -> usize {
+pub(crate) fn group_rank(value: &GroupValue, replica: &Replica) -> usize {
     match value {
         GroupValue::Status(None) => 0,
         GroupValue::Status(Some(n)) => n + 1,
         GroupValue::Priority(Some(p)) => Priority::ALL.iter().position(|x| x == p).unwrap_or(0),
         GroupValue::Cycle(Some(n)) => {
             // Newest cycle first: current and upcoming work above the past.
-            let len = i
-                .replica
+            let len = replica
                 .workspace
                 .as_ref()
                 .map_or(0, |w| w.spec.iterations.len());
             len.saturating_sub(*n)
         }
         GroupValue::Priority(None)
+        | GroupValue::Parent(None)
         | GroupValue::Cycle(None)
         | GroupValue::Assignee(None)
         | GroupValue::Label(None) => usize::MAX,
@@ -490,19 +587,20 @@ pub(crate) fn group_rank(value: &GroupValue, i: &Inputs) -> usize {
 }
 
 /// What folding remembers a group by: stable across status reorderings.
-pub(crate) fn group_key(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
+pub(crate) fn group_key(value: &GroupValue, replica: &Replica, statuses: &[(String, StatusCategory, String)]) -> String {
     match value {
         GroupValue::Status(Some(n)) => format!("status:{}", statuses[*n].0),
         GroupValue::Cycle(Some(n)) => {
-            let ws = i.replica.workspace.as_ref();
+            let ws = replica.workspace.as_ref();
             let id = ws.and_then(|w| w.spec.iterations.get(*n)).map(|it| it.id.to_string());
             format!("cycle:{}", id.unwrap_or_default())
         }
+        GroupValue::Parent(Some(p)) => format!("parent:{p}"),
         other => format!("{other:?}"),
     }
 }
 
-pub(crate) fn group_label(value: &GroupValue, i: &Inputs, statuses: &[(String, StatusCategory, String)]) -> String {
+pub(crate) fn group_label(value: &GroupValue, replica: &Replica, statuses: &[(String, StatusCategory, String)]) -> String {
     match value {
         GroupValue::Status(Some(n)) => statuses[*n].2.clone(),
         GroupValue::Status(None) => "No status".into(),
@@ -511,8 +609,7 @@ pub(crate) fn group_label(value: &GroupValue, i: &Inputs, statuses: &[(String, S
         GroupValue::Priority(Some(p)) => priority_label(*p).into(),
         GroupValue::Priority(None) => "No priority".into(),
         GroupValue::Repo(name) => name.clone(),
-        GroupValue::Cycle(Some(n)) => i
-            .replica
+        GroupValue::Cycle(Some(n)) => replica
             .workspace
             .as_ref()
             .and_then(|w| w.spec.iterations.get(*n))
@@ -520,6 +617,8 @@ pub(crate) fn group_label(value: &GroupValue, i: &Inputs, statuses: &[(String, S
         GroupValue::Cycle(None) => "No cycle".into(),
         GroupValue::Label(Some(name)) => name.clone(),
         GroupValue::Label(None) => "No label".into(),
+        GroupValue::Parent(Some(p)) => replica.issues.get(p).map_or_else(String::new, |i| i.spec.title.clone()),
+        GroupValue::Parent(None) => "No parent".into(),
         GroupValue::Results => "Results".into(),
         GroupValue::All => String::new(),
     }
@@ -564,13 +663,13 @@ pub(crate) fn compare(a: &Entry, b: &Entry, order: Order) -> Ordering {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use circular_types::api::SnapshotLine;
     use circular_types::*;
 
-    fn t(h: u32) -> DateTime<Utc> {
+    pub(crate) fn t(h: u32) -> DateTime<Utc> {
         format!("2026-12-12T{h:02}:00:00Z").parse().unwrap()
     }
 
@@ -607,17 +706,19 @@ mod tests {
         obj(ws(), spec)
     }
 
-    struct Issue_ {
-        id: &'static str,
-        status: Option<&'static str>,
-        priority: Option<Priority>,
-        position: &'static str,
-        assignee: Option<&'static str>,
-        parent: Option<&'static str>,
-        updated: u32,
+    pub(crate) struct Issue_ {
+        pub id: &'static str,
+        pub status: Option<&'static str>,
+        pub priority: Option<Priority>,
+        pub position: &'static str,
+        pub assignee: Option<&'static str>,
+        pub parent: Option<&'static str>,
+        pub updated: u32,
+        /// The hour of 2026-12-12 it closed, if it did.
+        pub closed: Option<u32>,
     }
 
-    fn issue(id: &'static str, status: Option<&'static str>, position: &'static str) -> Issue_ {
+    pub(crate) fn issue(id: &'static str, status: Option<&'static str>, position: &'static str) -> Issue_ {
         Issue_ {
             id,
             status,
@@ -626,10 +727,11 @@ mod tests {
             assignee: None,
             parent: None,
             updated: 0,
+            closed: None,
         }
     }
 
-    fn replica(issues: &[Issue_]) -> Replica {
+    pub(crate) fn replica(issues: &[Issue_]) -> Replica {
         let mut lines = vec![
             SnapshotLine::Header {
                 version: 1,
@@ -660,7 +762,11 @@ mod tests {
                 "number": 1,
                 "title": x.id,
                 "meta": {"state": "absent"},
-                "state": {"state": "open"},
+                "state": match x.closed {
+                    Some(_) => serde_json::json!({"state": "closed", "reason": "completed"}),
+                    None => serde_json::json!({"state": "open"}),
+                },
+                "closed_at": x.closed.map(t),
                 "assignees": x.assignee.map(|a| vec![format!("U_{a}")]).unwrap_or_default(),
                 "parent": x.parent,
                 "sub_issues": subs,

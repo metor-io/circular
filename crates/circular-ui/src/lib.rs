@@ -9,6 +9,7 @@
 //! the pages.
 
 pub mod app;
+pub mod board;
 pub mod keys;
 pub mod layout;
 pub mod platform;

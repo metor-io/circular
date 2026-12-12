@@ -128,6 +128,11 @@ pub enum Route {
         ws: Slug,
         tab: MyTab,
     },
+    /// The board (plan 08): the Project's columns by status.
+    Board {
+        ws: Slug,
+        q: String,
+    },
     Issue {
         ws: Slug,
         issue: IssuePath,
@@ -145,6 +150,7 @@ pub enum Route {
 pub enum Section {
     MyIssues,
     Issues,
+    Board,
     Settings,
     Account,
     None,
@@ -165,6 +171,7 @@ impl Route {
         match self {
             Self::Issues { ws, .. }
             | Self::MyIssues { ws, .. }
+            | Self::Board { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => Some(ws),
             _ => None,
@@ -177,6 +184,7 @@ impl Route {
         match &mut self {
             Self::Issues { ws, .. }
             | Self::MyIssues { ws, .. }
+            | Self::Board { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => *ws = slug,
             _ => {}
@@ -188,6 +196,7 @@ impl Route {
         match self {
             Self::Issues { .. } | Self::Issue { .. } => Section::Issues,
             Self::MyIssues { .. } => Section::MyIssues,
+            Self::Board { .. } => Section::Board,
             Self::WorkspaceSettings { .. } => Section::Settings,
             Self::Account => Section::Account,
             _ => Section::None,
@@ -203,6 +212,7 @@ impl Route {
             Self::Account => "Settings".into(),
             Self::Issues { .. } => "Issues".into(),
             Self::MyIssues { .. } => "My issues".into(),
+            Self::Board { .. } => "Board".into(),
             Self::Issue { issue, .. } => format!("{}#{}", issue.repo, issue.number),
             Self::WorkspaceSettings { tab, .. } => format!("{} settings", tab.label()),
             Self::NotFound(_) => "Not found".into(),
@@ -243,6 +253,10 @@ impl Route {
             ["my-issues"] => Self::MyIssues {
                 ws,
                 tab: param("tab").and_then(MyTab::parse).unwrap_or_default(),
+            },
+            ["board"] => Self::Board {
+                ws,
+                q: param("q").unwrap_or_default().to_string(),
             },
             ["issue", owner, repo, number] => match number.parse() {
                 Ok(number) if number > 0 => Self::Issue {
@@ -301,6 +315,11 @@ impl fmt::Display for Route {
                 MyTab::Assigned => write!(f, "/{ws}/my-issues"),
                 tab => write!(f, "/{ws}/my-issues?tab={}", tab.as_str()),
             },
+            Self::Board { ws, q } if q.is_empty() => write!(f, "/{ws}/board"),
+            Self::Board { ws, q } => {
+                let query = form_urlencoded::Serializer::new(String::new()).append_pair("q", q).finish();
+                write!(f, "/{ws}/board?{query}")
+            }
             Self::Issue { ws, issue } => write!(
                 f,
                 "/{ws}/issue/{}/{}/{}",
@@ -344,6 +363,14 @@ mod tests {
             Route::MyIssues {
                 ws: ws.clone(),
                 tab: MyTab::Created,
+            },
+            Route::Board {
+                ws: ws.clone(),
+                q: String::new(),
+            },
+            Route::Board {
+                ws: ws.clone(),
+                q: "assignee:@me & more".into(),
             },
             Route::Issue {
                 ws: ws.clone(),
