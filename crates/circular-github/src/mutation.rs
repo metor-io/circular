@@ -78,6 +78,13 @@ pub enum Mutation {
         item: String,
         field: String,
     },
+    /// Sets, or with `None` clears, an issue field on an issue: how a Project field backed by
+    /// one is written. A single select names the issue field's option.
+    SetIssueField {
+        issue: String,
+        field: String,
+        value: Option<FieldInput>,
+    },
     /// Places the item after `after`, or first.
     MoveItem {
         project: String,
@@ -141,6 +148,9 @@ impl Mutation {
                 "ClearProjectV2ItemFieldValueInput",
                 "projectV2Item { id }",
             ),
+            Self::SetIssueField { .. } => {
+                ("setIssueFieldValue", "SetIssueFieldValueInput", "issue { id }")
+            }
             Self::MoveItem { .. } => (
                 "updateProjectV2ItemPosition",
                 "UpdateProjectV2ItemPositionInput",
@@ -271,6 +281,23 @@ impl Mutation {
                 put("projectId", json!(project));
                 put("itemId", json!(item));
                 put("fieldId", json!(field));
+            }
+            Self::SetIssueField { issue, field, value } => {
+                put("issueId", json!(issue));
+                let mut f = json!({"fieldId": field});
+                let key = |v: &FieldInput| match v {
+                    FieldInput::SingleSelect(o) => ("singleSelectOptionId", json!(o)),
+                    FieldInput::Number(n) => ("numberValue", json!(n)),
+                    FieldInput::Date(d) => ("dateValue", json!(d)),
+                    // Issue fields have no iterations; a text value is the nearest.
+                    FieldInput::Iteration(t) | FieldInput::Text(t) => ("textValue", json!(t)),
+                };
+                let (k, v) = match value {
+                    Some(value) => key(value),
+                    None => ("delete", json!(true)),
+                };
+                f[k] = v;
+                put("issueFields", json!([f]));
             }
             Self::MoveItem {
                 project,
@@ -432,5 +459,35 @@ impl GitHub {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_field_writes() {
+        let set = Mutation::SetIssueField {
+            issue: "I_1".into(),
+            field: "IFSS_prio".into(),
+            value: Some(FieldInput::SingleSelect("IFO_hi".into())),
+        };
+        let clear = Mutation::SetIssueField {
+            issue: "I_1".into(),
+            field: "IFD_start".into(),
+            value: None,
+        };
+        let (text, vars) = document(&[set, clear]);
+        assert!(text.contains("$v0: SetIssueFieldValueInput!"), "{text}");
+        assert!(text.contains("m1: setIssueFieldValue(input: $v1) { issue { id } }"), "{text}");
+        assert_eq!(
+            vars,
+            json!({
+                "v0": {"issueId": "I_1",
+                       "issueFields": [{"fieldId": "IFSS_prio", "singleSelectOptionId": "IFO_hi"}]},
+                "v1": {"issueId": "I_1", "issueFields": [{"fieldId": "IFD_start", "delete": true}]},
+            })
+        );
     }
 }

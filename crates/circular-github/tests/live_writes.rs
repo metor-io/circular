@@ -95,7 +95,7 @@ impl Live {
         p.fields
             .items()
             .find_map(|f| match f {
-                GhField::SingleSelect { id, name, options } if name == "Status" => {
+                GhField::SingleSelect { id, name, options, .. } if name == "Status" => {
                     Some((id.clone(), options.clone()))
                 }
                 _ => None,

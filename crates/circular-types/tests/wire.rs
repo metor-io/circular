@@ -346,6 +346,13 @@ fn workspace_and_member() {
                 }),
                 admins_team: None,
             },
+            issue_fields: BTreeMap::from([(
+                node("PVTSSF_prio"),
+                IssueFieldRef {
+                    id: "IFSS_kwDOprio".into(),
+                    options: BTreeMap::from([(node("o1"), "IFSSO_urgent".into())]),
+                },
+            )]),
         },
         envelope(
             ws_id.as_str(),
@@ -369,6 +376,8 @@ fn workspace_and_member() {
                 "estimate_scale": "t_shirt",
                 "auto_add_repos": ["R_kgDOrepo"],
                 "access": {"members_team": {"id": "T_kwDOteam", "slug": "eng"}},
+                "issue_fields": {"PVTSSF_prio": {"id": "IFSS_kwDOprio",
+                                                 "options": {"o1": "IFSSO_urgent"}}},
             }),
         ),
     );

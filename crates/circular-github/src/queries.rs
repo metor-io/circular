@@ -51,6 +51,12 @@ fragment ItemFull on ProjectV2Item {
     ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { id } } }
     ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2FieldCommon { id } } }
     ... on ProjectV2ItemFieldIterationValue { iterationId field { ... on ProjectV2FieldCommon { id } } }
+    ... on ProjectV2ItemIssueFieldValue { field { ... on ProjectV2FieldCommon { id } }
+      issueFieldValue { __typename
+        ... on IssueFieldTextValue { text: value }
+        ... on IssueFieldNumberValue { number: value }
+        ... on IssueFieldDateValue { date: value }
+        ... on IssueFieldSingleSelectValue { optionId } } }
   } }
 }"
         )
@@ -516,6 +522,33 @@ pub enum GhFieldValue {
         iteration_id: Option<String>,
         field: FieldRef,
     },
+    /// A value of a field backed by an issue field. A single select's option is the issue
+    /// field's, not the Project's.
+    #[serde(rename = "ProjectV2ItemIssueFieldValue")]
+    Issue {
+        field: FieldRef,
+        #[serde(rename = "issueFieldValue")]
+        value: Option<GhIssueFieldValue>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// An issue field's value.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "__typename")]
+pub enum GhIssueFieldValue {
+    #[serde(rename = "IssueFieldTextValue")]
+    Text { text: String },
+    #[serde(rename = "IssueFieldNumberValue")]
+    Number { number: f64 },
+    #[serde(rename = "IssueFieldDateValue")]
+    Date { date: NaiveDate },
+    #[serde(rename = "IssueFieldSingleSelectValue")]
+    SingleSelect {
+        #[serde(rename = "optionId")]
+        option_id: Option<String>,
+    },
     #[serde(other)]
     Other,
 }
@@ -606,12 +639,16 @@ pub enum GhField {
         name: String,
         #[serde(rename = "dataType")]
         data_type: String,
+        #[serde(rename = "issueField", default)]
+        issue_field: Option<GhIssueField>,
     },
     #[serde(rename = "ProjectV2SingleSelectField")]
     SingleSelect {
         id: String,
         name: String,
         options: Vec<GhOption>,
+        #[serde(rename = "issueField", default)]
+        issue_field: Option<GhIssueField>,
     },
     #[serde(rename = "ProjectV2IterationField")]
     Iteration {
@@ -633,6 +670,21 @@ impl GhField {
             Self::Other => None,
         }
     }
+}
+
+/// The organization issue field behind a Project field.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhIssueField {
+    pub id: String,
+    /// A single select's options.
+    #[serde(default)]
+    pub options: Vec<GhIssueFieldOption>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhIssueFieldOption {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -672,8 +724,9 @@ impl Query for ProjectDefinitionQuery {
         "query ProjectDefinition($id: ID!) { node(id: $id) { __typename ... on ProjectV2 {
   id title number owner { ... on Organization { login } }
   fields(first: 50) { nodes { __typename
-    ... on ProjectV2Field { id name dataType }
-    ... on ProjectV2SingleSelectField { id name options { id name color } }
+    ... on ProjectV2Field { id name dataType issueField { ... on Node { id } } }
+    ... on ProjectV2SingleSelectField { id name options { id name color }
+      issueField { ... on Node { id } ... on IssueFieldSingleSelect { options { id name } } } }
     ... on ProjectV2IterationField { id name configuration {
       iterations { id title startDate duration }
       completedIterations { id title startDate duration } } }

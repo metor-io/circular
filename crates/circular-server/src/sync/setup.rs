@@ -172,6 +172,7 @@ impl FoundProject {
             estimate_scale: EstimateScale::default(),
             auto_add_repos: Vec::new(),
             access: Default::default(),
+            issue_fields: Default::default(),
         };
         let mut ws = map::definition(&self.project, &stored);
         if ws.default_done.is_none() {
@@ -232,13 +233,14 @@ fn field(f: &GhField) -> Option<ProjectField> {
             id,
             name,
             data_type,
+            ..
         } => ProjectField {
             id: FieldId::from(id.clone()),
             name: name.clone(),
             data_type: data_type.clone(),
             options: Vec::new(),
         },
-        GhField::SingleSelect { id, name, options } => ProjectField {
+        GhField::SingleSelect { id, name, options, .. } => ProjectField {
             id: FieldId::from(id.clone()),
             name: name.clone(),
             data_type: "SINGLE_SELECT".into(),

@@ -47,6 +47,11 @@ pub struct Workspace {
     /// The teams that admit members (D74).
     #[serde(default)]
     pub access: Access,
+    /// The Project fields GitHub backs with one of the organization's issue fields, by Project
+    /// field. Their values belong to the issue, and GitHub only takes writes to them through
+    /// the issue (`setIssueFieldValue`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub issue_fields: BTreeMap<FieldId, IssueFieldRef>,
 }
 spec!(Workspace, Workspace, WorkspaceId, unscoped);
 
@@ -87,6 +92,17 @@ pub struct FieldMapping {
     /// An iteration field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle: Option<FieldId>,
+}
+
+/// The issue field behind a Project field.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueFieldRef {
+    /// The issue field's node id.
+    pub id: String,
+    /// A single-select field's options: each Project option's issue field option, matched by
+    /// name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<OptionId, String>,
 }
 
 /// The single-select field holding priority, and which option is which level (D36).

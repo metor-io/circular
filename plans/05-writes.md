@@ -394,3 +394,19 @@ It reads the Project definition again, writes the new field ids into the workspa
     each run leaves two closed issues behind. Creating fields isn't covered live, since the
     test Project would keep them; whether GitHub accepts `ITERATION` in
     `createProjectV2Field` is still unconfirmed (§8 allows for it failing).
+
+### Issue-backed Project fields (2026-12-12)
+
+GitHub lets a Project field be backed by one of the org's issue fields. Values of such a field
+live on the issue: `updateProjectV2ItemFieldValue` refuses them, and items report them as
+`ProjectV2ItemIssueFieldValue`. The user chose to keep the link in the workspace:
+
+- **Stored link.** `Workspace.issue_fields` maps each backed Project field to its issue field's
+  id. For a single select, it also maps each Project option to the issue field's option of the
+  same name. `map::definition` rebuilds it whenever the Project's definition is read. It is
+  omitted when empty, so older workspaces read unchanged.
+- **Reads.** The item query asks for `ProjectV2ItemIssueFieldValue`, and `map::field_value`
+  turns it into the ordinary `FieldValue`. An issue option becomes its Project option.
+- **Writes.** `edit::field_mutation` is the one place a field write is built. For a backed field
+  it sends `setIssueFieldValue` on the issue, translating the option. A clear sends
+  `delete: true`.

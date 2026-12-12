@@ -47,6 +47,6 @@ pub use write::{
     JobState, Move, PatchError, SetEdit, StateChange, StatusSync, Workflow, WriteJob, WriteResult,
 };
 pub use workspace::{
-    Access, EstimateScale, FieldMapping, Iteration, Member, MemberSources, PriorityField,
+    Access, EstimateScale, FieldMapping, IssueFieldRef, Iteration, Member, MemberSources, PriorityField,
     ProjectRef, Role, StatusCategory, StatusOption, TeamRef, Workspace,
 };

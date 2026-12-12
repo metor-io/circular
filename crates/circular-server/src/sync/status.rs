@@ -12,7 +12,7 @@ use circular_types::{
 };
 
 use super::SyncEngine;
-use super::edit::close_reason;
+use super::edit::{close_reason, field_mutation};
 use super::store::{self, select_objects};
 use crate::error::Result;
 
@@ -290,12 +290,13 @@ impl SyncEngine {
                 let Some(field) = &t.ws.spec.mapping.status else {
                     return Ok(());
                 };
-                Mutation::SetField {
-                    project: t.ws.spec.project.id.as_str().to_owned(),
-                    item: t.item.id.as_str().to_owned(),
-                    field: field.as_str().to_owned(),
-                    value: FieldInput::SingleSelect(option.as_str().to_owned()),
-                }
+                field_mutation(
+                    &t.ws.spec,
+                    t.item.id.as_str(),
+                    issue.as_str(),
+                    field,
+                    Some(FieldInput::SingleSelect(option.as_str().to_owned())),
+                )
             }
         };
         self.system_write(installation, m).await?;
@@ -330,15 +331,16 @@ impl SyncEngine {
         ) else {
             return Ok(());
         };
-        if self.stored_item(ws, item).await?.is_none() {
+        let Some(stored) = self.stored_item(ws, item).await? else {
             return Ok(());
-        }
-        let m = Mutation::SetField {
-            project: workspace.spec.project.id.as_str().to_owned(),
-            item: item.as_str().to_owned(),
-            field: field.as_str().to_owned(),
-            value: FieldInput::SingleSelect(option.as_str().to_owned()),
         };
+        let m = field_mutation(
+            &workspace.spec,
+            item.as_str(),
+            stored.spec.issue.as_str(),
+            &field,
+            Some(FieldInput::SingleSelect(option.as_str().to_owned())),
+        );
         self.system_write(workspace.spec.installation_id, m).await?;
         self.record_intent(item.as_str(), option, true).await?;
         let p = Provenance::new(FieldSource::Circular);

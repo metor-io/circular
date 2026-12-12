@@ -425,7 +425,7 @@ impl SyncEngine {
                 });
             }
         }
-        out.extend(item_mutations(&t.ws.spec, t.item.id.as_str(), patch)?);
+        out.extend(item_mutations(&t.ws.spec, t.item.id.as_str(), &id, patch)?);
         if let Some(m) = &patch.position {
             let after = match &m.after {
                 Some(a) => {
@@ -702,32 +702,55 @@ impl SyncEngine {
     }
 }
 
-/// The Project-field mutations for `patch` on `item`. Position is handled by the caller.
+/// The mutation that sets `value` on Project field `field` of `item`, or clears it with `None`.
+/// GitHub refuses Project writes to a field an issue field backs, so those go to `issue`.
+pub(crate) fn field_mutation(
+    ws: &Workspace,
+    item: &str,
+    issue: &str,
+    field: &circular_types::FieldId,
+    value: Option<FieldInput>,
+) -> Mutation {
+    if let Some(backing) = ws.issue_fields.get(field) {
+        let value = value.map(|v| match v {
+            FieldInput::SingleSelect(o) => FieldInput::SingleSelect(
+                backing
+                    .options
+                    .get(&circular_types::OptionId::from(o.clone()))
+                    .cloned()
+                    .unwrap_or(o),
+            ),
+            other => other,
+        });
+        return Mutation::SetIssueField {
+            issue: issue.to_owned(),
+            field: backing.id.clone(),
+            value,
+        };
+    }
+    let project = ws.project.id.as_str().to_owned();
+    let (item, field) = (item.to_owned(), field.as_str().to_owned());
+    match value {
+        Some(value) => Mutation::SetField { project, item, field, value },
+        None => Mutation::ClearField { project, item, field },
+    }
+}
+
+/// The Project-field mutations for `patch` on `item`, whose issue is `issue`. Position is
+/// handled by the caller.
 pub(crate) fn item_mutations(
     ws: &Workspace,
     item: &str,
+    issue: &str,
     patch: &IssuePatch,
 ) -> Result<Vec<Mutation>> {
-    let project = ws.project.id.as_str().to_owned();
     let m = &ws.mapping;
     let mut out = Vec::new();
     let mut field = |fid: Option<&circular_types::FieldId>, value: Option<FieldInput>| {
         let Some(fid) = fid else {
             return Err(invalid("that field isn't mapped in this workspace"));
         };
-        out.push(match value {
-            Some(value) => Mutation::SetField {
-                project: project.clone(),
-                item: item.to_owned(),
-                field: fid.as_str().to_owned(),
-                value,
-            },
-            None => Mutation::ClearField {
-                project: project.clone(),
-                item: item.to_owned(),
-                field: fid.as_str().to_owned(),
-            },
-        });
+        out.push(field_mutation(ws, item, issue, fid, value));
         Ok(())
     };
     let date = |d: chrono::NaiveDate| FieldInput::Date(d.format("%Y-%m-%d").to_string());

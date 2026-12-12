@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use circular_github::queries::{
-    GhActor, GhComment, GhField, GhFieldValue, GhIssue, GhIssueState, GhItem, GhLabel, GhMilestone,
+    GhActor, GhComment, GhField, GhFieldValue, GhIssue, GhIssueFieldValue, GhIssueState, GhItem, GhLabel, GhMilestone,
     GhProject, GhRepo, GhUser,
 };
 use circular_types::{
-    CloseReason, Comment, CommentId, FieldId, FieldValue, Issue, IssueId, IssueRef, IssueState,
+    CloseReason, Comment, CommentId, FieldId, FieldValue, Issue, IssueFieldRef, IssueId, IssueRef, IssueState,
     Iteration, IterationId, Label, LabelId, MetaState, Milestone, MilestoneId, OptionId,
     ProjectItem, Repo, RepoId, StatusCategory, StatusOption, User, UserId, Workspace, WorkspaceId,
 };
@@ -178,7 +178,7 @@ pub fn item(
     let (ws_id, ws) = workspace;
     let mut fields = BTreeMap::new();
     for v in gh.field_values.items() {
-        if let Some((field, value)) = field_value(v) {
+        if let Some((field, value)) = field_value(v, ws) {
             fields.insert(field, value);
         }
     }
@@ -217,8 +217,28 @@ pub fn item(
     }
 }
 
-fn field_value(v: &GhFieldValue) -> Option<(FieldId, FieldValue)> {
+fn field_value(v: &GhFieldValue, ws: &Workspace) -> Option<(FieldId, FieldValue)> {
     let (field, value) = match v {
+        GhFieldValue::Issue { field, value } => {
+            let id = FieldId::from(field.id.clone()?);
+            let value = match value.as_ref()? {
+                GhIssueFieldValue::Text { text } => FieldValue::Text { text: text.clone() },
+                GhIssueFieldValue::Number { number } => FieldValue::Number { number: *number },
+                GhIssueFieldValue::Date { date } => FieldValue::Date { date: *date },
+                // The issue field's option, as the Project option of the same name.
+                GhIssueFieldValue::SingleSelect { option_id } => {
+                    let theirs = option_id.as_deref()?;
+                    let option = ws
+                        .issue_fields
+                        .get(&id)
+                        .and_then(|f| f.options.iter().find(|(_, o)| o.as_str() == theirs))
+                        .map_or_else(|| OptionId::from(theirs.to_owned()), |(ours, _)| ours.clone());
+                    FieldValue::SingleSelect { option }
+                }
+                GhIssueFieldValue::Other => return None,
+            };
+            return Some((id, value));
+        }
         GhFieldValue::Text { text, field } => (
             field,
             FieldValue::Text {
@@ -338,7 +358,32 @@ pub fn definition(gh: &GhProject, stored: &Workspace) -> Workspace {
         }
         _ => Vec::new(),
     };
+    ws.issue_fields = issue_fields(gh);
     ws
+}
+
+/// The Project's fields that issue fields back, each with its options matched by name.
+fn issue_fields(gh: &GhProject) -> BTreeMap<FieldId, IssueFieldRef> {
+    gh.fields
+        .items()
+        .filter_map(|f| {
+            let (id, theirs, options) = match f {
+                GhField::Plain { id, issue_field, .. } => (id, issue_field.as_ref()?, &[][..]),
+                GhField::SingleSelect { id, issue_field, options, .. } => {
+                    (id, issue_field.as_ref()?, options.as_slice())
+                }
+                _ => return None,
+            };
+            let options = options
+                .iter()
+                .filter_map(|o| {
+                    let matched = theirs.options.iter().find(|t| t.name == o.name)?;
+                    Some((OptionId::from(o.id.clone()), matched.id.clone()))
+                })
+                .collect();
+            Some((FieldId::from(id.clone()), IssueFieldRef { id: theirs.id.clone(), options }))
+        })
+        .collect()
 }
 
 /// A category for a status option sync hasn't seen, from its name (gap-fill 3).
@@ -490,6 +535,7 @@ mod tests {
             estimate_scale: EstimateScale::default(),
             auto_add_repos: Vec::new(),
             access: Default::default(),
+            issue_fields: Default::default(),
         }
     }
 
@@ -563,6 +609,69 @@ mod tests {
         assert_eq!(ws.mapping.priority, None);
         assert_eq!(ws.mapping.start, None);
         assert!(ws.mapping.estimate.is_some());
+    }
+
+    /// GitHub backs priority and start with issue fields: the definition records them, item
+    /// values read through them, and writes go to the issue.
+    #[test]
+    fn issue_backed_fields() {
+        let gh: GhProject = serde_json::from_value(json!({
+            "id": "PVT_1", "title": "Roadmap", "number": 1, "owner": {"login": "metor-io"},
+            "fields": {"nodes": [
+                {"__typename": "ProjectV2SingleSelectField", "id": "F_status", "name": "Status",
+                 "options": [{"id": "s_doing", "name": "Doing", "color": "RED"}], "issueField": null},
+                {"__typename": "ProjectV2SingleSelectField", "id": "F_prio", "name": "Priority",
+                 "options": [{"id": "p_hi", "name": "High", "color": "RED"}],
+                 "issueField": {"id": "IFSS_prio", "options": [{"id": "IFO_hi", "name": "High"}]}},
+                {"__typename": "ProjectV2Field", "id": "F_est", "name": "Estimate", "dataType": "NUMBER"},
+                {"__typename": "ProjectV2Field", "id": "F_start", "name": "Start", "dataType": "DATE",
+                 "issueField": {"id": "IFD_start"}}
+            ]},
+            "workflows": {"nodes": []}
+        }))
+        .unwrap();
+        let ws = definition(&gh, &workspace());
+        let prio = FieldId::from("F_prio".to_owned());
+        let start = FieldId::from("F_start".to_owned());
+        assert_eq!(ws.issue_fields.keys().collect::<Vec<_>>(), [&prio, &start]);
+        assert_eq!(ws.issue_fields[&prio].id, "IFSS_prio");
+        assert_eq!(ws.issue_fields[&prio].options[&OptionId::from("p_hi".to_owned())], "IFO_hi");
+
+        let item_gh: GhItem = serde_json::from_value(json!({
+            "id": "PVTI_1", "type": "ISSUE", "isArchived": false, "updatedAt": "2026-12-02T00:00:00Z",
+            "project": {"id": "PVT_1"}, "content": {"__typename": "Issue", "id": "I_1"},
+            "fieldValues": {"nodes": [
+                {"__typename": "ProjectV2ItemIssueFieldValue", "field": {"id": "F_prio"},
+                 "issueFieldValue": {"__typename": "IssueFieldSingleSelectValue", "optionId": "IFO_hi"}},
+                {"__typename": "ProjectV2ItemIssueFieldValue", "field": {"id": "F_start"},
+                 "issueFieldValue": {"__typename": "IssueFieldDateValue", "date": "2026-12-14"}}
+            ]}
+        }))
+        .unwrap();
+        let ws_id = WorkspaceId::parse("ws_01JF0000000000000000000000").unwrap();
+        let it = item(&item_gh, IssueId::from("I_1".to_owned()), (&ws_id, &ws), "V".into());
+        assert_eq!(it.priority, Some(Priority::High));
+        assert_eq!(it.start, chrono::NaiveDate::from_ymd_opt(2026, 12, 14));
+
+        use super::super::edit::field_mutation;
+        use circular_github::mutation::{FieldInput, Mutation};
+        let set = |f: &FieldId, v| field_mutation(&ws, "PVTI_1", "I_1", f, v);
+        assert_eq!(
+            set(&prio, Some(FieldInput::SingleSelect("p_hi".into()))),
+            Mutation::SetIssueField {
+                issue: "I_1".into(),
+                field: "IFSS_prio".into(),
+                value: Some(FieldInput::SingleSelect("IFO_hi".into())),
+            }
+        );
+        assert_eq!(
+            set(&start, None),
+            Mutation::SetIssueField { issue: "I_1".into(), field: "IFD_start".into(), value: None }
+        );
+        assert!(matches!(
+            set(&FieldId::from("F_status".to_owned()), Some(FieldInput::SingleSelect("s_doing".into()))),
+            Mutation::SetField { .. }
+        ));
     }
 
     #[test]
