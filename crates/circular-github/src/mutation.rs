@@ -111,6 +111,11 @@ pub struct MutationError {
 }
 
 impl MutationError {
+    /// Whether GitHub refused a Project field write because an issue field backs the field.
+    pub fn needs_issue_field(&self) -> bool {
+        self.message.contains("updateIssueFieldValue")
+    }
+
     /// Whether GitHub refused for lack of permission.
     pub fn is_forbidden(&self) -> bool {
         matches!(self.kind.as_deref(), Some("FORBIDDEN" | "INSUFFICIENT_SCOPES"))

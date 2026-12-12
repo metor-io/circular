@@ -218,6 +218,11 @@ impl SyncEngine {
         let labels: Vec<String> = batch.iter().map(label).collect();
         let failure = batch_error(results, &labels);
         let installation = t.installation();
+        // GitHub backed a field with an issue field since the definition was read: read it
+        // again, so the next write goes through the issue.
+        if results.iter().any(|r| r.as_ref().is_err_and(MutationError::needs_issue_field)) {
+            self.refetch_project(&t.ws.id, p).await?;
+        }
         if patch.touches_issue() {
             self.refetch_issue(installation, t.issue.id.as_str(), None, p)
                 .await?;
