@@ -403,8 +403,9 @@ The crate builds for wasm (D50). It has three parts.
 12. **Watch semantics in tests:** a watch starts at the hub's head, which can trail the newest
     commit by a horizon tick. Events in that gap arrive live after `caught_up`, not in the
     backlog, so tests wait for the event itself.
-13. **Found, not fixed: concurrent upserts of one shared object can fail.** Two sync tasks
-    inserting the same repo or user at once (for instance bootstrap's sweep and a worker's refetch)
-    hit `objects_pkey` (`23505`). That error isn't retryable, so the target fails and is retried
-    by the queue. This is plan 02 behaviour; the API tests avoid it by waiting for bootstrap
-    before draining.
+13. **Concurrent upserts of one mirrored object retry.** Two sync tasks inserting the same repo
+    or user at once (bootstrap's sweep and a worker's refetch, say) used to fail the loser on
+    `objects_pkey` (`23505`). `ServerError::is_retryable` now counts that violation, so
+    `with_retry` runs the loser again and it updates the row the winner created. Other unique
+    violations still fail, since a retry would hit them again. The API tests still wait for
+    bootstrap before draining, to keep their event order predictable.

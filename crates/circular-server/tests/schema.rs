@@ -485,3 +485,35 @@ async fn db_lock_checks_version_and_type(pool: PgPool) -> R {
     );
     Ok(())
 }
+
+/// Two writers creating the same mirrored object: the loser's error is retryable, so
+/// `with_retry` runs it again and it finds the row (plan 04 implementation note 13).
+#[sqlx::test(migrations = false)]
+async fn db_lost_insert_race_is_retryable(pool: PgPool) -> R {
+    migrate(&pool).await?;
+    let user = User {
+        login: "a".into(),
+        name: None,
+        avatar_url: "x".into(),
+        bot: false,
+    };
+    let id: UserId = node("U_race");
+    let mut first = Tx::begin(&pool).await?;
+    first.insert(id.clone(), &user, &webhook()).await?;
+    first.commit().await?;
+    let mut second = Tx::begin(&pool).await?;
+    let e = second.insert(id, &user, &webhook()).await.unwrap_err();
+    assert!(e.is_unique_violation());
+    assert!(e.is_retryable(), "{e}");
+
+    // Other unique violations aren't: a retry would hit them again.
+    let other = ServerError::Sqlx(
+        sqlx::raw_sql("CREATE TEMP TABLE t (x int UNIQUE); INSERT INTO t VALUES (1), (1)")
+            .execute(&pool)
+            .await
+            .unwrap_err(),
+    );
+    assert!(other.is_unique_violation());
+    assert!(!other.is_retryable());
+    Ok(())
+}

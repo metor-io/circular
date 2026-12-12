@@ -112,18 +112,28 @@ impl ServerError {
         }
     }
 
-    /// Returns `true` for deadlocks, serialization failures and lock timeouts, which a fresh
-    /// transaction may not hit.
+    /// Returns `true` for errors a fresh transaction may not hit: deadlocks, serialization
+    /// failures, lock timeouts, and losing an insert race on `objects_pkey`. In that last case
+    /// another transaction created the same mirrored object first; on retry the writer finds it and
+    /// updates it instead.
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self.sqlstate().as_deref(),
-            Some("40P01" | "40001" | "55P03")
-        )
+        match self.sqlstate().as_deref() {
+            Some("40P01" | "40001" | "55P03") => true,
+            Some("23505") => self.constraint() == Some("objects_pkey"),
+            _ => false,
+        }
     }
 
     /// Returns `true` if this error is a Postgres unique-constraint violation (`23505`).
     pub fn is_unique_violation(&self) -> bool {
         self.sqlstate().as_deref() == Some("23505")
+    }
+
+    fn constraint(&self) -> Option<&str> {
+        match self {
+            Self::Sqlx(sqlx::Error::Database(d)) => d.constraint(),
+            _ => None,
+        }
     }
 
     fn sqlstate(&self) -> Option<std::borrow::Cow<'_, str>> {
