@@ -198,6 +198,10 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D114 | Timeline rows | **Rows follow the sub-issue tree**, collapsible. On a chart they keep an order the user drags, stored with the chart, and undated members sit in an Unscheduled section where drawing a bar dates them (plan 10). |
 | D115 | Push preview | **Ghost bars, then confirm.** While a bar is dragged, every issue the push would move shows as a ghost, with a count of those off the chart. On release a confirm bar offers Apply (Enter) and Cancel. A change that pushes nothing writes at once (plan 10). |
 | D116 | Scheduler | **Shared pure code, one job.** The scheduler lives in `circular-types`; the client runs it for the preview, the server runs it again on `POST …/schedule`, refuses a stale expectation with its own outcome, and queues the change and every move as one durable job (plan 10). |
+| D117 | Planning widget | **A new widget, `plan::Plan`, beside `Gantt`** rather than a mode of it: it shares `timeline`'s axis arithmetic, and metor-ci's read-only `Gantt` is untouched. Amends D21's wording (plan 09 decision 1). |
+| D118 | Parent rows | **A parent with shown sub-issues draws a summary bracket** over their bars and its own dates; the bracket isn't dragged (plan 10 decision 1). |
+| D119 | Chart storage | **One `Chart` object holds its members in order**, replaced whole against the version it was based on (plan 10 decision 2). |
+| D120 | Broken links | **A new or changed link its dates break pushes the successor**, previewed and confirmed as a drag is (plan 10 decision 5). |
 
 ## Plan index and ordering (D51)
 

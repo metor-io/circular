@@ -18,7 +18,8 @@ metor-ci's read-only `Gantt` stays as it is.
 
 ## Decisions
 
-Open for review. Each has a recommendation; plan 10 is written assuming them.
+Settled 2026-12-12: the user chose the recommendation for all three. Decision 1 is D117, which
+amends D21's wording. The options are kept for the record.
 
 1. **Widget shape.** D21 says to extend `Gantt`. That widget draws CI runs: microsecond
    times, continuous zoom, one canvas, a fixed label gutter of plain text and FS arrows only,

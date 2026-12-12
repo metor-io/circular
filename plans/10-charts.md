@@ -30,7 +30,8 @@ Settled 2026-12-12, before the plan was written (D113–D116):
 
 ## Decisions
 
-Open for review, each with a recommendation the rest of the plan assumes.
+Settled 2026-12-12: the user chose the recommendation for all five. Decisions 1, 2 and 5 are
+D118–D120. The options are kept for the record.
 
 1. **Parent rows.** A parent whose sub-issues are on the view has its own dates too.
    - (a) It draws a summary bracket spanning its descendants' bars and its own dates. The
