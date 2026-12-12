@@ -448,8 +448,11 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
         // shows GitHub's, and saving again over it goes through.
         ui.keys(w, "e");
         ui.cx.simulate_input(w.into(), " and more");
+        // Enter starts a new line; Escape saves, as leaving the editor does.
+        ui.keys(w, "enter");
+        ui.cx.simulate_input(w.into(), "line two");
         ui.env.gh.edit_issue(&i1, "First", "Changed on GitHub");
-        ui.primary(w, "enter");
+        ui.keys(w, "escape");
         ui.wait("the conflict", |cx| {
             w.read_with(cx, |root, cx| {
                 root.peek().unwrap().read(cx).conflict() == Some("Changed on GitHub")
@@ -465,9 +468,9 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
                 ws.pending.view(&ws.replica, &IssueId::from(i1.clone())).and_then(|v| v.prose)
             })
             .unwrap();
-        assert!(shown.is_some_and(|p| p.starts_with("Body and more")));
+        assert!(shown.is_some_and(|p| p.starts_with("Body and more\nline two")));
         let deadline = Instant::now() + WAIT;
-        while !ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Body and more") {
+        while !ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Body and more\nline two") {
             assert!(Instant::now() < deadline, "the description never reached GitHub");
             ui.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(10));

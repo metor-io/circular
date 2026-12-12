@@ -66,8 +66,6 @@ struct BodyEditor {
     base: String,
     /// GitHub's text after a conflict, shown beside yours to merge by hand.
     theirs: Option<String>,
-    /// Esc was pressed once with changes: a second discards them.
-    discarding: bool,
 }
 
 /// What floats over the view.
@@ -81,6 +79,8 @@ pub struct IssueView {
     home: FocusHandle,
     editing: Option<Editing>,
     edit_focus: FocusHandle,
+    /// Saves the edit when the editor loses focus, while one is open.
+    blur: Option<Subscription>,
     /// The sub-issue composer, while open: the create draft drawn inline.
     composer: Option<Entity<CreateModal>>,
     history: Vec<FieldEvent>,
@@ -125,6 +125,7 @@ impl IssueView {
             home,
             editing: None,
             edit_focus: cx.focus_handle(),
+            blur: None,
             composer: None,
             history: Vec::new(),
             history_error: None,
@@ -246,11 +247,14 @@ impl IssueView {
     fn start(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = Some(editing);
         self.edit_focus.focus(window, cx);
+        // As Linear: leaving an editor keeps what was typed.
+        self.blur = Some(cx.on_blur(&self.edit_focus, window, |view, window, cx| view.commit(window, cx)));
         cx.notify();
     }
 
     fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        self.blur = None;
         self.home.focus(window, cx);
         cx.notify();
     }
@@ -277,7 +281,6 @@ impl IssueView {
             field,
             base: prose,
             theirs: None,
-            discarding: false,
         };
         self.start(Editing::Body(editor), window, cx);
     }
@@ -337,8 +340,7 @@ impl IssueView {
                         field,
                         base: theirs.clone(),
                         theirs: Some(theirs),
-                        discarding: false,
-                                };
+                                            };
                     view.start(Editing::Body(editor), window, cx);
                 }
                 Err(Some(e)) => {
@@ -349,15 +351,15 @@ impl IssueView {
         .detach();
     }
 
-    fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
-        let ks = &event.keystroke;
-        let primary = primary_modifier(&ks.modifiers);
-        match (&mut self.editing, ks.key.as_str()) {
-            (Some(Editing::Title(f)), "enter") => {
+    /// Ends the edit, saving what changed: a blank title is left as it was.
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.editing {
+            Some(Editing::Title(f)) => {
                 let title = f.text.trim().to_owned();
+                let w = self.workspace.read(cx);
+                let old = w.pending.view(&w.replica, &self.issue).map(|v| v.issue.title.clone());
                 self.stop(window, cx);
-                if !title.is_empty() {
+                if !title.is_empty() && old.as_deref() != Some(title.as_str()) {
                     self.save(
                         IssuePatch {
                             title: Some(title),
@@ -367,23 +369,25 @@ impl IssueView {
                     );
                 }
             }
+            Some(Editing::Body(e)) if e.field.text == e.base && e.theirs.is_none() => self.stop(window, cx),
+            Some(Editing::Body(_)) => self.save_body(window, cx),
+            None => {}
+        }
+    }
+
+    fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let ks = &event.keystroke;
+        let primary = primary_modifier(&ks.modifiers);
+        match (&mut self.editing, ks.key.as_str()) {
+            (Some(Editing::Title(_)), "enter") => self.commit(window, cx),
             (Some(Editing::Title(_)), "escape") => self.stop(window, cx),
-            (Some(Editing::Body(_)), "enter") if primary => self.save_body(window, cx),
-            (Some(Editing::Body(e)), "escape") => {
-                if e.field.text == e.base || e.discarding {
-                    self.stop(window, cx);
-                } else {
-                    e.discarding = true;
-                    cx.notify();
-                }
-            }
+            (Some(Editing::Body(_)), "enter") if primary => self.commit(window, cx),
+            (Some(Editing::Body(_)), "escape") => self.commit(window, cx),
             (Some(editing), _) => {
                 let field = match editing {
                     Editing::Title(f) => f,
-                    Editing::Body(e) => {
-                        e.discarding = false;
-                        &mut e.field
-                    }
+                    Editing::Body(e) => &mut e.field,
                 };
                 if field.handle_key_down(event, cx) {
                     cx.notify();
@@ -641,11 +645,6 @@ impl IssueView {
     fn render_description(&self, prose: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         if let Some(Editing::Body(editor)) = &self.editing {
-            let hint = if editor.discarding {
-                "Press Esc again to discard your changes"
-            } else {
-                "⌘Enter to save · Esc to cancel"
-            };
             return div()
                 .flex()
                 .flex_col()
@@ -668,20 +667,16 @@ impl IssueView {
                             .child(Markdown::parse(theirs).render("theirs", cx)),
                     )
                 })
+                // Edited in place, as Linear: the text stays where it was read, as Markdown source.
                 .child(
                     release_outside(div(), &self.edit_focus)
                         .id("body-editor")
-                        .min_h(px(160.0))
-                        .p(px(10.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(theme.control_active)
-                        .bg(theme.bg_secondary)
+                        .min_h(px(80.0))
+                        .cursor_text()
                         .track_focus(&self.edit_focus)
                         .on_key_down(cx.listener(Self::on_edit_key))
                         .child(editor.field.input_element(&self.edit_focus, cx.entity().downgrade())),
                 )
-                .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(hint))
                 .into_any_element();
         }
         let body: AnyElement = match prose {
@@ -694,26 +689,15 @@ impl IssueView {
                 .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
                 .child("Add description…")
                 .into_any_element(),
-            Some(p) => Markdown::parse(p).render(format!("description-{}", self.issue), cx).into_any_element(),
+            // A click anywhere in the prose edits it (E does too).
+            Some(p) => div()
+                .id("description")
+                .cursor_text()
+                .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
+                .child(Markdown::parse(p).render(format!("description-{}", self.issue), cx))
+                .into_any_element(),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(body)
-            .when(prose.is_some_and(|p| !p.trim().is_empty()), |col| {
-                col.child(
-                    div()
-                        .id("edit-description")
-                        .text_size(px(SMALL))
-                        .text_color(theme.text_tertiary)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme.text_primary))
-                        .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
-                        .child("Edit description (E)"),
-                )
-            })
-            .into_any_element()
+        body
     }
 
     fn section(title: &str, theme: &Theme) -> gpui::Div {

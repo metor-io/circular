@@ -818,3 +818,12 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
     The date picker follows the same rule.
   - **Picks change the draft directly.** A pick in the create draft applies to it within
     the menu's update, rather than updating the draft again from inside its own update.
+- **Inline description, as Linear.**
+  - A click in the prose, or E, edits it in place as Markdown source. There is no box and
+    no hint line.
+  - Leaving the editor saves it, whether by Escape, ⌘Enter or a click elsewhere, and so
+    does leaving the title editor. Enter starts a new line.
+  - The editor is metor's multiline `TextField` drawn as the input handler. It wraps
+    paragraphs at its width and grows with them. Before this it shaped the text as one
+    line, so a newline drew as a glyph.
+  - The Esc-twice discard is gone: nothing typed is lost.
