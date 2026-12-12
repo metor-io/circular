@@ -29,6 +29,7 @@ use crate::app::{History, navigate, navigate_with};
 use crate::layout::{
     Display, GroupValue, Grouping, Inputs, Order, Prop, Row, Scope, layout, ordered_statuses,
 };
+use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
 use crate::settings::Settings;
@@ -377,49 +378,46 @@ impl IssueList {
 
     /// Handles a key the root passed on. Returns whether it was the list's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let ks = &event.keystroke;
-        let shift = ks.modifiers.shift;
-        if metor_gpui::primary_modifier(&ks.modifiers) {
-            if ks.key == "a" {
+        keys::action(keys::Scope::List, &event.keystroke).is_some_and(|a| self.act(a, window, cx))
+    }
+
+    /// Does `action`, from a key or the palette. Returns whether the list could.
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::Next => self.step(1, cx),
+            Action::Previous => self.step(-1, cx),
+            Action::Mark => {
+                let Some(f) = self.focused.clone() else {
+                    return false;
+                };
+                self.toggle_mark(f, cx);
+            }
+            Action::MarkRange => {
+                let Some(f) = self.focused.clone() else {
+                    return false;
+                };
+                self.mark_range(f, cx);
+            }
+            Action::MarkAll => {
                 self.marked = self.items().map(|(_, id)| id.clone()).collect();
                 cx.notify();
-                return true;
             }
-            return false;
-        }
-        match (ks.key.as_str(), shift) {
-            ("j" | "down", _) => self.step(1, cx),
-            ("k" | "up", _) => self.step(-1, cx),
-            ("x", false) => {
-                if let Some(f) = self.focused.clone() {
-                    self.toggle_mark(f, cx);
+            Action::ClearMarks => {
+                if self.marked.is_empty() {
+                    return false;
                 }
-            }
-            ("x", true) => {
-                if let Some(f) = self.focused.clone() {
-                    self.mark_range(f, cx);
-                }
-            }
-            ("escape", _) if !self.marked.is_empty() => {
                 self.marked.clear();
                 cx.notify();
             }
-            ("/", _) => self.field_focus.focus(window, cx),
-            ("s", false) => self.open(Field::Status, window, cx),
-            ("p", false) => self.open(Field::Priority, window, cx),
-            ("a", false) => self.open(Field::Assignees, window, cx),
-            ("l", false) => self.open(Field::Labels, window, cx),
-            ("e", false) => self.open(Field::Estimate, window, cx),
-            ("c", true) => self.open(Field::Cycle, window, cx),
-            ("d", true) => self.open(Field::Target, window, cx),
-            ("s", true) => self.open(Field::Start, window, cx),
-            ("space", false) => {
+            Action::FocusQuery => self.field_focus.focus(window, cx),
+            Action::Edit(field) => self.open(field, window, cx),
+            Action::Peek => {
                 let Some(f) = self.focused.clone() else {
                     return false;
                 };
                 cx.emit(ListEvent::Peek(f));
             }
-            ("enter", false) => {
+            Action::Open => {
                 let Some(route) = self.focused.as_ref().and_then(|f| self.route_of(f, cx)) else {
                     return false;
                 };

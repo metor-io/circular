@@ -444,3 +444,43 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
     })
     .await;
 }
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_keys_palette_chord_and_sheet(pool: PgPool) {
+    Ui::run(pool, "/metor/issues?view=all", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+
+        // ⌘K finds an issue by its title and opens it.
+        ui.primary(w, "k");
+        assert!(w.read_with(&ui.cx, |root, _| root.palette().is_some()).unwrap());
+        ui.cx.simulate_input(w.into(), "Second");
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/issue/metor-io/ci/2");
+        ui.wait("the issue page", |cx| {
+            w.read_with(cx, |root, _| root.issue().is_some()).unwrap()
+        });
+
+        // A `repo#n` jumps straight there.
+        ui.primary(w, "k");
+        ui.cx.simulate_input(w.into(), "ci#1");
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/issue/metor-io/ci/1");
+
+        // G then M goes to my issues.
+        ui.keys(w, "g m");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/my-issues");
+
+        // ? opens the sheet and Esc closes it.
+        ui.keys(w, "?");
+        assert!(w.read_with(&ui.cx, |root, _| root.sheet_open()).unwrap());
+        ui.keys(w, "escape");
+        assert!(!w.read_with(&ui.cx, |root, _| root.sheet_open()).unwrap());
+    })
+    .await;
+}

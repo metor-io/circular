@@ -20,6 +20,7 @@ use metor_gpui::{
     Theme, Toasts, primary_modifier, theme,
 };
 
+use crate::keys::{self, Action};
 use crate::platform;
 use crate::views::common::{fill, option_color, status_icon};
 use crate::views::fields::{Field, FieldOverlay, Values, open_for_issues, value_text};
@@ -201,33 +202,21 @@ impl IssueView {
 
     /// Handles a key the root passed on. Returns whether it was the view's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let ks = &event.keystroke;
-        if primary_modifier(&ks.modifiers) || ks.modifiers.alt {
-            return false;
-        }
-        let field = match (ks.key.as_str(), ks.modifiers.shift) {
-            ("e", false) => {
-                self.edit_body(window, cx);
-                return true;
-            }
-            ("escape", _) if self.mode == Mode::Peek => {
-                cx.emit(IssueEvent::Close);
-                return true;
-            }
-            ("s", false) => Field::Status,
-            ("p", false) => Field::Priority,
-            ("a", false) => Field::Assignees,
-            ("l", false) => Field::Labels,
-            ("c", true) => Field::Cycle,
-            ("d", true) => Field::Target,
-            ("s", true) => Field::Start,
+        keys::action(keys::Scope::Issue, &event.keystroke).is_some_and(|a| self.act(a, window, cx))
+    }
+
+    /// Does `action`, from a key or the palette. Returns whether the view could.
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::EditDescription => self.edit_body(window, cx),
+            Action::Close if self.mode == Mode::Peek => cx.emit(IssueEvent::Close),
+            Action::Edit(field) => self.open(field, window, cx),
             _ => return false,
-        };
-        self.open(field, window, cx);
+        }
         true
     }
 
-    fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         if let Some(o) = open_for_issues(field, &workspace, vec![self.issue.clone()], Self::close, window, cx) {
             self.overlay = Some(Overlay::Field(o));

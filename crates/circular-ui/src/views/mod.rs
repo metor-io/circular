@@ -6,6 +6,7 @@ pub mod create;
 pub mod fields;
 pub mod issue;
 pub mod list;
+pub mod palette;
 pub mod sidebar;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
@@ -228,3 +229,39 @@ fn account(cx: &App) -> AnyElement {
     with_header("Settings", None, body, cx)
 }
 
+
+/// The `?` sheet: every binding, from the key table, by where it applies.
+pub fn shortcuts(cx: &mut gpui::Context<crate::app::Root>) -> AnyElement {
+    use crate::keys::{BINDINGS, Scope};
+    let theme = theme(cx);
+    let columns = Scope::ALL.into_iter().map(|scope| {
+        let rows = BINDINGS.iter().filter(|b| b.scope == scope).map(|b| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(12.0))
+                .h(px(22.0))
+                .items_center()
+                .child(div().flex_1().text_color(theme.text_secondary).child(b.label))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(theme.bg_elevated)
+                        .text_color(theme.text_primary)
+                        .child(b.display()),
+                )
+        });
+        div()
+            .w(px(230.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().mb(px(6.0)).text_color(theme.text_primary).child(scope.label()))
+            .children(rows)
+    });
+    metor_gpui::Modal::new("Keyboard shortcuts")
+        .child(div().flex().flex_row().gap(px(24.0)).text_size(px(12.0)).children(columns))
+        .on_dismiss(cx.listener(|root, _, _, cx| root.close_sheet(cx)))
+        .into_any_element()
+}

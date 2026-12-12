@@ -7,8 +7,9 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseMoveEvent, Render, Subscription, Task, WeakEntity, Window,
     div, prelude::*, px,
 };
+use metor_gpui::chord::{ChordNode, Transient};
 use metor_gpui::{
-    Banner, Leading, Picker, PickerEvent, PickerItem, SIDE_RAIL_WIDTH, StateTone, Toasts,
+    Banner, Leading, Palette, Picker, PickerEvent, PickerItem, SIDE_RAIL_WIDTH, StateTone, Toasts,
     font_family, theme,
 };
 
@@ -17,6 +18,8 @@ use crate::route::Route;
 use crate::session::{Handoff, Session};
 use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
+use crate::keys::{self, Action, Scope};
+use crate::views::palette::{self, Command};
 use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::Values;
 use crate::views::issue::{IssueEvent, IssueView, Mode};
@@ -71,6 +74,12 @@ pub struct Root {
     issue: Option<Entity<IssueView>>,
     /// The create modal, while open.
     create: Option<Entity<CreateModal>>,
+    /// The ⌘K palette, while open.
+    palette: Option<Entity<Picker>>,
+    /// The `G` chord, while open.
+    chord: Option<Entity<Transient>>,
+    /// Whether the `?` sheet is open.
+    sheet: bool,
     focus: FocusHandle,
     /// The workspace switcher, while open.
     switcher: Option<Entity<Picker>>,
@@ -104,6 +113,9 @@ impl Root {
             peek: None,
             issue: None,
             create: None,
+            palette: None,
+            chord: None,
+            sheet: false,
             focus,
             switcher: None,
             resizing: None,
@@ -458,9 +470,36 @@ impl Root {
         cx.notify();
     }
 
+    /// Dispatches a key in §7's order: a focused field or overlay keeps its keys (they never
+    /// reach here), then the global bindings, then the page's.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Keys typed into a field or an overlay stay there (§7).
         if !self.focus.is_focused(window) {
+            return;
+        }
+        if self.sheet {
+            if event.keystroke.key == "escape" || keys::action(Scope::Global, &event.keystroke) == Some(Action::Shortcuts) {
+                self.sheet = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let signed_in = Session::get(cx).me.is_some();
+        if signed_in && let Some(action) = keys::action(Scope::Global, &event.keystroke) {
+            cx.stop_propagation();
+            match action {
+                Action::Palette => self.open_palette(window, cx),
+                Action::Create if self.workspace.is_some() => self.open_create(window, cx),
+                Action::GoTo => self.open_chord(window, cx),
+                Action::ToggleSidebar => {
+                    Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
+                }
+                Action::Shortcuts => {
+                    self.sheet = true;
+                    cx.notify();
+                }
+                _ => {}
+            }
             return;
         }
         if let Some(view) = self.peek.clone().or_else(|| self.issue.clone())
@@ -473,29 +512,181 @@ impl Root {
             && list.update(cx, |l, cx| l.key(event, window, cx))
         {
             cx.stop_propagation();
-            // The peek follows the list's focus (§6).
-            let focused = list.read(cx).focused().cloned();
-            if let (Some(peek), Some(focused)) = (&self.peek, focused)
-                && peek.read(cx).issue() != &focused
-            {
-                self.open_peek(focused, cx);
+            self.follow_list(cx);
+        }
+    }
+
+    /// Moves the peek to the list's focused issue, so J and K page through the peek (§6).
+    fn follow_list(&mut self, cx: &mut Context<Self>) {
+        let Some(list) = &self.list else {
+            return;
+        };
+        let focused = list.read(cx).focused().cloned();
+        if let (Some(peek), Some(focused)) = (&self.peek, focused)
+            && peek.read(cx).issue() != &focused
+        {
+            self.open_peek(focused, cx);
+        }
+    }
+
+    /// Opens the ⌘K palette.
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = Session::get(cx);
+        let has_target = self.peek.is_some()
+            || self.issue.is_some()
+            || self.list.as_ref().is_some_and(|l| !l.read(cx).targets().is_empty());
+        let replica = self.workspace.as_ref().map(|w| &w.read(cx).replica);
+        let items = palette::items(&palette::Context {
+            slug: self.route.workspace(),
+            replica,
+            session,
+            has_target,
+            has_issue: self.peek.is_some() || self.issue.is_some(),
+        });
+        let picker = cx.new(|cx| Picker::new("Type a command or search issues…", items, cx).width(560.0));
+        cx.subscribe_in(&picker, window, |root, picker, event: &PickerEvent, window, cx| match event {
+            PickerEvent::Picked(id) => {
+                root.close_palette(window, cx);
+                if let Some(command) = Command::parse(id) {
+                    root.run(command, window, cx);
+                }
             }
-            return;
-        }
-        let mods = &event.keystroke.modifiers;
-        if mods.control || mods.platform || mods.alt {
-            return;
-        }
-        if mods.shift {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "[" if Session::get(cx).me.is_some() => {
-                Settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
+            PickerEvent::Dismissed => root.close_palette(window, cx),
+            PickerEvent::QueryChanged(query) => {
+                let Some(workspace) = &root.workspace else {
+                    return;
+                };
+                let jump = palette::jump(query, &workspace.read(cx).replica);
+                picker.update(cx, |p, cx| {
+                    let mut items: Vec<PickerItem> =
+                        p.items().iter().filter(|i| !i.id.starts_with("jump:")).cloned().collect();
+                    if let Some(jump) = jump {
+                        items.insert(0, jump);
+                    }
+                    p.set_items(items, cx);
+                });
             }
-            "c" if self.workspace.is_some() => self.open_create(window, cx),
-            _ => {}
+            PickerEvent::Toggled { .. } => {}
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.palette = Some(picker);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Runs a palette command.
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Edit(field) => {
+                let action = Action::Edit(field);
+                if let Some(view) = self.peek.clone().or_else(|| self.issue.clone()) {
+                    view.update(cx, |v, cx| v.act(action, window, cx));
+                } else if let Some(list) = self.list.clone() {
+                    list.update(cx, |l, cx| l.act(action, window, cx));
+                }
+            }
+            Command::EditDescription => {
+                if let Some(view) = self.peek.clone().or_else(|| self.issue.clone()) {
+                    view.update(cx, |v, cx| v.act(Action::EditDescription, window, cx));
+                }
+            }
+            Command::Create => self.open_create(window, cx),
+            Command::Shortcuts => {
+                self.sheet = true;
+                cx.notify();
+            }
+            Command::Go(route) => navigate(route, cx),
+            Command::Issue(id) => {
+                let route = self.workspace.as_ref().and_then(|w| {
+                    let slug = self.route.workspace()?;
+                    views::list::issue_route(slug, &w.read(cx).replica, &id)
+                });
+                if let Some(route) = route {
+                    navigate(route, cx);
+                }
+            }
         }
+    }
+
+    /// Opens the `G` chord: a key for each place to go (§7).
+    pub fn open_chord(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slug) = self.route.workspace().cloned() else {
+            return;
+        };
+        let go = |key: &'static str, label: &'static str, route: Route| {
+            ChordNode::command(key, label, move |_, cx| navigate(route.clone(), cx))
+        };
+        let nodes = vec![
+            go("i", "Issues", Route::issues(slug.clone())),
+            go(
+                "m",
+                "My issues",
+                Route::MyIssues {
+                    ws: slug.clone(),
+                    tab: crate::route::MyTab::Assigned,
+                },
+            ),
+            go(
+                "s",
+                "Settings",
+                Route::WorkspaceSettings {
+                    ws: slug.clone(),
+                    tab: crate::route::SettingsTab::General,
+                },
+            ),
+            go("a", "Account", Route::Account),
+            ChordNode::submenu("w", "Switch workspace", |cx| {
+                let Some(me) = &Session::get(cx).me else {
+                    return Vec::new();
+                };
+                me.workspaces
+                    .iter()
+                    .take(9)
+                    .enumerate()
+                    .map(|(n, w)| {
+                        let route = Route::issues(w.slug.clone());
+                        ChordNode::command((n + 1).to_string(), w.name.clone(), move |_, cx| {
+                            navigate(route.clone(), cx)
+                        })
+                    })
+                    .collect()
+            }),
+        ];
+        let focus = self.focus.clone();
+        let chord = cx.new(|cx| {
+            let mut t = Transient::new("G".into(), nodes, cx);
+            t.set_parent_focus(focus);
+            t
+        });
+        cx.subscribe(&chord, |root, _, _: &metor_gpui::motion::Closed, cx| {
+            root.chord = None;
+            cx.notify();
+        })
+        .detach();
+        chord.read(cx).focus_handle(cx).focus(window, cx);
+        self.chord = Some(chord);
+        cx.notify();
+    }
+
+    /// The palette, while open.
+    pub fn palette(&self) -> Option<&Entity<Picker>> {
+        self.palette.as_ref()
+    }
+
+    /// Whether the `?` sheet is open.
+    pub fn sheet_open(&self) -> bool {
+        self.sheet
+    }
+
+    pub fn close_sheet(&mut self, cx: &mut Context<Self>) {
+        self.sheet = false;
+        cx.notify();
     }
 
     fn page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -664,6 +855,9 @@ impl Render for Root {
                 ),
         )
         .children(self.create.clone())
+        .children(self.palette.clone().map(Palette::new))
+        .children(self.chord.clone())
+        .when(self.sheet, |root| root.child(views::shortcuts(cx)))
         .children(Toasts::render(window, cx))
     }
 }

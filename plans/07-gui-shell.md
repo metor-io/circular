@@ -618,3 +618,20 @@ As metor-ci (D66):
      for repos the workspace hasn't mirrored.
    - GUI test `db_ui_peek_edit_and_create`: peek and follow, a description conflict and the
      merge, and creating through the modal.
+8. **Step 8: keyboard.** `keys::BINDINGS` is the table: key, modifier, scope (Global, List,
+   Issue), label and action. The list and the issue view dispatch through `keys::action` into
+   `act(Action)`, which the palette calls too, and the `?` sheet renders the table. A unit
+   test checks no binding in a scope shadows another.
+   - **Order** in `Root::on_key_down`: a focused field or overlay keeps its keys (they never
+     reach the root), then the `?` sheet, then global bindings, then the peek or issue page,
+     then the list.
+   - **The `G` chord** has I issues, M my issues, S settings, A account, and W to switch
+     workspace (the first nine, by digit). Board, cycles and timeline join when their plans
+     build them.
+   - **The palette** lists selection actions (when there is a selection or an open issue),
+     create, navigation, other workspaces, then every issue in the replica by title, all
+     fuzzy-filtered by metor-gpui's Picker. `repo#123` or `owner/repo#123` adds a jump.
+     **No server search in the palette:** the Picker filters every item by its label, so
+     hits matching only body text would be hidden. Server search stays in the list's query
+     field until the Picker gains an unfiltered item kind (a metor-gpui change).
+   - GUI test `db_ui_keys_palette_chord_and_sheet`.
