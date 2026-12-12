@@ -827,3 +827,6 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
     paragraphs at its width and grows with them. Before this it shaped the text as one
     line, so a newline drew as a glyph.
   - The Esc-twice discard is gone: nothing typed is lost.
+- **Inline title.** The title edits in place like the description: no box, at its shown
+  size and line height (`TITLE_LINE`), and it wraps. Enter, Escape (which cancels) and a
+  click elsewhere (which saves) end it. Pasted newlines become spaces.

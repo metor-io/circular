@@ -22,7 +22,7 @@ use metor_gpui::{
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
-use crate::views::common::{HEADING, SMALL, TEXT, TITLE};
+use crate::views::common::{HEADING, SMALL, TEXT, TITLE, TITLE_LINE};
 use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
@@ -264,7 +264,8 @@ impl IssueView {
         let Some(v) = w.pending.view(&w.replica, &self.issue) else {
             return;
         };
-        let mut field = TextField::new("Title", cx).font_size(px(TITLE));
+        // Multiline so a long title wraps as it does when shown; Enter still saves it.
+        let mut field = TextField::new("Title", cx).font_size(px(TITLE)).multiline();
         fill(&mut field, &v.issue.title);
         self.start(Editing::Title(field), window, cx);
     }
@@ -355,7 +356,7 @@ impl IssueView {
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.editing {
             Some(Editing::Title(f)) => {
-                let title = f.text.trim().to_owned();
+                let title = f.text.replace('\n', " ").trim().to_owned();
                 let w = self.workspace.read(cx);
                 let old = w.pending.view(&w.replica, &self.issue).map(|v| v.issue.title.clone());
                 self.stop(window, cx);
@@ -1003,14 +1004,10 @@ impl Render for IssueView {
         let prose = view.prose;
         let issue_title = view.issue.title;
         let title: AnyElement = match &self.editing {
+            // Edited in place, as the description is: same size, line height and wrapping.
             Some(Editing::Title(field)) => release_outside(div(), &self.edit_focus)
                 .id("title-editor")
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.control_active)
-                .text_size(px(TITLE))
+                .cursor_text()
                 .track_focus(&self.edit_focus)
                 .on_key_down(cx.listener(Self::on_edit_key))
                 .child(field.input_element(&self.edit_focus, cx.entity().downgrade()))
@@ -1018,6 +1015,7 @@ impl Render for IssueView {
             _ => div()
                 .id("title")
                 .text_size(px(TITLE))
+                .line_height(px(TITLE_LINE))
                 .text_color(theme.text_primary)
                 .cursor_text()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_title(window, cx)))

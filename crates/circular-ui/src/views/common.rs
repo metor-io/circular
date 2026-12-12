@@ -297,3 +297,6 @@ pub const SMALL: f32 = 11.0;
 pub const HEADING: f32 = 14.0;
 /// An issue's title on its page or peek, and other page titles.
 pub const TITLE: f32 = 20.0;
+/// The title's line height: what metor's `TextField::font_size` gives it, so the title reads the
+/// same shown and edited.
+pub const TITLE_LINE: f32 = TITLE * 20.0 / 12.0;
