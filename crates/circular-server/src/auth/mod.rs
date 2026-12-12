@@ -1,8 +1,9 @@
 //! Sign-in, sessions, membership and stored GitHub user tokens (plan 03 §6).
 //!
-//! People sign in through the GitHub App's OAuth flow (D3). A session is an object named by a
-//! biscuit that carries only the session and user (D76); every request reads the session and
-//! the user's memberships, cached for 30 s, and runs `circular-auth`'s policy.
+//! People sign in through the GitHub App's OAuth flow (D3), or in token mode through a plain
+//! OAuth App's (D112). A session is an object named by a biscuit that carries only the session
+//! and user (D76); every request reads the session and the user's memberships, cached for 30 s,
+//! and runs `circular-auth`'s policy.
 
 pub(crate) mod members;
 mod session;
@@ -24,13 +25,18 @@ use crate::error::Result;
 pub use session::Principal;
 pub use signin::check_return_to;
 
+/// The scopes a plain OAuth App asks for in token mode (D112): `repo` for issues, comments
+/// and the lookups, `project` for Project items. Users write as themselves (D3, D28). Team
+/// checks use the server token, so users need no `read:org`.
+pub const TOKEN_MODE_SCOPES: &str = "repo project";
+
 /// `[server.auth]` (plan 03 §2).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Where the server is reached; the OAuth callback is `{public_url}/auth/github/callback`.
     pub public_url: Url,
-    /// The GitHub App's OAuth client id.
+    /// The OAuth client id: the GitHub App's, or in token mode a plain OAuth App's (D112).
     pub client_id: String,
     pub client_secret_path: PathBuf,
     /// GitHub's web origin, `https://github.com` unless tests point it at the fake.
@@ -127,16 +133,20 @@ impl Auth {
         }
     }
 
-    /// Reads the client secret and both keys from the files `config` names.
+    /// Reads the client secret and both keys from the files `config` names. In token mode
+    /// (D112) the client is a plain OAuth App, which asks for [`TOKEN_MODE_SCOPES`].
     pub fn from_config(pool: PgPool, github: GitHub, config: AuthConfig) -> Result<Self> {
         let secret = std::fs::read_to_string(&config.client_secret_path).map_err(|e| {
             GitHubError::Config(format!("{}: {e}", config.client_secret_path.display()))
         })?;
-        let oauth = OAuthApp::new(
+        let mut oauth = OAuthApp::new(
             config.client_id.clone(),
             Secret::new(secret.trim()),
             config.oauth_url.clone(),
         )?;
+        if github.is_token_mode() {
+            oauth = oauth.with_scopes(TOKEN_MODE_SCOPES);
+        }
         let session_key = SessionKey::load(&config.session_key_path)?;
         let data_key = DataKey::load(&config.data_key_path)?;
         Ok(Self::new(

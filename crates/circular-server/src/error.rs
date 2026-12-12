@@ -116,6 +116,12 @@ impl ServerError {
         }
     }
 
+    /// Whether GitHub rejected the server token of token mode (D112). The GitHub client logs
+    /// that once per streak, so loops that retry needn't log it again.
+    pub fn is_token_rejected(&self) -> bool {
+        matches!(self, Self::GitHub(e) if e.is_token_rejected())
+    }
+
     /// Returns `true` for errors a fresh transaction may not hit: deadlocks, serialization
     /// failures, lock timeouts, and losing an insert race on `objects_pkey`. In that last case
     /// another transaction created the same mirrored object first; on retry the writer finds it and

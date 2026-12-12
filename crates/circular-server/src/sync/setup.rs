@@ -23,7 +23,8 @@ pub struct FoundProject {
 }
 
 impl SyncEngine {
-    /// Finds the org Project `owner`/`number` through the App's installation on `owner`.
+    /// Finds the org Project `owner`/`number` through the App's installation on `owner`, or in
+    /// token mode with the server token (D112).
     pub async fn find_project(&self, owner: &str, number: u64) -> Result<FoundProject> {
         let installation = self
             .github()
@@ -39,10 +40,15 @@ impl SyncEngine {
             org: owner.to_owned(),
             number,
         };
+        let seen_by = if self.github().is_token_mode() {
+            " that the server token can see"
+        } else {
+            ""
+        };
         let not_found = || {
             ServerError::api(
                 Code::ProjectNotFound,
-                format!("no organization Project {owner}/{number}"),
+                format!("no organization Project {owner}/{number}{seen_by}"),
             )
         };
         let id = self
