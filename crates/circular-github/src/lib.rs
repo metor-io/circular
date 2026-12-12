@@ -13,8 +13,8 @@ pub mod webhook;
 #[cfg(feature = "testing")]
 pub mod fake;
 
-pub use auth::AppCredentials;
-pub use client::{GitHub, Query};
+pub use auth::{AppCredentials, Credentials};
+pub use client::{GitHub, Query, TOKEN_INSTALLATION};
 pub use error::GitHubError;
 pub use mutation::{FieldInput, Mutation, MutationError, NewField, Writer};
 pub use oauth::{OAuthApp, UserTokens};
