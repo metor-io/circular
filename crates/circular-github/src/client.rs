@@ -59,6 +59,23 @@ struct GraphQlError {
     #[serde(rename = "type")]
     kind: Option<String>,
     message: String,
+    /// Where in the response it applies: field names and list indexes.
+    #[serde(default)]
+    path: Vec<serde_json::Value>,
+}
+
+impl GraphQlError {
+    /// A refusal to read an issue field, which an App without the organization's issue fields
+    /// permission gets for each one. GitHub nulls the field and returns the rest, so the
+    /// response reads as if no issue field backed it.
+    fn issue_field_refused(&self) -> bool {
+        (self.kind.as_deref() == Some("FORBIDDEN") || self.message.contains("Resource not accessible"))
+            && self
+                .path
+                .last()
+                .and_then(|p| p.as_str())
+                .is_some_and(|p| p == "issueField" || p == "issueFieldValue")
+    }
 }
 
 #[derive(Deserialize)]
@@ -396,7 +413,7 @@ async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> 
     let errors: Vec<_> = parsed
         .errors
         .into_iter()
-        .filter(|e| e.kind.as_deref() != Some("NOT_FOUND"))
+        .filter(|e| e.kind.as_deref() != Some("NOT_FOUND") && !e.issue_field_refused())
         .collect();
     if errors
         .iter()
@@ -628,6 +645,22 @@ mod tests {
             .filter(|r| r.url.path().ends_with("access_tokens"))
             .count();
         assert_eq!(mints, 1);
+    }
+
+    #[tokio::test]
+    async fn refused_issue_fields_read_as_absent() {
+        let (server, gh) = server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"node": {"fields": {"nodes": [{"id": "F", "issueField": null}]}}},
+                "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration",
+                            "path": ["node", "fields", "nodes", 0, "issueField"]}]
+            })))
+            .mount(&server)
+            .await;
+        let data = gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        assert_eq!(data["node"]["fields"]["nodes"][0]["issueField"], json!(null));
     }
 
     #[tokio::test]
