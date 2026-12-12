@@ -505,7 +505,8 @@ async fn db_api_errors(pool: PgPool) -> R {
     // Unknown routes, bad ids and bad bodies are ApiErrors whose status matches the code.
     let cases = [
         (http.get(env.base.join("api/v1/nope")?), 404),
-        (http.get(env.base.join("nope")?), 404),
+        // Paths outside /api, /auth, /github and /healthz belong to the GUI (plan 07 §3.2).
+        (http.get(env.base.join("auth/nope")?), 404),
         (http.post(env.base.join("auth/exchange")?).body("{"), 400),
         (http.get(env.base.join("auth/github/login?return_to=//evil")?), 400),
     ];

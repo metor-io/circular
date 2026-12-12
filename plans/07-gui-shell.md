@@ -548,3 +548,24 @@ As metor-ci (D66):
      is built and tested in Circular's dev shell. Its tests need `gpui_platform`'s native font
      and windowing libraries, which that shell lacks; they were run with those added by
      `nix shell` (70 pass). Clippy and a wasm check are clean.
+5. **Step 5: frame, web entry, serving.**
+   - `circular-ui`: `platform` (as metor-ci's, plus `sessionStorage` as `Store::Tab` and Web
+     Crypto randomness), `settings`, `route`, `session`, `workspace`, `app` (`Root`,
+     `navigate`) and `views` (sign-in, sidebar, and plain pages for the routes later steps
+     fill in).
+   - **Sign-in** keeps the PKCE verifier in `sessionStorage`, so a sign-in started in one tab
+     can't be finished in another; the server's return path is the page the user was on. A
+     handoff whose verifier is missing says so on the sign-in page.
+   - **Former slugs** redirect with `replace` once `/me` has loaded. An unknown slug shows a
+     message rather than a 404 page, since it may be a workspace the user isn't in.
+   - **`circular-web`** is the wasm binary only; it depends on `circular-ui` for wasm alone,
+     so native workspace builds don't warn about an unused dependency.
+   - **Serving** is metor-ci's `web.rs`, as a method `WebAssets::respond` so its tests need no
+     database. Reserved prefixes are `/api`, `/auth`, `/github` and `/healthz`; reserved
+     misses answer with the API's `not_found` error, other misses as metor-ci.
+     `db_api_errors` now checks `/auth/nope`, since `/nope` is a GUI route.
+   - `unicode-properties` is locked to 0.1.3: `gpui_platform_web` pins it exactly.
+   - The bundle is 11 MB of wasm, 3.6 MB with brotli (gap-fill 4).
+   - **GUI tests** live in `circular-server/tests/ui.rs` beside the `support` harness rather
+     than in `circular-ui`, which would need the harness exported. They are `db_ui_` and run in
+     the serial `api` group. `Session::with_client` builds a signed-in session for them.

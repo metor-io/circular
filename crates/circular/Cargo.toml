@@ -25,3 +25,7 @@ tokio = { workspace = true, features = ["signal", "net"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[features]
+# Serves the web GUI from `/` (plan 07 §3.2); build the bundle with `just web` first.
+web = ["circular-server/web"]

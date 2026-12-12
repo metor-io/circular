@@ -1,0 +1,109 @@
+//! The sidebar (plan 07 §4.3): the workspace switcher, the workspace's views, then settings and
+//! the account. Collapsed (`[`), it is a rail of icons.
+
+use gpui::{Anchor, Entity, IntoElement, div, prelude::*, px};
+use metor_gpui::menu::floating;
+use metor_gpui::{Avatar, Icon, Picker, side_tab, side_tabs, theme};
+
+use crate::app::{Root, navigate};
+use crate::route::{MyTab, Route, Section, SettingsTab};
+use crate::session::Session;
+use crate::workspace::WorkspaceState;
+
+/// The sidebar for `route`. `switcher` is the open workspace switcher, drawn under the header.
+pub fn sidebar(
+    route: &Route,
+    workspace: Option<&Entity<WorkspaceState>>,
+    compact: bool,
+    switcher: Option<Entity<Picker>>,
+    cx: &mut gpui::Context<Root>,
+) -> impl IntoElement + use<> {
+    let theme = theme(cx);
+    let session = Session::get(cx);
+    let current = workspace.and_then(|w| session.workspace(&w.read(cx).id));
+    let name = current.map_or("Circular".to_string(), |w| w.name.clone());
+    let slug = current.map(|w| w.slug.clone());
+    let section = route.section();
+    let login = session.me.as_ref().map(|m| m.login.clone()).unwrap_or_default();
+
+    let header = div()
+        .id("workspace-switcher")
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(32.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.selection_bg))
+        .on_click(cx.listener(|root, _, window, cx| root.open_switcher(window, cx)))
+        .child(Avatar::new(name.clone()).size(20.0))
+        .when(!compact, |h| {
+            h.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(theme.text_primary)
+                    .child(name),
+            )
+            .child(Icon::ChevronDown.svg(10.0, theme.text_tertiary))
+        })
+        .when_some(switcher, |h, picker| {
+            h.child(floating("workspace-switcher-menu", None, Anchor::TopLeft, div().mt(px(34.0)).child(picker), cx))
+        });
+
+    let page = |id: &'static str, label: &'static str, icon: Icon, active: bool, to: Option<Route>| {
+        side_tab(id, label)
+            .icon(icon)
+            .compact(compact)
+            .active(active)
+            .disabled(to.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(to) = to.clone() {
+                    navigate(to, cx);
+                }
+            })
+    };
+    let ws_route = |f: fn(circular_types::Slug) -> Route| slug.clone().map(f);
+    side_tabs(cx)
+        .size_full()
+        .child(header)
+        .child(page(
+            "my-issues",
+            "My issues",
+            Icon::Favorite,
+            section == Section::MyIssues,
+            ws_route(|ws| Route::MyIssues { ws, tab: MyTab::Assigned }),
+        ))
+        .child(page(
+            "issues",
+            "Issues",
+            Icon::Outline,
+            section == Section::Issues,
+            ws_route(Route::issues),
+        ))
+        // Later plans' views, shown so the shape of the app is clear.
+        .child(page("board", "Board", Icon::Dashboard, false, None))
+        .child(page("cycles", "Cycles", Icon::Loop, false, None))
+        .child(page("timeline", "Timeline", Icon::Chart, false, None))
+        .child(div().flex_1())
+        .child(page(
+            "settings",
+            "Settings",
+            Icon::Setting,
+            section == Section::Settings,
+            ws_route(|ws| Route::WorkspaceSettings { ws, tab: SettingsTab::General }),
+        ))
+        .child(
+            side_tab("account", login.clone())
+                .lead(Avatar::new(login).size(16.0))
+                .compact(compact)
+                .active(section == Section::Account)
+                .on_click(|_, _, cx| navigate(Route::Account, cx)),
+        )
+}

@@ -1,0 +1,235 @@
+//! The GUI (plan 07 §12) against the real API over `FakeGitHub`.
+//!
+//! The server runs on the test's tokio runtime. The gpui app runs on a blocking thread with that
+//! runtime entered, so the client's sockets work while gpui's test scheduler polls the app's
+//! tasks, as metor-ci's harness. Tests wait for the app to catch up with [`Ui::wait`].
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use circular_client::Client;
+use circular_types::api::UpdateWorkspace;
+use circular_ui::app::{Root, navigate};
+use circular_ui::platform;
+use circular_ui::route::Route;
+use circular_ui::session::Session;
+use circular_ui::workspace::Status;
+use gpui::{BorrowAppContext, TestAppContext, WindowHandle};
+use sqlx::PgPool;
+use support::*;
+use tokio::runtime::Handle;
+
+/// The app, the server's test environment and the runtime it runs on.
+struct Ui {
+    cx: TestAppContext,
+    env: Env,
+    runtime: Handle,
+}
+
+impl Ui {
+    /// Runs `body` with the environment and an app whose session is `who`'s (`None`: signed
+    /// out), starting at `location`.
+    async fn run(
+        pool: PgPool,
+        location: &str,
+        who: fn(&Env) -> Option<Client>,
+        body: impl FnOnce(&mut Ui) + Send + 'static,
+    ) {
+        let env = Env::new(pool).await;
+        let runtime = Handle::current();
+        let location = location.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _entered = runtime.enter();
+            let cx = TestAppContext::single();
+            cx.executor().allow_parking();
+            platform::replace(&location);
+            let session = who(&env).map_or_else(
+                || Session::new(Client::new(env.base.clone())),
+                Session::with_client,
+            );
+            cx.update(|cx| {
+                circular_ui::init(cx);
+                cx.set_global(session);
+            });
+            let mut ui = Ui { cx, env, runtime };
+            body(&mut ui);
+        })
+        .await
+        .expect("test body");
+    }
+
+    fn open(&mut self) -> WindowHandle<Root> {
+        self.cx.add_window(Root::new)
+    }
+
+    fn block<T>(&self, future: impl Future<Output = T>) -> T {
+        self.runtime.block_on(future)
+    }
+
+    /// Lets the app run until `done` holds, failing after 10 seconds.
+    fn wait(&mut self, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            if done(&mut self.cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn route(&mut self, w: WindowHandle<Root>) -> Route {
+        w.read_with(&self.cx, |root, _| root.route().clone()).unwrap()
+    }
+
+    /// Waits for the open workspace to be live, and returns how many issues it holds.
+    fn live(&mut self, w: WindowHandle<Root>) -> usize {
+        let mut count = 0;
+        self.wait("the workspace to be live", |cx| {
+            w.read_with(cx, |root, cx| {
+                root.workspace().is_some_and(|ws| {
+                    let ws = ws.read(cx);
+                    count = ws.replica.issues.len();
+                    ws.status == Status::Live
+                })
+            })
+            .unwrap()
+        });
+        count
+    }
+
+    fn titles(&mut self, w: WindowHandle<Root>) -> Vec<String> {
+        w.read_with(&self.cx, |root, cx| {
+            let ws = root.workspace().unwrap().read(cx);
+            let mut t: Vec<_> = ws.replica.issues.values().map(|i| i.spec.title.clone()).collect();
+            t.sort();
+            t
+        })
+        .unwrap()
+    }
+}
+
+fn alice(env: &Env) -> Option<Client> {
+    Some(env.alice.clone())
+}
+
+fn nobody(_: &Env) -> Option<Client> {
+    None
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_frame_follows_the_workspace(pool: PgPool) {
+    Ui::run(pool, "/", alice, |ui| {
+        let w = ui.open();
+        // `/` opens the only workspace.
+        ui.wait("the redirect", |cx| {
+            w.read_with(cx, |root, _| matches!(root.route(), Route::Issues { .. }))
+                .unwrap()
+        });
+        assert_eq!(ui.route(w).to_string(), "/metor/issues");
+        assert_eq!(platform::location(), "/metor/issues");
+        assert_eq!(ui.live(w), 2);
+        assert_eq!(platform::title(), "Issues · Metor");
+
+        // A webhook's change reaches the replica through the watch.
+        ui.env.gh.edit_issue(&ui.env.i1.0, "First, renamed", "Body");
+        let issue = ui.env.i1.0.clone();
+        let runtime = ui.runtime.clone();
+        runtime.block_on(async {
+            ui.env.edit_issue(&issue).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+        ui.wait("the renamed issue", |cx| {
+            w.read_with(cx, |root, cx| {
+                root.workspace().unwrap().read(cx).replica.issues.values().any(|i| i.spec.title == "First, renamed")
+            })
+            .unwrap()
+        });
+        assert_eq!(ui.titles(w), ["First, renamed", "Second"]);
+
+        // A former slug redirects to the current one, keeping the page.
+        let rename = UpdateWorkspace {
+            slug: Some("metor-io".parse().unwrap()),
+            ..Default::default()
+        };
+        ui.block(ui.env.root.update_workspace(&ui.env.ws, &rename)).unwrap();
+        // The app learns of the rename from /me, which a page load fetches.
+        w.update(&mut ui.cx, |_, window, _| window.remove_window()).unwrap();
+        ui.cx.update(|cx| cx.update_global::<Session, _>(|s, _| s.me = None));
+        platform::replace("/metor/issue/metor-io/ci/2");
+        let w2 = ui.open();
+        ui.wait("the former slug's redirect", |cx| {
+            w2.read_with(cx, |root, _| root.route().to_string() == "/metor-io/issue/metor-io/ci/2")
+                .unwrap()
+        });
+        assert_eq!(platform::location(), "/metor-io/issue/metor-io/ci/2");
+        assert_eq!(platform::title(), "ci#2 · Metor");
+
+        // Navigating keeps history; an unknown slug opens nothing.
+        ui.cx.update(|cx| navigate(Route::from("/nope/issues"), cx));
+        ui.wait("the unknown slug", |cx| {
+            w2.read_with(cx, |root, _| root.workspace().is_none()).unwrap()
+        });
+        assert_eq!(platform::location(), "/nope/issues");
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_sign_in_and_expiry(pool: PgPool) {
+    Ui::run(pool, "/metor/my-issues", nobody, |ui| {
+        let w = ui.open();
+        assert!(!ui.cx.read(|cx| Session::get(cx).is_signed_in()));
+        // The sign-in button leaves for the server's login, coming back to this page.
+        ui.cx.update(|cx| {
+            cx.update_global::<Session, _>(|s, _| s.begin_sign_in("/metor/my-issues"));
+        });
+        let login: url::Url = platform::opened().last().unwrap().parse().unwrap();
+        assert_eq!(login.path(), "/auth/github/login");
+        assert_eq!(param(&login, "return_to").as_deref(), Some("/metor/my-issues"));
+
+        // Follow it as the browser would, as alice.
+        let alice = ui.env.alice_id.clone();
+        let back = ui.block(async {
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let r = http.get(login).send().await.unwrap();
+            let authorize = location(&r);
+            let code = ui.env.gh.authorize(&alice, &authorize);
+            let mut callback = ui.env.base.join("auth/github/callback").unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("state", &param(&authorize, "state").unwrap())
+                .append_pair("code", &code);
+            location(&http.get(callback).send().await.unwrap())
+        });
+        w.update(&mut ui.cx, |_, window, _| window.remove_window()).unwrap();
+        platform::replace(&format!("{}?{}", back.path(), back.query().unwrap()));
+        let w = ui.open();
+        // The code is exchanged, dropped from the URL, and the page shown.
+        ui.wait("the handoff", |cx| cx.read(|cx| Session::get(cx).me.is_some()));
+        assert_eq!(platform::location(), "/metor/my-issues");
+        assert_eq!(ui.live(w), 2);
+        // The verifier was used once.
+        assert_eq!(Session::take_verifier(), None);
+
+        // Ending the session server-side signs the app out at its next call, keeping the page.
+        let client = ui.cx.read(|cx| Session::get(cx).client().cloned()).unwrap();
+        ui.block(client.sign_out()).unwrap();
+        ui.cx.update(|cx| {
+            cx.update_global::<Session, _>(|s, _| s.me = None);
+            navigate(Route::from("/metor/issues"), cx);
+        });
+        // A new window reloads /me, which now fails with 401.
+        let w2 = ui.open();
+        ui.wait("the sign-out", |cx| cx.read(|cx| !Session::get(cx).is_signed_in()));
+        let notice = ui.cx.read(|cx| Session::get(cx).notice.clone());
+        assert_eq!(notice.as_deref(), Some("Your session ended. Sign in again."));
+        assert_eq!(ui.route(w2).to_string(), "/metor/issues");
+    })
+    .await;
+}

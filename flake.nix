@@ -66,18 +66,59 @@
         ln -s ${modelFile "model.safetensors" "sha256-PJ8xZlRHyJEVF2IHYiANIkWiUY1ucgisx4zZ2zF+Ia0="} $dir/model.safetensors
       '';
       modelDir = "${bgeSmall}/share/circular/bge-small-en-v1.5";
-      circular = craneLib.buildPackage (commonArgs
+      # Must match the `wasm-bindgen` crate in Cargo.lock exactly, or `just web` fails.
+      wasm-bindgen-cli = pkgs.buildWasmBindgenCli rec {
+        src = pkgs.fetchCrate {
+          pname = "wasm-bindgen-cli";
+          version = "0.2.130";
+          hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
+        };
+        cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+          inherit src;
+          inherit (src) pname version;
+          hash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
+        };
+      };
+      # The web GUI bundle (`just web`, plan 07 §10), with the wasm build cached by crane.
+      webArgs =
+        commonArgs
         // {
-          inherit cargoArtifacts;
-          pname = "circular";
-          cargoExtraArgs = "-p circular";
+          pname = "circular-web";
+          cargoExtraArgs = "-p circular-web";
+          CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
+          CARGO_PROFILE = "wasm-release";
           doCheck = false;
+        };
+      circular-web = craneLib.buildPackage (webArgs
+        // {
+          cargoArtifacts = craneLib.buildDepsOnly webArgs;
+          nativeBuildInputs = with pkgs; [just wasm-bindgen-cli binaryen brotli];
+          # The sandbox has no /usr/bin/env for the recipe's shebang.
+          buildPhaseCargoCommand = ''
+            substituteInPlace justfile --replace-fail '#!/usr/bin/env bash' '#!${pkgs.bash}/bin/bash'
+            just web
+          '';
+          installPhaseCommand = "cp -r dist $out";
+          doNotPostBuildInstallCargoBinaries = true;
+        });
+      # The single binary, with the GUI embedded.
+      binArgs =
+        commonArgs
+        // {
+          pname = "circular";
+          cargoExtraArgs = "-p circular --features web";
+          doCheck = false;
+        };
+      circular = craneLib.buildPackage (binArgs
+        // {
+          cargoArtifacts = craneLib.buildDepsOnly binArgs;
+          CIRCULAR_WEB_DIST = circular-web;
         });
     in {
       packages =
         {
           default = circular;
-          inherit circular;
+          inherit circular circular-web;
           bge-small = bgeSmall;
         }
         // lib.optionalAttrs pkgs.stdenv.isLinux {
@@ -115,6 +156,10 @@
           postgres
           pkgs.just
           pkgs.cargo-nextest
+          # `just web`: the GUI bundle (plan 07 §10).
+          wasm-bindgen-cli
+          pkgs.binaryen
+          pkgs.brotli
         ];
         # Port 54339, so Circular's dev database runs next to metor-ci's on 54329.
         DATABASE_URL = "postgres://circular@127.0.0.1:54339/circular";

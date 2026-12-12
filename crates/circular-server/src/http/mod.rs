@@ -10,6 +10,7 @@ mod signin;
 mod watch;
 mod workspaces;
 mod writes;
+mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,7 @@ use crate::sync::SyncEngine;
 
 pub use extract::Caller;
 pub use setup::backfill_slugs;
+pub use web::WebAssets;
 
 /// Everything a handler needs. Cheap to clone.
 #[derive(Clone)]
@@ -51,6 +53,8 @@ pub struct AppState {
     pub limits: Limits,
     pub search: Search,
     pub lookups: lookup::LookupCache,
+    /// Where the GUI served at `/` comes from.
+    pub web: WebAssets,
 }
 
 impl AppState {
@@ -60,6 +64,7 @@ impl AppState {
             hub: Hub::new(pool.clone()),
             search: Search::new(pool.clone(), None),
             lookups: Default::default(),
+            web: WebAssets::default(),
             pool,
             auth: Arc::new(auth),
             sync,
@@ -88,6 +93,13 @@ impl AppState {
     #[must_use]
     pub fn with_search(mut self, search: Search) -> Self {
         self.search = search;
+        self
+    }
+
+    /// Serves the GUI from `web`, such as a fixture bundle in tests.
+    #[must_use]
+    pub fn with_web(mut self, web: WebAssets) -> Self {
+        self.web = web;
         self
     }
 
@@ -214,7 +226,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/exchange", post(signin::exchange))
         .route("/github/webhook", post(webhook))
         .route("/healthz", get(healthz))
-        .fallback(error::not_found)
+        .fallback(web::serve)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(CompressionLayer::new().gzip(true).zstd(true))
         .layer(SetSensitiveHeadersLayer::new([

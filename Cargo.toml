@@ -63,9 +63,12 @@ candle-transformers = "0.11.1"
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 # The GUI (plan 07, D97). gpui comes from metor-io/gpui at the rev metor-gpui pins, so both share
 # one gpui; these are metor-ci's `official-gpui` pins. Bump `rev` here and in the patch
-# below, together with metor's workspace. `gpui_platform` joins at the same rev with the web entry
-# crate (step 5), with no default features so wasm stays single-threaded.
+# below, together with metor's workspace. `gpui_platform` shares the rev.
 gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "2f9c11f7b72be6b4173b267078615c78e4903601", features = ["stacker"] }
+# No default features: gpui_platform_web stays single-threaded, so wasm builds need neither
+# nightly nor atomics.
+gpui_platform = { git = "https://github.com/metor-io/gpui", rev = "2f9c11f7b72be6b4173b267078615c78e4903601", default-features = false }
+circular-ui = { path = "crates/circular-ui" }
 # metor-gpui from metor-io/metor, pinned by rev on the widgets branch (D98,
 # `sphw/circular-widgets`). To work on both at once, point this at a local checkout with `path`.
 metor-gpui = { git = "https://github.com/metor-io/metor", rev = "c59b24168d8c441a99f925ece6bdf508e49ba75e" }

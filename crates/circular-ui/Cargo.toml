@@ -11,8 +11,36 @@ publish = false
 workspace = true
 
 [dependencies]
+circular-types.workspace = true
+circular-client.workspace = true
 gpui.workspace = true
 metor-gpui.workspace = true
+base64.workspace = true
+futures-channel = "0.3.34"
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+
+# The browser seams (history, storage, randomness) and the window. Native builds exist for
+# tests only and keep these in memory (D100).
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform.workspace = true
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = [
+    "Crypto",
+    "Document",
+    "History",
+    "Location",
+    "PopStateEvent",
+    "Storage",
+    "Window",
+] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rand = "0.10"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

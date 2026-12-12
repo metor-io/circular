@@ -29,4 +29,42 @@ gen-errors:
 
 check:
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo check -p circular-types -p circular-client -p circular-ui --target wasm32-unknown-unknown
+    cargo check -p circular-types -p circular-client -p circular-ui -p circular-web --target wasm32-unknown-unknown
+
+# Build the web GUI bundle into dist/ (plan 07 §10, as metor-ci D66).
+web:
+    #!/usr/bin/env bash
+    # wasm-bindgen output with content-hashed names, optimized with wasm-opt and precompressed
+    # when those tools are available. `crates/circular-web/index.html` names the bundle as
+    # __CIRCULAR_WEB_JS__ and __CIRCULAR_WEB_WASM__. Fonts and icons are compiled into the wasm
+    # by metor-gpui.
+    set -euo pipefail
+    web=crates/circular-web
+    target=${CARGO_TARGET_DIR:-target}
+    cargo build -p circular-web --target wasm32-unknown-unknown --profile wasm-release
+    rm -rf dist && mkdir -p dist
+    out=$(mktemp -d)
+    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name circular-web \
+        "$target/wasm32-unknown-unknown/wasm-release/circular-web.wasm"
+    if command -v wasm-opt >/dev/null; then
+        wasm-opt -Oz -o "$out/circular-web_bg.wasm" "$out/circular-web_bg.wasm"
+    else
+        echo "warning: wasm-opt not found; the wasm stays unoptimized" >&2
+    fi
+    hash() { sha256sum "$1" | cut -c1-16; }
+    wasm="circular-web-$(hash "$out/circular-web_bg.wasm").wasm"
+    js="circular-web-$(hash "$out/circular-web.js").js"
+    cp "$out/circular-web_bg.wasm" "dist/$wasm"
+    cp "$out/circular-web.js" "dist/$js"
+    sed -e "s|__CIRCULAR_WEB_JS__|/$js|g" -e "s|__CIRCULAR_WEB_WASM__|/$wasm|g" \
+        "$web/index.html" > dist/index.html
+    for f in "dist/$wasm" "dist/$js"; do
+        gzip -k -9 "$f"
+        if command -v brotli >/dev/null; then brotli -k -q 11 "$f"; fi
+    done
+    rm -rf "$out"
+    echo "built dist/ ($js, $wasm: $(du -h "dist/$wasm" | cut -f1), br $(du -h "dist/$wasm.br" 2>/dev/null | cut -f1))"
+
+# Build the server binary with the web GUI embedded.
+build-web: web
+    cargo build -p circular --release --features web

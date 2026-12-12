@@ -8,6 +8,11 @@
 postgres = { max-threads = 4 }
 api = { max-threads = 1 }
 
+# GUI tests serve the API too, and drive the app on a blocking thread.
+[[profile.default.overrides]]
+filter = "test(/^db_ui_/)"
+test-group = "api"
+
 [[profile.default.overrides]]
 filter = "test(/^db_api_/)"
 test-group = "api"

@@ -25,7 +25,7 @@ sea-orm-migration.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net", "fs"] }
 axum.workspace = true
 tower.workspace = true
 tower-http.workspace = true
@@ -37,8 +37,16 @@ candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true
 tokenizers.workspace = true
+# The embedded GUI bundle (plan 07 §3.2).
+rust-embed = { version = "8.14", optional = true, features = ["interpolate-folder-path", "debug-embed"] }
+
+[features]
+# Embeds the web GUI bundle (`just web` writes it to `dist/`; override with $CIRCULAR_WEB_DIST).
+web = ["dep:rust-embed"]
 
 [dev-dependencies]
+circular-ui.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
 circular-github = { workspace = true, features = ["testing"] }
 sqlx = { workspace = true, features = ["migrate"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

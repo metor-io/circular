@@ -1,0 +1,103 @@
+//! Per-browser preferences, kept in `localStorage` as one JSON value (gap-fill 5).
+
+use circular_types::WorkspaceId;
+use gpui::{App, Global};
+use metor_gpui::{MotionPreference, ThemeRegistry, UiSettings};
+use serde::{Deserialize, Serialize};
+
+use crate::platform::{self, Store};
+
+const KEY: &str = "circular.settings";
+
+/// The sidebar's width range in pixels.
+pub const SIDEBAR_WIDTH: std::ops::RangeInclusive<f32> = 160.0..=400.0;
+
+/// Preferences, held as a [`Global`]. Change them with [`Settings::update`], which saves and
+/// applies them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// A metor-gpui palette name; unknown names fall back to Dark.
+    pub theme: String,
+    pub reduced_motion: bool,
+    pub sidebar_width: f32,
+    /// Show the sidebar as a rail of icons (`[`).
+    pub sidebar_collapsed: bool,
+    /// The workspace `/` opens.
+    pub last_workspace: Option<WorkspaceId>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "Dark".to_string(),
+            reduced_motion: false,
+            sidebar_width: 220.0,
+            sidebar_collapsed: false,
+            last_workspace: None,
+        }
+    }
+}
+
+impl Global for Settings {}
+
+impl Settings {
+    /// The saved settings, or the defaults when there are none or they don't parse.
+    pub fn load() -> Self {
+        platform::load(Store::Local, KEY)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    /// Installs these settings as the global and applies the theme and motion preference.
+    pub fn install(self, cx: &mut App) {
+        cx.set_global(UiSettings {
+            motion: if self.reduced_motion {
+                MotionPreference::Reduced
+            } else {
+                MotionPreference::Full
+            },
+            ..UiSettings::default()
+        });
+        let registry = cx.default_global::<ThemeRegistry>();
+        let theme = registry.startup_theme(Some(&self.theme));
+        metor_gpui::set_theme(cx, theme);
+        cx.set_global(self);
+    }
+
+    /// Changes the settings, saves them and redraws. Unchanged settings aren't written.
+    pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+        let mut settings = cx.global::<Settings>().clone();
+        change(&mut settings);
+        settings.sidebar_width = settings
+            .sidebar_width
+            .clamp(*SIDEBAR_WIDTH.start(), *SIDEBAR_WIDTH.end());
+        if settings == *cx.global::<Settings>() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&settings) {
+            platform::save(Store::Local, KEY, &json);
+        }
+        settings.install(cx);
+        cx.refresh_windows();
+    }
+
+    /// The settings global.
+    pub fn get(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_or_broken_json_falls_back_to_defaults() {
+        let partial: Settings = serde_json::from_str(r#"{"sidebar_collapsed": true}"#).unwrap();
+        assert!(partial.sidebar_collapsed);
+        assert_eq!(partial.theme, "Dark");
+        assert!(serde_json::from_str::<Settings>("not json").is_err());
+        assert_eq!(Settings::load(), Settings::default());
+    }
+}
