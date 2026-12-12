@@ -671,7 +671,6 @@ impl IssueView {
                 .child(
                     release_outside(div(), &self.edit_focus)
                         .id("body-editor")
-                        .min_h(px(80.0))
                         .cursor_text()
                         .track_focus(&self.edit_focus)
                         .on_key_down(cx.listener(Self::on_edit_key))
