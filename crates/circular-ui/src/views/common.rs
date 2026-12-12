@@ -150,10 +150,15 @@ pub fn selector(
     cx: &App,
 ) -> Stateful<Div> {
     let labels = labels.iter().map(|l| SharedString::from(l.to_string())).collect();
+    let theme = theme(cx);
+    // Sunk into the header, with the chosen option raised as a selected sidebar item is, as
+    // metor-ci draws it.
     Switch::choice(labels, chosen, CONTROL_HEIGHT - 4.0, cx)
         .fit()
+        .track(theme.bg_secondary)
+        .knob(theme.bg_primary, theme.text_primary)
         .on_pick(Rc::new(pick))
-        .apply(div().id(id), &theme(cx))
+        .apply(div().id(id), &theme)
 }
 
 /// A 22px icon button with a tooltip, as metor-ci's headers draw them. The caller adds the
