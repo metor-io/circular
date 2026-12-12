@@ -75,12 +75,13 @@
 | CIR-4006 | `webhook_signature_invalid` | 401 | the delivery's X-Hub-Signature-256 doesn't match the webhook secret |
 | CIR-4007 | `github_unexpected` | 502 | GitHub returned a response Circular doesn't understand |
 | CIR-4008 | `webhook_bad_payload` | 400 | the delivery is missing headers or isn't JSON |
-| CIR-4009 | `github_config` | – | check the paths in [server.github]: the App's private key and webhook secret must be readable files |
+| CIR-4009 | `github_config` | – | check [server.github]: set app_id and private_key_path, or token_path (D112), and make every file it names readable |
 | CIR-4010 | `github_oauth` | 502 | GitHub refused an OAuth exchange or refresh; see the message |
 | CIR-4011 | `app_not_installed` | 422 | install the GitHub App on the organization that owns the Project |
 | CIR-4012 | `project_not_found` | 404 | check the owner and number; only organization Projects are supported (D65) |
 | CIR-4013 | `github_forbidden` | 403 | GitHub refused the write: your account lacks access to that repository or Project; ask an org owner |
 | CIR-4014 | `job_failed` | – | a queued write failed; see the job's failures and retry it |
+| CIR-4015 | `github_token_rejected` | 502 | GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server |
 
 ## Client (5000–5099)
 

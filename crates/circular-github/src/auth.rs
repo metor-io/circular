@@ -1,4 +1,5 @@
-//! GitHub App authentication: the app JWT, and installation tokens minted with it (D3).
+//! Server authentication: a GitHub App's JWT and the installation tokens minted with it (D3),
+//! or, in token mode, one personal access token (D112).
 
 use std::collections::HashMap;
 
@@ -56,6 +57,22 @@ impl AppCredentials {
         };
         jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &self.key)
             .map_err(|e| GitHubError::PrivateKey(e.to_string()))
+    }
+}
+
+/// How the server authenticates its own calls: sync reads and system writes.
+#[derive(Clone, Debug)]
+pub enum Credentials {
+    /// A GitHub App, whose installation tokens are minted with its JWT (D3).
+    App(AppCredentials),
+    /// Token mode (D112): one personal access token, fine-grained or classic, that stands in
+    /// for every installation. The installation ids the server passes are ignored.
+    Token(Secret),
+}
+
+impl From<AppCredentials> for Credentials {
+    fn from(app: AppCredentials) -> Self {
+        Self::App(app)
     }
 }
 

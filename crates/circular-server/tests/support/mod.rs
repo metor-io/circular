@@ -69,6 +69,16 @@ impl Env {
     /// A served API, a Project with Todo, In Progress and Done and two issues on it, and a
     /// workspace created through the API whose members team is `eng`.
     pub async fn new(pool: PgPool) -> Self {
+        Self::start(pool, false).await
+    }
+
+    /// As [`Self::new`], in token mode (D112): the server calls GitHub with the fake's server
+    /// token, and no App is involved.
+    pub async fn with_token(pool: PgPool) -> Self {
+        Self::start(pool, true).await
+    }
+
+    async fn start(pool: PgPool, token: bool) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
@@ -87,8 +97,13 @@ impl Env {
         let i1 = on_board(1, "First");
         let i2 = on_board(2, "Second");
 
-        let config = SyncConfig::new(fake::APP_ID, "unused".into(), "unused".into());
-        let sync = SyncEngine::new(pool.clone(), gh.client(), FakeGitHub::secret(), config);
+        let (config, client) = if token {
+            (SyncConfig::with_token("unused".into()), gh.token_client())
+        } else {
+            let config = SyncConfig::new(fake::APP_ID, "unused".into(), "unused".into());
+            (config, gh.client())
+        };
+        let sync = SyncEngine::new(pool.clone(), client.clone(), FakeGitHub::secret(), config);
         let mut config = AuthConfig::new(
             "https://circular.test".parse().unwrap(),
             "Iv1.test",
@@ -98,10 +113,13 @@ impl Env {
         );
         config.oauth_url = gh.url();
         config.admins = vec!["root".into()];
-        let oauth = OAuthApp::new("Iv1.test", Secret::new("shh"), gh.url()).unwrap();
+        let mut oauth = OAuthApp::new("Iv1.test", Secret::new("shh"), gh.url()).unwrap();
+        if token {
+            oauth = oauth.with_scopes(circular_server::auth::TOKEN_MODE_SCOPES);
+        }
         let auth = Auth::new(
             pool.clone(),
-            gh.client(),
+            client,
             oauth,
             SessionKey::generate(),
             DataKey::generate(),

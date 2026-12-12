@@ -59,6 +59,7 @@
 4012 project_not_found
 4013 github_forbidden
 4014 job_failed
+4015 github_token_rejected
 5010 client_unknown_code
 5011 client_transport
 5012 client_decode

@@ -1,5 +1,6 @@
-//! The GitHub App's user OAuth flow (D3, plan 03 §4): the authorize redirect, the code
-//! exchange with PKCE, and refreshing expiring user tokens.
+//! The user OAuth flow (D3, plan 03 §4): the authorize redirect, the code exchange with PKCE,
+//! and refreshing expiring user tokens. The client is a GitHub App's or, in token mode, a plain
+//! OAuth App's (D112), whose tokens carry scopes and don't expire.
 
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use url::Url;
 use crate::error::GitHubError;
 use crate::secret::Secret;
 
-/// The App's OAuth side: its client id and secret, and GitHub's web origin.
+/// An OAuth client: its client id and secret, GitHub's web origin, and the scopes it asks for.
 pub struct OAuthApp {
     client_id: String,
+    /// Space-separated scopes, for a plain OAuth App; empty for a GitHub App.
+    scopes: String,
     client_secret: Secret,
     oauth_url: Url,
     http: reqwest::Client,
@@ -64,10 +67,19 @@ impl OAuthApp {
             })?;
         Ok(Self {
             client_id: client_id.into(),
+            scopes: String::new(),
             client_secret,
             oauth_url,
             http,
         })
+    }
+
+    /// Asks for `scopes`, space-separated, as a plain OAuth App must (D112). A GitHub App's
+    /// permissions come from the App, so it asks for none.
+    #[must_use]
+    pub fn with_scopes(mut self, scopes: impl Into<String>) -> Self {
+        self.scopes = scopes.into();
+        self
     }
 
     /// Where to send the browser to sign in. The challenge is S256.
@@ -79,6 +91,9 @@ impl OAuthApp {
             .append_pair("state", state)
             .append_pair("code_challenge", challenge)
             .append_pair("code_challenge_method", "S256");
+        if !self.scopes.is_empty() {
+            u.query_pairs_mut().append_pair("scope", &self.scopes);
+        }
         u
     }
 
@@ -218,6 +233,10 @@ mod tests {
         let u = app.authorize_url("st", "ch", "http://x/cb");
         assert_eq!(u.path(), "/login/oauth/authorize");
         assert!(u.query().unwrap().contains("code_challenge_method=S256"));
+        assert!(!u.query().unwrap().contains("scope="));
+        let app = app.with_scopes("repo project");
+        let u = app.authorize_url("st", "ch", "http://x/cb");
+        assert!(u.query().unwrap().contains("scope=repo+project"), "{u}");
         assert!(!format!("{app:?}").contains("shh"));
     }
 }

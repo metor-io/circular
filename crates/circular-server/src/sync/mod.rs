@@ -15,12 +15,15 @@ pub(crate) mod store;
 mod team;
 mod write;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use circular_github::queries::GhUser;
-use circular_github::{Delivery, GitHub, GitHubError, Signal, WebhookSecret};
+use circular_github::{
+    AppCredentials, Credentials, Delivery, GitHub, GitHubError, Secret, Signal, TOKEN_INSTALLATION,
+    WebhookSecret,
+};
 use circular_types::{FieldSource, IssueId, IssueRef, Provenance, TeamId, UserId, WorkspaceId};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -44,17 +47,29 @@ const ORDER_DEBOUNCE: Duration = Duration::from_secs(30);
 /// How often idle workers look for work they weren't woken for.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
-/// `[server.github]` (plan 02 §2).
+/// `[server.github]` (plan 02 §2). Either `app_id` and `private_key_path` for the GitHub App, or
+/// `token_path` for token mode (D112).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SyncConfig {
-    pub app_id: u64,
-    pub private_key_path: PathBuf,
-    pub webhook_secret_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<u64>,
+    /// The App's PEM private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<PathBuf>,
+    /// A file holding a personal access token, fine-grained or classic, that sync and system
+    /// writes use in place of the App (token mode, D112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_path: Option<PathBuf>,
+    /// Required with the App. In token mode no App delivers webhooks, so without it the server
+    /// refuses every delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret_path: Option<PathBuf>,
     #[serde(default = "default_api_url")]
     pub api_url: Url,
-    #[serde(default)]
-    pub mode: SyncMode,
+    /// Webhooks with the App, polling in token mode, unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SyncMode>,
     #[serde(default = "default_poll")]
     pub poll_interval_secs: u64,
     #[serde(default = "default_reconcile")]
@@ -91,11 +106,25 @@ impl SyncConfig {
     /// A config with every default, for the App `app_id` with its secrets at these paths.
     pub fn new(app_id: u64, private_key_path: PathBuf, webhook_secret_path: PathBuf) -> Self {
         Self {
-            app_id,
-            private_key_path,
+            app_id: Some(app_id),
+            private_key_path: Some(private_key_path),
+            ..Self::with_paths(None, Some(webhook_secret_path))
+        }
+    }
+
+    /// A token-mode config (D112) with every default, its token in the file `token_path`.
+    pub fn with_token(token_path: PathBuf) -> Self {
+        Self::with_paths(Some(token_path), None)
+    }
+
+    fn with_paths(token_path: Option<PathBuf>, webhook_secret_path: Option<PathBuf>) -> Self {
+        Self {
+            app_id: None,
+            private_key_path: None,
+            token_path,
             webhook_secret_path,
             api_url: default_api_url(),
-            mode: SyncMode::default(),
+            mode: None,
             poll_interval_secs: default_poll(),
             reconcile_interval_mins: default_reconcile(),
             full_sweep_hours: default_sweep(),
@@ -104,9 +133,65 @@ impl SyncConfig {
         }
     }
 
+    /// Whether the config runs token mode (D112): a `token_path` and no App.
+    pub fn is_token_mode(&self) -> bool {
+        self.token_path.is_some() && self.app_id.is_none() && self.private_key_path.is_none()
+    }
+
+    /// How sync learns of changes: `mode` if set, else webhooks with the App and polling in
+    /// token mode.
+    pub fn mode(&self) -> SyncMode {
+        self.mode.unwrap_or(if self.is_token_mode() {
+            SyncMode::Polling
+        } else {
+            SyncMode::Webhooks
+        })
+    }
+
+    /// Reads the credentials the config names: the App's private key, or the server token.
+    pub fn credentials(&self) -> Result<Credentials> {
+        let bad = |m: &str| GitHubError::Config(m.into());
+        match (&self.app_id, &self.private_key_path, &self.token_path) {
+            (Some(app_id), Some(key), None) => {
+                Ok(AppCredentials::from_pem(*app_id, &read(key)?)?.into())
+            }
+            (None, None, Some(path)) => {
+                let token = String::from_utf8(read(path)?)
+                    .map_err(|_| bad("the server token isn't UTF-8"))?;
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(bad(&format!("{}: the file is empty", path.display())).into());
+                }
+                Ok(Credentials::Token(Secret::new(token)))
+            }
+            (_, _, Some(_)) => Err(bad(
+                "set either app_id and private_key_path for the GitHub App, or token_path, not both",
+            )
+            .into()),
+            _ => Err(bad(
+                "set app_id and private_key_path for the GitHub App, or token_path for token mode",
+            )
+            .into()),
+        }
+    }
+
+    /// Reads the webhook secret. It is required with the App; in token mode, without one, a
+    /// random secret makes the server refuse every delivery.
+    fn webhook_secret(&self) -> Result<WebhookSecret> {
+        let Some(path) = &self.webhook_secret_path else {
+            if self.is_token_mode() {
+                return Ok(WebhookSecret::new(circular_auth::random_token()));
+            }
+            return Err(GitHubError::Config("webhook_secret_path is required with the GitHub App".into()).into());
+        };
+        let secret = String::from_utf8(read(path)?)
+            .map_err(|_| GitHubError::Config("webhook secret isn't UTF-8".into()))?;
+        Ok(WebhookSecret::new(secret))
+    }
+
     /// How often the incremental pass runs, and the source it records.
     fn incremental(&self) -> (Duration, FieldSource) {
-        match self.mode {
+        match self.mode() {
             SyncMode::Webhooks => (
                 Duration::from_secs(self.reconcile_interval_mins * 60),
                 FieldSource::Reconcile,
@@ -119,6 +204,11 @@ impl SyncConfig {
     }
 }
 
+/// Reads a file `[server.github]` names.
+fn read(path: &Path) -> std::result::Result<Vec<u8>, GitHubError> {
+    std::fs::read(path).map_err(|e| GitHubError::Config(format!("{}: {e}", path.display())))
+}
+
 /// How sync learns of changes (D46).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -127,7 +217,7 @@ pub enum SyncMode {
     #[default]
     Webhooks,
     /// No webhooks: the incremental pass runs every `poll_interval_secs`, for local
-    /// development without a public URL.
+    /// development without a public URL and for token mode (D112).
     Polling,
 }
 
@@ -186,17 +276,18 @@ impl SyncEngine {
         }
     }
 
-    /// Reads the App's private key and webhook secret from the files `config` names.
+    /// Reads the credentials and webhook secret from the files `config` names: the App's
+    /// private key, or in token mode the server token (D112).
     pub fn from_config(pool: PgPool, config: SyncConfig) -> Result<Self> {
-        let read = |p: &PathBuf| {
-            std::fs::read(p).map_err(|e| GitHubError::Config(format!("{}: {e}", p.display())))
-        };
-        let key = read(&config.private_key_path)?;
-        let secret = String::from_utf8(read(&config.webhook_secret_path)?)
-            .map_err(|_| GitHubError::Config("webhook secret isn't UTF-8".into()))?;
-        let creds = circular_github::AppCredentials::from_pem(config.app_id, &key)?;
-        let github = GitHub::new(config.api_url.clone(), creds)?;
-        Ok(Self::new(pool, github, WebhookSecret::new(secret), config))
+        let secret = config.webhook_secret()?;
+        let github = GitHub::new(config.api_url.clone(), config.credentials()?)?;
+        if github.is_token_mode() {
+            tracing::info!(
+                mode = ?config.mode(),
+                "token mode (D112): sync and system writes use the server token"
+            );
+        }
+        Ok(Self::new(pool, github, secret, config))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -366,7 +457,12 @@ impl SyncEngine {
         match &result {
             Ok(()) => store::finish(self.pool(), t).await?,
             Err(e) => {
-                tracing::warn!(kind = t.kind.as_str(), node = %t.node_id, attempts = t.attempts, error = %e, "refetch failed");
+                if e.is_token_rejected() {
+                    // The client logged the rejected server token once for the streak.
+                    tracing::debug!(kind = t.kind.as_str(), node = %t.node_id, error = %e, "refetch paused");
+                } else {
+                    tracing::warn!(kind = t.kind.as_str(), node = %t.node_id, attempts = t.attempts, error = %e, "refetch failed");
+                }
                 store::fail(self.pool(), t, &e.to_string()).await?;
             }
         }
@@ -408,11 +504,17 @@ impl SyncEngine {
             tracing::debug!(event = %delivery.event, action = ?delivery.action(), "delivery ignored");
             return Ok(());
         }
-        // Revocations come from the App, not an installation.
+        // Revocations come from the App, not an installation. In token mode, deliveries from
+        // a hook someone set up by hand carry none either, and the server token reads them all.
         let revocations_only = signals
             .iter()
             .all(|s| matches!(s, Signal::AuthorizationRevoked(_)));
-        let Some(installation) = delivery.installation().or(revocations_only.then_some(0)) else {
+        let fallback = if self.github().is_token_mode() {
+            Some(TOKEN_INSTALLATION)
+        } else {
+            revocations_only.then_some(0)
+        };
+        let Some(installation) = delivery.installation().or(fallback) else {
             tracing::debug!(event = %delivery.event, "delivery has no installation; ignored");
             return Ok(());
         };

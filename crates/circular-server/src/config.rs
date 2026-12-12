@@ -157,4 +157,82 @@ mod tests {
         assert_eq!(s.auth.session_ttl_days, 30);
         assert!(toml::from_str::<ConfigFile>("[server]\nbogus = 1").is_err());
     }
+
+    const AUTH: &str = r#"
+        [server.auth]
+        public_url = "https://c.example"
+        client_id = "Ov23"
+        client_secret_path = "/cs"
+        session_key_path = "/sk"
+        data_key_path = "/dk"
+        "#;
+
+    fn github(section: &str) -> crate::sync::SyncConfig {
+        let text = format!("[server]\n[server.github]\n{section}\n{AUTH}");
+        toml::from_str::<ConfigFile>(&text).unwrap().server.github
+    }
+
+    /// A file in the temp directory holding `contents`, removed on drop.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(contents: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("circular-{}", ulid::Ulid::new()));
+            std::fs::write(&path, contents).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn token_mode_polls_and_reads_the_token() {
+        use circular_github::Credentials;
+
+        use crate::sync::SyncMode;
+
+        let token = TempFile::new("ghp_abc\n");
+        let g = github(&format!("token_path = {:?}", token.0));
+        assert!(g.is_token_mode());
+        assert_eq!(g.mode(), SyncMode::Polling);
+        assert_eq!(g.poll_interval_secs, 60);
+        match g.credentials().unwrap() {
+            Credentials::Token(t) => assert_eq!(t.expose(), "ghp_abc"),
+            Credentials::App(_) => panic!("expected the server token"),
+        }
+
+        // The interval and the mode can be set.
+        let g = github(&format!(
+            "token_path = {:?}\npoll_interval_secs = 300\nmode = \"webhooks\"",
+            token.0
+        ));
+        assert_eq!((g.mode(), g.poll_interval_secs), (SyncMode::Webhooks, 300));
+
+        // An empty token file is refused.
+        let empty = TempFile::new(" \n");
+        let g = github(&format!("token_path = {:?}", empty.0));
+        assert!(g.credentials().is_err());
+    }
+
+    #[test]
+    fn github_needs_the_app_or_a_token() {
+        use crate::sync::SyncMode;
+
+        let app = github("app_id = 1\nprivate_key_path = \"/k\"\nwebhook_secret_path = \"/s\"");
+        assert!(!app.is_token_mode());
+        assert_eq!(app.mode(), SyncMode::Webhooks);
+        for bad in [
+            "",
+            "app_id = 1",
+            "app_id = 1\nprivate_key_path = \"/k\"\ntoken_path = \"/t\"",
+            "private_key_path = \"/k\"\ntoken_path = \"/t\"",
+        ] {
+            let e = github(bad).credentials().unwrap_err();
+            assert_eq!(e.code(), circular_types::codes::Code::GithubConfig, "{bad}: {e}");
+        }
+    }
 }

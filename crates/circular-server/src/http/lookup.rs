@@ -13,11 +13,10 @@ use axum::Json;
 use axum::extract::State;
 use circular_auth::Operation;
 use circular_github::queries::{
-    InstallationRepos, LookupAssignees, LookupIssues, LookupLabels, LookupMilestones, RepoLookup,
+    LookupAssignees, LookupIssues, LookupLabels, LookupMilestones, RepoLookup,
     SearchVars,
 };
 use circular_github::queries::GhIssueState;
-use http::Method;
 use circular_types::api::{FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser};
 use circular_types::{RepoId, UserId, Workspace, WorkspaceId};
 use serde::Deserialize;
@@ -120,17 +119,16 @@ pub(super) async fn repos(
     s.lookups
         .clone()
         .get_or(&caller.0.user, key, async {
-            let installation = workspace(&s, &ws).await?.installation_id;
+            let w = workspace(&s, &ws).await?;
             let mut found = Vec::new();
             for page in 1..=REPO_PAGES {
-                let path = format!("installation/repositories?per_page=100&page={page}");
-                let r: InstallationRepos = s
+                let repos = s
                     .sync
                     .github()
-                    .rest(installation, Method::GET, &path, None)
+                    .repositories(w.installation_id, &w.project.owner, page)
                     .await?;
-                let done = r.repositories.len() < 100;
-                found.extend(r.repositories.into_iter().filter(|r| {
+                let done = repos.len() < 100;
+                found.extend(repos.into_iter().filter(|r| {
                     !r.archived && format!("{}/{}", r.owner.login, r.name).to_lowercase().contains(&q)
                 }));
                 if done {

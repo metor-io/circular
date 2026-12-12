@@ -1,7 +1,8 @@
 # Investigation: making the GitHub App optional
 
-Status: research for a decision, 2026-12-12. Nothing here is decided. It touches D3, D28, D41,
-D46, D65, D67, D68, D70, D74, D75 and plan 02 gap-fill 6.
+Status: research for a decision, 2026-12-12. D112 settled it as a server-wide token mode for
+testing, polled, with sign-in through a plain OAuth App; §11 records what was built. It touches
+D3, D28, D41, D46, D65, D67, D68, D70, D74, D75 and plan 02 gap-fill 6.
 
 ## Summary
 
@@ -468,3 +469,106 @@ installation, server token, or system user. A server may configure the App, a to
 
    *Recommendation: (a) for now.* Decide separately once a token mode exists, since it needs
    polling, invites-only membership and classic scopes.
+
+## 11. Token mode as built (D112)
+
+A server runs in token mode when `[server.github]` sets `token_path` and neither `app_id` nor
+`private_key_path`. The server token stands in for every installation; sync reads, status
+sync, reassertion, auto-add, add-on-create and field creation all use it. People sign in
+through a plain OAuth App and write as themselves with their stored tokens (D3, D28). App mode
+is unchanged.
+
+### Setting it up
+
+1. **The server token.** Mint a PAT as an org member who can read and write every repo in the
+   Project; a machine user (§4) keeps the timeline's names honest. Put the token, alone, in a
+   file readable only by the server.
+   - *Classic:* scopes `repo`, `project` and `read:org`. `read:org` is for team membership
+     (§5); `repo` reaches private repos; `project` writes Project items and creates fields.
+   - *Fine-grained:* resource owner the Project's org. Repository access to every repo with
+     issues on the Project; repository permissions Issues read and write, Metadata read.
+     Organization permissions Projects read and write, Members read, and Issue Fields read and
+     write if the Project has fields backed by org issue fields.
+2. **The OAuth App.** Register one under the org (Settings, Developer settings, OAuth Apps).
+   - Homepage URL: the server's `public_url`.
+   - Authorization callback URL: `{public_url}/auth/github/callback`, such as
+     `https://circular.example.com/auth/github/callback`.
+   - Generate a client secret and put it in a file.
+   - If the org restricts OAuth App access (the default for new orgs), an org owner must
+     approve the App, or users' tokens can't reach private org resources.
+3. **The config.**
+
+   ```toml
+   [server.github]
+   token_path = "/etc/circular/github-token"
+   # mode = "polling"           # the default in token mode
+   # poll_interval_secs = 60    # how often the incremental pass runs
+   # webhook_secret_path        # optional in token mode; without it every delivery is refused
+
+   [server.auth]
+   public_url = "https://circular.example.com"
+   client_id = "Ov23li..."       # the OAuth App's client id
+   client_secret_path = "/etc/circular/oauth-client-secret"
+   session_key_path = "/etc/circular/session.key"
+   data_key_path = "/etc/circular/data.key"
+   admins = ["your-login"]
+   ```
+
+   Paths are read as given, relative to the working directory, as `private_key_path` is.
+4. Start the server. It logs `token mode (D112)` with the sync mode. Sign in, then create the
+   workspace from the org Project as usual.
+
+### Implementation notes and gap-fills
+
+- **`Credentials` enum in `circular-github`**, `App(AppCredentials)` or `Token(Secret)`.
+  `GitHub::new` takes either. Everything else keeps passing `installation: u64`; in token mode
+  the client ignores it. This kept the change out of the schema and the wire: no new columns,
+  and `Workspace.installation_id` stays.
+- **`TOKEN_INSTALLATION = 0`.** `installation_for_org` returns it in token mode without calling
+  GitHub, so new workspaces and their sync targets store installation 0. Whether the token
+  reaches the org shows as `project_not_found`, whose message then says "that the server
+  token can see". A token-mode database can't be switched to App mode without setting each
+  workspace's `installation_id`; the reverse works, since token mode ignores the stored id.
+- **Budgets key by the token** (`Actor::User(hash)`), as user tokens' do. GitHub counts the
+  token owner's other use against the same 5,000 points; the tracker doesn't see that (§6).
+- **Token failure.** A 401 to the server token is `CIR-4015 github_token_rejected`. The first
+  in a streak logs an error with that code. Calls then fail at once, without reaching GitHub,
+  for 30 s, doubling with each rejection in a row up to an hour; then one call tries again. A
+  success ends the streak and logs that the token works again. Sync's loops log the paused
+  failures at debug only. Targets still record each failure and back off as before. Token mode
+  reads the file once at startup, so a new token needs a restart.
+- **Polling.** `mode` became optional: unset, it is `polling` in token mode and `webhooks`
+  with the App. The interval is the existing `poll_interval_secs`, default 60 s. That is about
+  `1 + repos` points per pass for a small Project, well inside one user's budget; raise it for
+  large Projects (§6). No new config keys besides `token_path`.
+- **Webhooks in token mode** are not expected, but if `mode = "webhooks"` is set and someone
+  creates an org hook by hand with the same secret, deliveries without an installation route
+  to the server token instead of being dropped.
+- **`webhook_secret_path`** became optional, and is required only with the App. In token mode
+  without it, the server uses a random secret, so `/github/webhook` refuses every delivery.
+- **Config validation.** `credentials()` refuses a config with both the App and a token, with
+  neither, or with half the App (`CIR-4009`).
+- **Sign-in.** `OAuthApp::with_scopes` adds `scope` to the authorize URL; token mode asks for
+  `repo project` (`auth::TOKEN_MODE_SCOPES`). Users need no `read:org`, since team checks use
+  the server token. OAuth App tokens have no expiry and no refresh token; the stored-token code
+  already treats a token without `expires_in` as always fresh, so nothing else changed.
+- **Repo picker.** `GitHub::repositories` lists `GET /orgs/{org}/repos` in token mode instead
+  of `GET /installation/repositories`.
+- **Fake.** `FakeGitHub::token_client()` uses `fake::SERVER_TOKEN`, whose writes record as
+  `installation`. `reject_server_token(true)` makes the fake answer 401 "Bad credentials" to
+  it. `app_requests()` counts JWT calls; `orgs/{org}/repos` is served.
+
+### Left unverified (no live GitHub)
+
+- **Fine-grained PATs and GraphQL Projects v2.** That a fine-grained token's Projects
+  permission covers `organization.projectV2`, `ProjectItems` and the field mutations. Check
+  with `ProjectDefinition` as in §2.
+- **Org issue fields.** The classic scope that reads and writes them; and fine-grained Issue
+  Fields. A missing permission shows as a warning and unbacked fields (`client.rs`), not an
+  error. Users' `repo project` tokens may also lack it for `setIssueFieldValue` writes.
+- **PKCE with OAuth Apps.** Sign-in sends `code_challenge`; GitHub documents PKCE for OAuth
+  Apps as well as GitHub Apps, but it hasn't been run live here.
+- **`GET /orgs/{org}/repos` with a fine-grained PAT** listing exactly the selected repos.
+- **Revoked user tokens.** There is no `github_app_authorization` event for OAuth Apps. A user
+  who revokes the OAuth App gets `github_http` 401 on their next write, not
+  `user_token_missing`, until they sign in again.

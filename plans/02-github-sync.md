@@ -36,6 +36,7 @@ objects that nothing references any more (§6.2).
 [server.github]
 app_id = 123456
 private_key_path = "/etc/circular/github-app.pem"
+# token_path = "/etc/circular/github-token"  # token mode (D112), instead of app_id and private_key_path
 webhook_secret_path = "/etc/circular/webhook-secret"
 api_url = "https://api.github.com"        # GraphQL is {api_url}/graphql; tests point this at the fake
 mode = "webhooks"                          # or "polling" (D46)

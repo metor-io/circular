@@ -43,8 +43,12 @@ impl SyncEngine {
             } else {
                 Ok(())
             };
-            if let Err(e) = result {
-                tracing::error!(workspace = %ws.id, error = %e, "reconciliation failed");
+            match result {
+                Err(e) if e.is_token_rejected() => {
+                    tracing::debug!(workspace = %ws.id, error = %e, "reconciliation paused");
+                }
+                Err(e) => tracing::error!(workspace = %ws.id, error = %e, "reconciliation failed"),
+                Ok(()) => {}
             }
         }
         if swept {

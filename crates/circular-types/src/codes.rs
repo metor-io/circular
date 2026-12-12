@@ -131,12 +131,13 @@ codes! {
     WebhookSignatureInvalid = 4006, "webhook_signature_invalid", 401, "the delivery's X-Hub-Signature-256 doesn't match the webhook secret";
     GithubUnexpected = 4007, "github_unexpected", 502, "GitHub returned a response Circular doesn't understand";
     WebhookBadPayload = 4008, "webhook_bad_payload", 400, "the delivery is missing headers or isn't JSON";
-    GithubConfig = 4009, "github_config", -, "check the paths in [server.github]: the App's private key and webhook secret must be readable files";
+    GithubConfig = 4009, "github_config", -, "check [server.github]: set app_id and private_key_path, or token_path (D112), and make every file it names readable";
     GithubOauth = 4010, "github_oauth", 502, "GitHub refused an OAuth exchange or refresh; see the message";
     AppNotInstalled = 4011, "app_not_installed", 422, "install the GitHub App on the organization that owns the Project";
     ProjectNotFound = 4012, "project_not_found", 404, "check the owner and number; only organization Projects are supported (D65)";
     GithubForbidden = 4013, "github_forbidden", 403, "GitHub refused the write: your account lacks access to that repository or Project; ask an org owner";
     JobFailed = 4014, "job_failed", -, "a queued write failed; see the job's failures and retry it";
+    GithubTokenRejected = 4015, "github_token_rejected", 502, "GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
     ClientTransport = 5011, "client_transport", -, "the server couldn't be reached; check the URL and network";

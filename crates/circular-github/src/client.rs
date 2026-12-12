@@ -1,8 +1,9 @@
-//! The GitHub client: installation tokens, GraphQL and REST, and rate limits (D66).
+//! The GitHub client: installation tokens or the server token (D112), GraphQL and REST, and
+//! rate limits (D66).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER, USER_AGENT};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::auth::{AppCredentials, InstallationToken, TokenCache};
+use crate::auth::{Credentials, InstallationToken, TokenCache};
 use crate::error::GitHubError;
 use crate::secret::Secret;
 
@@ -23,6 +24,13 @@ const RATE_FLOOR: u32 = 100;
 /// The longest any single wait lasts, unless [`GitHub::with_max_wait`] lowers it.
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 const API_VERSION: &str = "2022-11-28";
+/// The first pause after GitHub rejects the server token; each rejection in a row doubles it,
+/// up to [`MAX_WAIT`].
+const REJECTED_PAUSE: Duration = Duration::from_secs(30);
+
+/// The installation id token mode stands every org in for (D112). Workspaces and sync targets
+/// still carry an installation id; in token mode it is this one, and the client ignores it.
+pub const TOKEN_INSTALLATION: u64 = 0;
 
 /// A hand-written GraphQL operation: its name, text, variables and response shape.
 ///
@@ -35,15 +43,17 @@ pub trait Query {
     type Data: DeserializeOwned;
 }
 
-/// A GitHub App client for the REST and GraphQL APIs. Clones share the token cache and the
-/// rate budget, so every part of the server draws on one view of the limits.
+/// A client for the REST and GraphQL APIs, as a GitHub App or with a server token. Clones share
+/// the token cache, the rate budget and the server token's rejections, so every part of the
+/// server draws on one view of the limits.
 #[derive(Clone, Debug)]
 pub struct GitHub {
     http: reqwest::Client,
     api: Url,
-    creds: AppCredentials,
+    creds: Credentials,
     tokens: Arc<TokenCache>,
     budget: Arc<RateBudget>,
+    rejections: Arc<Rejections>,
     max_wait: Duration,
 }
 
@@ -86,8 +96,8 @@ struct TokenResponse {
 
 impl GitHub {
     /// A client for the API at `api_url` (`https://api.github.com` for github.com), acting as
-    /// the App `creds` names.
-    pub fn new(api_url: Url, creds: AppCredentials) -> Result<Self, GitHubError> {
+    /// `creds` names: a GitHub App, or a server token.
+    pub fn new(api_url: Url, creds: impl Into<Credentials>) -> Result<Self, GitHubError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -102,9 +112,10 @@ impl GitHub {
         Ok(Self {
             http,
             api,
-            creds,
+            creds: creds.into(),
             tokens: Arc::default(),
             budget: Arc::default(),
+            rejections: Arc::default(),
             max_wait: MAX_WAIT,
         })
     }
@@ -117,9 +128,17 @@ impl GitHub {
         self
     }
 
-    /// The App's id.
-    pub fn app_id(&self) -> u64 {
-        self.creds.app_id
+    /// The App's id, or `None` in token mode.
+    pub fn app_id(&self) -> Option<u64> {
+        match &self.creds {
+            Credentials::App(app) => Some(app.app_id),
+            Credentials::Token(_) => None,
+        }
+    }
+
+    /// Whether the client runs in token mode (D112), with no App behind it.
+    pub fn is_token_mode(&self) -> bool {
+        matches!(self.creds, Credentials::Token(_))
     }
 
     /// Runs `Q` as `installation`.
@@ -286,12 +305,19 @@ impl GitHub {
 
     /// The App's installation on the organization `org`, or `None` if it isn't installed there.
     /// Uses the App JWT: `GET /orgs/{org}/installation`.
+    ///
+    /// In token mode every org is [`TOKEN_INSTALLATION`], with no call to GitHub: whether the
+    /// token reaches the org shows in the first read, as a Project that isn't found.
     pub async fn installation_for_org(&self, org: &str) -> Result<Option<u64>, GitHubError> {
         #[derive(Deserialize)]
         struct Installation {
             id: u64,
         }
-        let jwt = self.creds.jwt(Utc::now())?;
+        let app = match &self.creds {
+            Credentials::App(app) => app,
+            Credentials::Token(_) => return Ok(Some(TOKEN_INSTALLATION)),
+        };
+        let jwt = app.jwt(Utc::now())?;
         let url = self.url(&format!("orgs/{org}/installation"));
         let what = format!("installation for {org}");
         let resp = self
@@ -306,12 +332,31 @@ impl GitHub {
         Ok(Some(i.id))
     }
 
+    /// One page (from 1) of up to 100 repositories the server can reach in `org`: the
+    /// installation's repositories, or in token mode the org's repositories the token sees.
+    pub async fn repositories(
+        &self,
+        installation: u64,
+        org: &str,
+        page: u32,
+    ) -> Result<Vec<crate::queries::RestRepo>, GitHubError> {
+        if self.is_token_mode() {
+            let path = format!("orgs/{org}/repos?per_page=100&page={page}");
+            return self.rest(installation, Method::GET, &path, None).await;
+        }
+        let path = format!("installation/repositories?per_page=100&page={page}");
+        let r: crate::queries::InstallationRepos =
+            self.rest(installation, Method::GET, &path, None).await?;
+        Ok(r.repositories)
+    }
+
     fn url(&self, path: &str) -> Url {
         self.api.join(path).expect("API paths are relative URLs")
     }
 
-    /// Sends a request with `installation`'s token, minting a new token once if GitHub rejects
-    /// the cached one.
+    /// Sends a request with the server's credentials. As an App, that is `installation`'s
+    /// token, minted again once if GitHub rejects the cached one. In token mode it is the
+    /// server token, unless GitHub rejected it lately (see [`Rejections`]).
     async fn authed(
         &self,
         installation: u64,
@@ -319,8 +364,14 @@ impl GitHub {
         resource: Resource,
         build: impl Fn(&str) -> RequestBuilder,
     ) -> Result<Response, GitHubError> {
+        let app = match &self.creds {
+            Credentials::App(app) => app,
+            Credentials::Token(token) => {
+                return self.token_authed(token, what, resource, build).await;
+            }
+        };
         for fresh in [false, true] {
-            let token = self.installation_token(installation).await?;
+            let token = self.installation_token(app, installation).await?;
             let key = (Actor::Installation(installation), resource);
             let resp = self.send(what, key, || build(token.expose())).await?;
             if resp.status() == StatusCode::UNAUTHORIZED && !fresh {
@@ -332,11 +383,38 @@ impl GitHub {
         unreachable!("the second attempt always returns")
     }
 
-    async fn installation_token(&self, installation: u64) -> Result<Secret, GitHubError> {
+    /// Sends a request with the server token. Its budget is keyed by the token, as a user
+    /// token's is.
+    async fn token_authed(
+        &self,
+        token: &Secret,
+        what: &str,
+        resource: Resource,
+        build: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<Response, GitHubError> {
+        let rejected = || GitHubError::TokenRejected { what: what.into() };
+        if self.rejections.pausing(Instant::now()) {
+            return Err(rejected());
+        }
+        let key = (Actor::user(token), resource);
+        let resp = self.send(what, key, || build(token.expose())).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            self.rejections.reject(what, Instant::now());
+            return Err(rejected());
+        }
+        self.rejections.accept();
+        check(what, resp).await
+    }
+
+    async fn installation_token(
+        &self,
+        app: &crate::auth::AppCredentials,
+        installation: u64,
+    ) -> Result<Secret, GitHubError> {
         let now = Utc::now();
         self.tokens
             .get(installation, now, || async move {
-                let jwt = self.creds.jwt(now)?;
+                let jwt = app.jwt(now)?;
                 let url = self.url(&format!("app/installations/{installation}/access_tokens"));
                 let what = format!("installation {installation} token");
                 let resp = self
@@ -538,6 +616,60 @@ impl Actor {
     }
 }
 
+/// The server token's current failure streak (D112). After GitHub rejects the token, calls fail
+/// at once with [`GitHubError::TokenRejected`] for a pause that doubles with each rejection in
+/// a row, then one call tries again. The streak is logged once, when it starts, and again when
+/// it ends.
+#[derive(Debug, Default)]
+struct Rejections {
+    streak: Mutex<Option<Streak>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Streak {
+    rejections: u32,
+    until: Instant,
+}
+
+impl Rejections {
+    /// Whether calls should fail without trying GitHub, because the pause after the last
+    /// rejection hasn't passed.
+    fn pausing(&self, now: Instant) -> bool {
+        let streak = self.streak.lock().expect("rejections lock");
+        streak.is_some_and(|s| now < s.until)
+    }
+
+    /// Records a rejection and starts or extends the pause.
+    fn reject(&self, what: &str, now: Instant) {
+        let mut streak = self.streak.lock().expect("rejections lock");
+        let rejections = streak.map_or(0, |s| s.rejections) + 1;
+        let pause = REJECTED_PAUSE
+            .saturating_mul(1 << (rejections - 1).min(10))
+            .min(MAX_WAIT);
+        if streak.is_none() {
+            let code = circular_types::codes::Code::GithubTokenRejected;
+            tracing::error!(
+                code = code.as_str(),
+                what,
+                "GitHub rejected the server token: it is invalid or revoked. Server calls to \
+                 GitHub pause, then retry with backoff; replace the token at token_path"
+            );
+        }
+        tracing::debug!(rejections, ?pause, "server token rejected; pausing");
+        *streak = Some(Streak {
+            rejections,
+            until: now + pause,
+        });
+    }
+
+    /// Ends a streak, after GitHub accepted the token.
+    fn accept(&self) {
+        if self.streak.lock().expect("rejections lock").take().is_some() {
+            tracing::info!("GitHub accepts the server token again");
+        }
+    }
+}
+
 /// An actor and the limit a call draws on.
 type BudgetKey = (Actor, Resource);
 
@@ -587,6 +719,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::auth::AppCredentials;
 
     const KEY: &[u8] = include_bytes!("../tests/fixtures/test-app-key.pem");
 
@@ -796,5 +929,85 @@ mod tests {
         let (_server, gh) = server().await;
         let err = gh.graphql::<Viewer>(8, &json!({})).await.unwrap_err();
         assert!(matches!(err, GitHubError::Auth(_)), "{err:?}");
+    }
+
+    async fn token_server() -> (MockServer, GitHub) {
+        let server = MockServer::start().await;
+        let gh = GitHub::new(
+            server.uri().parse().unwrap(),
+            Credentials::Token(Secret::new("ghp_server")),
+        )
+        .unwrap()
+        .with_max_wait(Duration::from_millis(5));
+        (server, gh)
+    }
+
+    #[tokio::test]
+    async fn token_mode_sends_the_token_and_mints_no_jwt() {
+        let (server, gh) = token_server().await;
+        assert!(gh.is_token_mode());
+        assert_eq!(gh.app_id(), None);
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer ghp_server",
+            ))
+            .respond_with(ok(json!({"viewer": {"login": "bot"}})))
+            .mount(&server)
+            .await;
+        // Any installation id stands for the server token.
+        gh.graphql::<Viewer>(7, &json!({})).await.unwrap();
+        gh.graphql::<Viewer>(TOKEN_INSTALLATION, &json!({}))
+            .await
+            .unwrap();
+        // Every org maps to the token, without asking GitHub.
+        assert_eq!(
+            gh.installation_for_org("anyone").await.unwrap(),
+            Some(TOKEN_INSTALLATION)
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|r| r.url.path() == "/graphql"));
+    }
+
+    #[tokio::test]
+    async fn rejected_server_token_pauses_calls() {
+        let (server, gh) = token_server().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"message": "Bad credentials"})),
+            )
+            .mount(&server)
+            .await;
+        let err = gh.graphql::<Viewer>(0, &json!({})).await.unwrap_err();
+        assert!(err.is_token_rejected(), "{err:?}");
+        // The next call fails without reaching GitHub, inside the pause.
+        let err = gh.graphql::<Viewer>(0, &json!({})).await.unwrap_err();
+        assert!(err.is_token_rejected(), "{err:?}");
+        assert_eq!(graphql_calls(&server).await, 1);
+    }
+
+    #[test]
+    fn rejection_pauses_double_and_end_on_success() {
+        let r = Rejections::default();
+        let now = Instant::now();
+        assert!(!r.pausing(now));
+        r.reject("a", now);
+        assert!(r.pausing(now + REJECTED_PAUSE - Duration::from_secs(1)));
+        assert!(!r.pausing(now + REJECTED_PAUSE));
+        // A second rejection in a row pauses twice as long.
+        let later = now + REJECTED_PAUSE;
+        r.reject("a", later);
+        assert!(r.pausing(later + REJECTED_PAUSE));
+        assert!(!r.pausing(later + REJECTED_PAUSE * 2));
+        // Pauses never exceed MAX_WAIT.
+        for _ in 0..20 {
+            r.reject("a", later);
+        }
+        assert!(!r.pausing(later + MAX_WAIT));
+        r.accept();
+        assert!(!r.pausing(later));
     }
 }

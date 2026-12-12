@@ -15,12 +15,14 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::webhook::WebhookSecret;
-use crate::{AppCredentials, GitHub};
+use crate::{AppCredentials, Credentials, GitHub, Secret};
 
 /// The test App's id.
 pub const APP_ID: u64 = 4242;
 /// The installation every fake org has.
 pub const INSTALLATION: u64 = 77;
+/// The server token of token mode (D112). Its writes are recorded as `installation`'s.
+pub const SERVER_TOKEN: &str = "ghp_fake_server";
 /// The test webhook secret.
 pub const WEBHOOK_SECRET: &str = "circular-test-secret";
 const KEY: &[u8] = include_bytes!("../tests/fixtures/test-app-key.pem");
@@ -57,6 +59,8 @@ struct State {
     denied: HashSet<String>,
     /// Every mutation applied: (field, actor), where the actor is a user id or `installation`.
     writes: Vec<(String, String)>,
+    /// Whether GitHub answers 401 to [`SERVER_TOKEN`], as if it were revoked.
+    server_token_rejected: bool,
 }
 
 struct Team {
@@ -154,7 +158,7 @@ impl FakeGitHub {
             .await;
         Mock::given(method("GET"))
             .and(path_regex(
-                r"^/(user|users/[^/]+|orgs/[^/]+/installation|installation/repositories|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
+                r"^/(user|users/[^/]+|orgs/[^/]+/installation|orgs/[^/]+/repos|installation/repositories|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
             ))
             .respond_with(Rest(state.clone()))
             .mount(&server)
@@ -183,6 +187,30 @@ impl FakeGitHub {
         GitHub::new(self.url(), creds)
             .expect("client")
             .with_max_wait(std::time::Duration::from_millis(5))
+    }
+
+    /// A client for this fake in token mode (D112), with [`SERVER_TOKEN`] as the server token.
+    pub fn token_client(&self) -> GitHub {
+        GitHub::new(self.url(), Credentials::Token(Secret::new(SERVER_TOKEN)))
+            .expect("client")
+            .with_max_wait(std::time::Duration::from_millis(5))
+    }
+
+    /// Makes GitHub answer 401 "Bad credentials" to [`SERVER_TOKEN`], or accept it again.
+    pub fn reject_server_token(&self, rejected: bool) {
+        self.lock().server_token_rejected = rejected;
+    }
+
+    /// Whether any request reached GitHub with the App's JWT: an installation lookup or a token
+    /// mint. Token mode makes none.
+    pub async fn app_requests(&self) -> usize {
+        let reqs = self.server.received_requests().await.unwrap_or_default();
+        reqs.iter()
+            .filter(|r| {
+                let p = r.url.path();
+                p.starts_with("/app/") || p.ends_with("/installation")
+            })
+            .count()
     }
 
     /// The test webhook secret.
@@ -1121,17 +1149,17 @@ impl Respond for GraphQl {
             return ResponseTemplate::new(400);
         };
         let op = body["operationName"].as_str().unwrap_or_default();
+        let token = bearer(req);
+        if self.0.lock().expect("fake lock").rejects(token) {
+            return bad_credentials();
+        }
         if op == "Batch" {
             let mut s = self.0.lock().expect("fake lock");
-            let token = req
-                .headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .unwrap_or_default();
             let actor = match s.oauth.access.get(token) {
                 Some(user) => user.clone(),
-                None if token.starts_with("ghs_") => "installation".to_owned(),
+                None if token.starts_with("ghs_") || token == SERVER_TOKEN => {
+                    "installation".to_owned()
+                }
                 None => {
                     return ResponseTemplate::new(401)
                         .set_body_json(json!({"message": "Bad credentials"}));
@@ -1154,7 +1182,26 @@ impl Respond for GraphQl {
     }
 }
 
+/// The bearer token a request carries, or `""`.
+fn bearer(req: &Request) -> &str {
+    req.headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+}
+
+/// GitHub's answer to a token it doesn't accept.
+fn bad_credentials() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(json!({"message": "Bad credentials"}))
+}
+
 impl State {
+    /// Whether `token` is the server token while it is rejected.
+    fn rejects(&self, token: &str) -> bool {
+        self.server_token_rejected && token == SERVER_TOKEN
+    }
+
     fn user_by_login(&self, login: &str) -> Option<&Value> {
         self.users.values().find(|u| {
             u["login"]
@@ -1224,7 +1271,8 @@ impl Respond for OAuthToken {
     }
 }
 
-/// The REST endpoints sign-in uses: `/user`, `/users/{login}` and team memberships.
+/// The REST endpoints sign-in and lookups use: `/user`, `/users/{login}`, team memberships and
+/// repository lists.
 struct Rest(Arc<Mutex<State>>);
 
 impl Respond for Rest {
@@ -1232,33 +1280,32 @@ impl Respond for Rest {
         let s = self.0.lock().expect("fake lock");
         let not_found =
             || ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"}));
+        let token = bearer(req);
+        if s.rejects(token) {
+            return bad_credentials();
+        }
+        let repos = |org: Option<&str>| -> Vec<Value> {
+            s.repos
+                .iter()
+                .filter(|(_, r)| org.is_none_or(|o| r.owner.eq_ignore_ascii_case(o)))
+                .map(|(id, r)| {
+                    json!({"node_id": id, "name": r.name, "owner": {"login": r.owner},
+                        "private": r.private, "archived": r.archived})
+                })
+                .collect()
+        };
         let parts: Vec<&str> = req.url.path().trim_start_matches('/').split('/').collect();
         match parts.as_slice() {
-            ["user"] => {
-                let token = req
-                    .headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .unwrap_or_default();
-                match s.oauth.access.get(token).and_then(|u| s.users.get(u)) {
-                    Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
-                    None => ResponseTemplate::new(401)
-                        .set_body_json(json!({"message": "Bad credentials"})),
-                }
-            }
+            ["user"] => match s.oauth.access.get(token).and_then(|u| s.users.get(u)) {
+                Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
+                None => bad_credentials(),
+            },
             ["installation", "repositories"] => {
-                let repos: Vec<Value> = s
-                    .repos
-                    .iter()
-                    .map(|(id, r)| {
-                        json!({"node_id": id, "name": r.name, "owner": {"login": r.owner},
-                            "private": r.private, "archived": r.archived})
-                    })
-                    .collect();
+                let repos = repos(None);
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"total_count": repos.len(), "repositories": repos}))
             }
+            ["orgs", org, "repos"] => ResponseTemplate::new(200).set_body_json(repos(Some(org))),
             ["users", login] => match s.user_by_login(login) {
                 Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
                 None => not_found(),
