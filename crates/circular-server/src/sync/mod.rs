@@ -6,6 +6,7 @@
 
 mod map;
 mod reconcile;
+mod setup;
 pub(crate) mod store;
 mod team;
 mod write;
@@ -27,6 +28,7 @@ use url::Url;
 
 use crate::error::Result;
 pub use store::{Kind, SyncState, Target};
+pub use setup::FoundProject;
 
 /// How long a new signal waits before it is refetched, so a burst becomes one refetch
 /// (gap-fill 2).
@@ -190,7 +192,8 @@ impl SyncEngine {
         &self.inner.pool
     }
 
-    fn github(&self) -> &GitHub {
+    /// The GitHub client sync reads with.
+    pub fn github(&self) -> &GitHub {
         &self.inner.github
     }
 

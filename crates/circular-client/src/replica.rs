@@ -1,0 +1,327 @@
+//! [`Replica`]: a workspace's objects, loaded from a snapshot and kept current by watch frames
+//! (plan 04 §7). Pure and synchronous: the GUI wraps it in an entity (plan 07).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
+use circular_types::{
+    Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, OptionId,
+    ProjectItem, ProjectItemId, Repo, Spec, User, Workspace, WorkspaceId,
+};
+
+use crate::{Error, Result};
+
+/// One kind's objects by id.
+pub type Table<T> = BTreeMap<<T as Spec>::Id, Object<T>>;
+
+/// Items in one status column, in board order: position bytewise (D11), then id.
+pub type Column = BTreeSet<(String, ProjectItemId)>;
+
+/// A snapshot's header and objects, before they become a [`Replica`].
+pub type Snapshot = Vec<SnapshotLine>;
+
+/// A workspace replica.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Replica {
+    /// Every event with `seq <= version` is reflected.
+    pub version: i64,
+    pub workspace: Option<Object<Workspace>>,
+    pub members: Table<Member>,
+    pub items: Table<ProjectItem>,
+    pub issues: Table<IssueHead>,
+    pub repos: Table<Repo>,
+    pub users: Table<User>,
+    pub labels: Table<Label>,
+    pub milestones: Table<Milestone>,
+    /// Bodies of issues read in full or open on the watch, with the version they're from.
+    pub bodies: BTreeMap<IssueId, (i64, String)>,
+    /// Comments of issues read or open on the watch.
+    pub comments: Table<Comment>,
+    index: Index,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Index {
+    /// Items by status option; `None` is no status.
+    by_status: BTreeMap<Option<OptionId>, Column>,
+    item_of: BTreeMap<IssueId, ProjectItemId>,
+    children: BTreeMap<IssueId, BTreeSet<IssueId>>,
+    /// Issues each issue blocks.
+    blocking: BTreeMap<IssueId, BTreeSet<IssueId>>,
+}
+
+/// Applies `e` to `table` if it's newer than the stored object. Returns the object it replaced
+/// or removed, and whether anything changed.
+fn apply<T: Spec>(table: &mut Table<T>, e: Event<T>) -> (Option<Object<T>>, bool) {
+    let seq = e.seq();
+    if table.get(e.id()).is_some_and(|o| o.version >= seq) {
+        return (None, false);
+    }
+    match e {
+        Event::Create { object, .. } | Event::Update { object, .. } => {
+            (table.insert(object.id.clone(), object), true)
+        }
+        Event::Delete { id, .. } => {
+            let old = table.remove(&id);
+            let changed = old.is_some();
+            (old, changed)
+        }
+    }
+}
+
+/// Stores `o` unless the table already holds this version or a newer one.
+fn upsert<T: Spec>(table: &mut Table<T>, o: Object<T>) -> (Option<Object<T>>, bool) {
+    if table.get(&o.id).is_some_and(|x| x.version >= o.version) {
+        return (None, false);
+    }
+    (table.insert(o.id.clone(), o), true)
+}
+
+impl Replica {
+    /// A replica from a snapshot's lines, `header` first. Fails with `client_decode` if the
+    /// header is missing.
+    pub fn load(lines: impl IntoIterator<Item = SnapshotLine>) -> Result<Self> {
+        let mut lines = lines.into_iter();
+        let Some(SnapshotLine::Header { version, .. }) = lines.next() else {
+            return Err(Error::Decode("a snapshot starts with its header".into()));
+        };
+        let mut r = Self {
+            version,
+            ..Self::default()
+        };
+        for line in lines {
+            r.put(line);
+        }
+        Ok(r)
+    }
+
+    /// The workspace's id, once loaded.
+    pub fn workspace_id(&self) -> Option<&WorkspaceId> {
+        self.workspace.as_ref().map(|w| &w.id)
+    }
+
+    /// Applies a watch frame. Returns whether the replica changed.
+    pub fn apply(&mut self, frame: &WatchFrame) -> bool {
+        match frame {
+            WatchFrame::Event { event } => {
+                let seq = event.seq();
+                let changed = self.event(event.clone());
+                self.version = self.version.max(seq);
+                changed
+            }
+            WatchFrame::Fill { object } => self.put(object.clone()),
+            WatchFrame::CaughtUp { seq } | WatchFrame::Heartbeat { seq } => {
+                self.version = self.version.max(*seq);
+                false
+            }
+            WatchFrame::ResyncRequired { .. } | WatchFrame::Error { .. } => false,
+        }
+    }
+
+    /// Stores a full issue read with `GET …/issues/{id}`.
+    pub fn put_issue(&mut self, issue: Object<Issue>) -> bool {
+        self.full(issue)
+    }
+
+    /// Stores comments read with `GET …/issues/{id}/comments`.
+    pub fn put_comments(&mut self, comments: impl IntoIterator<Item = Object<Comment>>) -> bool {
+        let mut changed = false;
+        for c in comments {
+            changed |= upsert(&mut self.comments, c).1;
+        }
+        changed
+    }
+
+    /// Forgets an issue's body and comments, when the view showing it closes.
+    pub fn forget_body(&mut self, issue: &IssueId) {
+        self.bodies.remove(issue);
+        self.comments.retain(|_, c| c.spec.issue != *issue);
+    }
+
+    // Indexes.
+
+    /// The items in a status column, in board order.
+    pub fn column(&self, status: Option<&OptionId>) -> impl Iterator<Item = &Object<ProjectItem>> {
+        self.index
+            .by_status
+            .get(&status.cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, id)| self.items.get(id))
+    }
+
+    /// The item that holds `issue` in this workspace.
+    pub fn item_of(&self, issue: &IssueId) -> Option<&Object<ProjectItem>> {
+        self.items.get(self.index.item_of.get(issue)?)
+    }
+
+    /// Sub-issues of `parent` that are in the replica.
+    pub fn children(&self, parent: &IssueId) -> impl Iterator<Item = &IssueId> {
+        self.index.children.get(parent).into_iter().flatten()
+    }
+
+    /// Issues that `blocker` blocks.
+    pub fn blocking(&self, blocker: &IssueId) -> impl Iterator<Item = &IssueId> {
+        self.index.blocking.get(blocker).into_iter().flatten()
+    }
+
+    /// Comments on `issue`, oldest first.
+    pub fn comments_on(&self, issue: &IssueId) -> Vec<&Object<Comment>> {
+        let mut v: Vec<_> = self
+            .comments
+            .values()
+            .filter(|c| c.spec.issue == *issue)
+            .collect();
+        v.sort_by(|a, b| {
+            (a.spec.github_created_at, &a.id).cmp(&(b.spec.github_created_at, &b.id))
+        });
+        v
+    }
+
+    // Reducers.
+
+    fn put(&mut self, line: SnapshotLine) -> bool {
+        match line {
+            SnapshotLine::Header { .. } | SnapshotLine::End { .. } => false,
+            SnapshotLine::Workspace(w) => {
+                if self.workspace.as_ref().is_some_and(|x| x.version >= w.version) {
+                    return false;
+                }
+                self.workspace = Some(w);
+                true
+            }
+            SnapshotLine::Member(m) => upsert(&mut self.members, m).1,
+            SnapshotLine::ProjectItem(i) => {
+                let new = i.clone();
+                let (old, changed) = upsert(&mut self.items, i);
+                if changed {
+                    self.reindex_item(old.as_ref(), Some(&new));
+                }
+                changed
+            }
+            SnapshotLine::Issue(i) => {
+                let new = i.clone();
+                let (old, changed) = upsert(&mut self.issues, i);
+                if changed {
+                    self.reindex_issue(old.as_ref(), Some(&new));
+                }
+                changed
+            }
+            SnapshotLine::Repo(o) => upsert(&mut self.repos, o).1,
+            SnapshotLine::User(o) => upsert(&mut self.users, o).1,
+            SnapshotLine::Label(o) => upsert(&mut self.labels, o).1,
+            SnapshotLine::Milestone(o) => upsert(&mut self.milestones, o).1,
+        }
+    }
+
+    fn event(&mut self, e: AnyEvent) -> bool {
+        match e {
+            AnyEvent::Workspace(e) => {
+                let seq = e.seq();
+                if self.workspace.as_ref().is_some_and(|w| w.version >= seq) {
+                    return false;
+                }
+                self.workspace = e.object().cloned();
+                true
+            }
+            AnyEvent::Member(e) => apply(&mut self.members, e).1,
+            AnyEvent::ProjectItem(e) => {
+                let new = e.object().cloned();
+                let (old, changed) = apply(&mut self.items, e);
+                if !changed {
+                    return false;
+                }
+                self.reindex_item(old.as_ref(), new.as_ref());
+                // An item leaving the workspace takes its issue with it (plan 04 §5.3).
+                if new.is_none()
+                    && let Some(old) = old
+                {
+                    let issue = old.spec.issue;
+                    if let Some(head) = self.issues.remove(&issue) {
+                        self.reindex_issue(Some(&head), None);
+                    }
+                    self.forget_body(&issue);
+                }
+                true
+            }
+            AnyEvent::Issue(e) => {
+                let new = e.object().cloned();
+                let (old, changed) = apply(&mut self.issues, e);
+                if changed {
+                    self.reindex_issue(old.as_ref(), new.as_ref());
+                }
+                changed
+            }
+            AnyEvent::IssueFull(e) => match e {
+                Event::Create { object, .. } | Event::Update { object, .. } => self.full(object),
+                Event::Delete { seq, id } => self.event(AnyEvent::Issue(Event::Delete { seq, id })),
+            },
+            AnyEvent::Comment(e) => apply(&mut self.comments, e).1,
+            AnyEvent::Repo(e) => apply(&mut self.repos, e).1,
+            AnyEvent::User(e) => apply(&mut self.users, e).1,
+            AnyEvent::Label(e) => apply(&mut self.labels, e).1,
+            AnyEvent::Milestone(e) => apply(&mut self.milestones, e).1,
+        }
+    }
+
+    fn full(&mut self, issue: Object<Issue>) -> bool {
+        let stale_body = self
+            .bodies
+            .get(&issue.id)
+            .is_some_and(|(v, _)| *v >= issue.version);
+        if !stale_body {
+            self.bodies
+                .insert(issue.id.clone(), (issue.version, issue.spec.prose.clone()));
+        }
+        let head: Object<IssueHead> = issue.into();
+        let new = head.clone();
+        let (old, changed) = upsert(&mut self.issues, head);
+        if changed {
+            self.reindex_issue(old.as_ref(), Some(&new));
+        }
+        changed || !stale_body
+    }
+
+    fn reindex_item(&mut self, old: Option<&Object<ProjectItem>>, new: Option<&Object<ProjectItem>>) {
+        let ix = &mut self.index;
+        if let Some(o) = old {
+            if let Some(col) = ix.by_status.get_mut(&o.spec.status) {
+                col.remove(&(o.spec.position.clone(), o.id.clone()));
+            }
+            if ix.item_of.get(&o.spec.issue) == Some(&o.id) {
+                ix.item_of.remove(&o.spec.issue);
+            }
+        }
+        if let Some(n) = new {
+            ix.by_status
+                .entry(n.spec.status.clone())
+                .or_default()
+                .insert((n.spec.position.clone(), n.id.clone()));
+            ix.item_of.insert(n.spec.issue.clone(), n.id.clone());
+        }
+    }
+
+    fn reindex_issue(&mut self, old: Option<&Object<IssueHead>>, new: Option<&Object<IssueHead>>) {
+        let ix = &mut self.index;
+        if let Some(o) = old {
+            if let Some(p) = &o.spec.parent
+                && let Some(set) = ix.children.get_mut(p)
+            {
+                set.remove(&o.id);
+            }
+            for b in &o.spec.blocked_by {
+                if let Some(set) = ix.blocking.get_mut(b) {
+                    set.remove(&o.id);
+                }
+            }
+        }
+        if let Some(n) = new {
+            if let Some(p) = &n.spec.parent {
+                ix.children.entry(p.clone()).or_default().insert(n.id.clone());
+            }
+            for b in &n.spec.blocked_by {
+                ix.blocking.entry(b.clone()).or_default().insert(n.id.clone());
+            }
+        }
+    }
+}

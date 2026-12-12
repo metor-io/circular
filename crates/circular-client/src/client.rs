@@ -1,0 +1,269 @@
+//! [`Client`]: one typed method per HTTP route (plan 04 §4).
+
+use std::sync::Arc;
+
+use circular_types::api::{
+    CreateWorkspace, Exchange, FindProject, Invite, LoginParams, Me, ProjectCandidate,
+    SessionInfo, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
+};
+use circular_types::{
+    Comment, FieldEvent, Issue, IssueId, Object, SessionId, UserId, Workspace, WorkspaceId,
+};
+use futures_util::StreamExt;
+use reqwest::{Method, RequestBuilder, Response};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use url::Url;
+
+use crate::watch::Watch;
+use crate::{Error, Result};
+
+/// A client for one Circular server. Cheap to clone.
+#[derive(Clone)]
+pub struct Client {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    http: reqwest::Client,
+    base: Url,
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base", &self.inner.base.as_str())
+            .field("token", &self.inner.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+impl Client {
+    /// A client for the server at `base`, such as `https://circular.example.com/`.
+    pub fn new(base: Url) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                http: reqwest::Client::new(),
+                base,
+                token: None,
+            }),
+        }
+    }
+
+    /// The same client, authenticating as `token`.
+    #[must_use]
+    pub fn with_token(&self, token: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                http: self.inner.http.clone(),
+                base: self.inner.base.clone(),
+                token: Some(token.into()),
+            }),
+        }
+    }
+
+    pub fn base(&self) -> &Url {
+        &self.inner.base
+    }
+
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.inner.token.as_deref()
+    }
+
+    pub(crate) fn url(&self, path: &str) -> Result<Url> {
+        Ok(self.inner.base.join(path)?)
+    }
+
+    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        let req = self.inner.http.request(method, self.url(path)?);
+        Ok(match &self.inner.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        })
+    }
+
+    async fn send(req: RequestBuilder) -> Result<Response> {
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.bytes().await?;
+        Err(Error::from_body(status.as_u16(), &body))
+    }
+
+    async fn json<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
+        let body = Self::send(req).await?.bytes().await?;
+        serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Self::json(self.request(Method::GET, path)?).await
+    }
+
+    async fn call<B: Serialize, T: DeserializeOwned>(&self, method: Method, path: &str, body: &B) -> Result<T> {
+        Self::json(self.request(method, path)?.json(body)).await
+    }
+
+    async fn empty(&self, method: Method, path: &str, body: Option<&impl Serialize>) -> Result<()> {
+        let req = self.request(method, path)?;
+        let req = match body {
+            Some(b) => req.json(b),
+            None => req,
+        };
+        Self::send(req).await.map(drop)
+    }
+
+    // Sign-in.
+
+    /// The URL that starts a sign-in: open it in a browser (plan 03 §3).
+    pub fn login_url(&self, params: &LoginParams) -> Result<Url> {
+        let mut url = self.url("auth/github/login")?;
+        url.query_pairs_mut()
+            .append_pair("return_to", &params.return_to)
+            .append_pair("challenge", &params.challenge);
+        Ok(url)
+    }
+
+    /// Trades a one-time code and its PKCE verifier for a session token.
+    pub async fn exchange(&self, x: &Exchange) -> Result<TokenResponse> {
+        self.call(Method::POST, "auth/exchange", x).await
+    }
+
+    // The caller.
+
+    pub async fn me(&self) -> Result<Me> {
+        self.get("api/v1/me").await
+    }
+
+    pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.get("api/v1/me/sessions").await
+    }
+
+    pub async fn end_session(&self, id: &SessionId) -> Result<()> {
+        self.empty(Method::DELETE, &format!("api/v1/me/sessions/{id}"), None::<&()>)
+            .await
+    }
+
+    pub async fn sign_out(&self) -> Result<()> {
+        self.empty(Method::POST, "api/v1/me/sign-out", None::<&()>).await
+    }
+
+    // Setup and administration.
+
+    /// Reads an org Project and suggests a mapping of its fields (server admins).
+    pub async fn find_project(&self, f: &FindProject) -> Result<ProjectCandidate> {
+        self.call(Method::POST, "api/v1/setup/projects", f).await
+    }
+
+    /// Creates a workspace; its first sync runs in the background (server admins).
+    pub async fn create_workspace(&self, c: &CreateWorkspace) -> Result<Object<Workspace>> {
+        self.call(Method::POST, "api/v1/workspaces", c).await
+    }
+
+    pub async fn update_workspace(&self, ws: &WorkspaceId, u: &UpdateWorkspace) -> Result<Object<Workspace>> {
+        self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}"), u)
+            .await
+    }
+
+    pub async fn delete_workspace(&self, ws: &WorkspaceId) -> Result<()> {
+        self.empty(Method::DELETE, &format!("api/v1/workspaces/{ws}"), None::<&()>)
+            .await
+    }
+
+    pub async fn set_teams(&self, ws: &WorkspaceId, t: &SetTeams) -> Result<()> {
+        self.empty(Method::PUT, &format!("api/v1/workspaces/{ws}/teams"), Some(t))
+            .await
+    }
+
+    /// Invites a GitHub user; answers with their user id.
+    pub async fn invite(&self, ws: &WorkspaceId, i: &Invite) -> Result<UserId> {
+        #[derive(serde::Deserialize)]
+        struct Invited {
+            user: UserId,
+        }
+        let r: Invited = self
+            .call(Method::POST, &format!("api/v1/workspaces/{ws}/invites"), i)
+            .await?;
+        Ok(r.user)
+    }
+
+    pub async fn uninvite(&self, ws: &WorkspaceId, user: &UserId) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/invites/{user}"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    // Workspace reads.
+
+    pub async fn workspace(&self, ws: &WorkspaceId) -> Result<Object<Workspace>> {
+        self.get(&format!("api/v1/workspaces/{ws}")).await
+    }
+
+    /// The workspace's snapshot as lines, from `header` to `end`. Fails with `client_decode` if
+    /// the stream ends without `end` or its count doesn't match.
+    pub async fn snapshot(&self, ws: &WorkspaceId) -> Result<Vec<SnapshotLine>> {
+        let resp = Self::send(self.request(Method::GET, &format!("api/v1/workspaces/{ws}/snapshot"))?).await?;
+        let mut body = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        let push = |raw: &[u8], lines: &mut Vec<SnapshotLine>| -> Result<()> {
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                return Ok(());
+            }
+            lines.push(serde_json::from_slice(raw).map_err(|e| Error::Decode(e.to_string()))?);
+            Ok(())
+        };
+        while let Some(chunk) = body.next().await {
+            buf.extend_from_slice(&chunk?);
+            while let Some(n) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=n).collect();
+                push(&line, &mut lines)?;
+            }
+        }
+        push(&buf, &mut lines)?;
+        let objects = lines.len().saturating_sub(2) as u64;
+        match (lines.first(), lines.last()) {
+            (Some(SnapshotLine::Header { .. }), Some(SnapshotLine::End { count })) if *count == objects => Ok(lines),
+            _ => Err(Error::Decode("the snapshot ended early".into())),
+        }
+    }
+
+    /// The full issue, body included.
+    pub async fn issue(&self, ws: &WorkspaceId, id: &IssueId) -> Result<Object<Issue>> {
+        self.get(&format!("api/v1/workspaces/{ws}/issues/{id}")).await
+    }
+
+    /// The issue's comments, oldest first.
+    pub async fn comments(&self, ws: &WorkspaceId, id: &IssueId) -> Result<Vec<Object<Comment>>> {
+        self.get(&format!("api/v1/workspaces/{ws}/issues/{id}/comments"))
+            .await
+    }
+
+    /// Field changes to the issue and its item, newest first; page with `before`.
+    pub async fn history(
+        &self,
+        ws: &WorkspaceId,
+        id: &IssueId,
+        before: Option<i64>,
+        limit: Option<i64>,
+    ) -> Result<Vec<FieldEvent>> {
+        let mut path = format!("api/v1/workspaces/{ws}/issues/{id}/history?");
+        if let Some(b) = before {
+            path.push_str(&format!("before={b}&"));
+        }
+        if let Some(l) = limit {
+            path.push_str(&format!("limit={l}"));
+        }
+        self.get(&path).await
+    }
+
+    /// Watches `ws`, resuming after `since` (a snapshot's version), or live from now.
+    pub fn watch(&self, ws: &WorkspaceId, since: Option<i64>) -> Watch {
+        Watch::new(self.clone(), ws.clone(), since)
+    }
+}

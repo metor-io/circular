@@ -1,0 +1,471 @@
+//! One workspace stream: backfill, `caught_up`, live events routed to the workspace, fill-ins
+//! for newly referenced objects, open issues and heartbeats (plan 04 §5.2–5.4).
+//!
+//! Why a stream sees no gaps and no duplicates (from metor-ci):
+//!
+//! - Every event with `seq <= head` is final and visible, so a backfill over `(since, head]` is
+//!   complete.
+//! - The delivery loop stores the head before broadcasting the events it covers, and a stream
+//!   subscribes to the broadcast before reading the head. So any event above the head it read
+//!   arrives on its receiver.
+//! - `last` only increases, and live events with `seq <= last` are dropped.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use circular_types::api::{
+    AnyEvent, ApiError, CLOSE_ERROR, CLOSE_RESYNC, ClientFrame, IssueHead, MAX_OPEN, WatchFrame,
+};
+use circular_types::codes::Code;
+use circular_types::{
+    Comment, Event, Issue, Label, Member, Milestone, ObjectType, ProjectItem, Repo, Spec, User,
+    Workspace, WorkspaceId,
+};
+use serde_json::Value;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Instant, sleep_until};
+
+use super::{Inner, Out, Stream, error_frame, frame, resync_error, sql};
+use crate::auth::Principal;
+use crate::db::convert::{ConvertError, EventRow};
+use crate::error::{Result, ServerError};
+use crate::replica;
+
+const PAGE: i64 = 500;
+
+pub(super) async fn start(
+    inner: Arc<Inner>,
+    heartbeat: Duration,
+    ws: WorkspaceId,
+    caller: Principal,
+    since: Option<i64>,
+) -> Result<Stream> {
+    let mut ready = inner.ready.subscribe();
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|r| *r)).await,
+        Ok(Ok(_))
+    ) {
+        return Err(ServerError::api(Code::Unavailable, "the watch hub is starting"));
+    }
+    // Subscribe first, then read the head: see the module docs.
+    let rx = inner.tx.subscribe();
+    let head = inner.head();
+    if let Some(since) = since {
+        let wm = inner.watermark().await?;
+        if since < wm {
+            return Err(resync_error(wm));
+        }
+    }
+    let backfill_to = match since {
+        Some(since) if since < head => Some(head),
+        _ => None,
+    };
+    let (items, known) = {
+        let mut conn = inner.pool.acquire().await?;
+        replica::routing(&mut conn, &ws).await?
+    };
+    let (tx, out) = mpsc::channel(64);
+    let (control, ctl) = mpsc::channel(16);
+    let issues = items.values().cloned().collect();
+    let w = Watcher {
+        last: since.unwrap_or(head),
+        inner,
+        ws,
+        caller,
+        tx,
+        items,
+        issues,
+        known,
+        sent: HashSet::new(),
+        open: HashSet::new(),
+        open_comments: HashMap::new(),
+    };
+    tokio::spawn(w.run(rx, ctl, backfill_to, heartbeat));
+    Ok(Stream { out, control })
+}
+
+/// Why a stream ended.
+enum Stop {
+    /// The client went away.
+    Gone,
+    /// The events to replay were pruned; carries `pruned_through`.
+    Resync(i64),
+    /// Fatal for this client: access lost, workspace deleted, session ended.
+    Fatal(ApiError),
+    Failed(ServerError),
+}
+
+impl From<ServerError> for Stop {
+    fn from(e: ServerError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<sqlx::Error> for Stop {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+impl From<ConvertError> for Stop {
+    fn from(e: ConvertError) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+struct Watcher {
+    inner: Arc<Inner>,
+    ws: WorkspaceId,
+    caller: Principal,
+    tx: mpsc::Sender<Out>,
+    /// Every event `<= last` was sent or routed away.
+    last: i64,
+    /// The workspace's items, item id to issue id.
+    items: HashMap<String, String>,
+    /// The issues those items hold.
+    issues: HashSet<String>,
+    /// Shared objects the client holds: updates to these are routed (plan 04 §5.3).
+    known: HashSet<String>,
+    /// Objects sent as fill-ins on this stream. Starts empty, so each referenced object is sent
+    /// once per stream; a resumed client may lack ones referenced since its snapshot.
+    sent: HashSet<String>,
+    open: HashSet<String>,
+    /// Comments sent for open issues, comment id to issue id, so deletes can be routed.
+    open_comments: HashMap<String, String>,
+}
+
+impl Watcher {
+    async fn run(
+        mut self,
+        rx: broadcast::Receiver<Arc<EventRow>>,
+        ctl: mpsc::Receiver<ClientFrame>,
+        backfill_to: Option<i64>,
+        heartbeat: Duration,
+    ) {
+        let end = match self.serve(rx, ctl, backfill_to, heartbeat).await {
+            Ok(()) => Out::Close(1001, "server shutting down".into()),
+            Err(Stop::Gone) => return,
+            Err(Stop::Resync(pruned)) => {
+                let _ = self
+                    .tx
+                    .send(frame(&WatchFrame::ResyncRequired {
+                        oldest_seq: pruned + 1,
+                    }))
+                    .await;
+                Out::Close(CLOSE_RESYNC, "resync required".into())
+            }
+            Err(Stop::Fatal(e)) => {
+                let reason = e.name.clone();
+                let _ = self.tx.send(error_frame(e)).await;
+                Out::Close(CLOSE_ERROR, reason)
+            }
+            Err(Stop::Failed(e)) => {
+                tracing::warn!(error = %e, ws = %self.ws, "watch failed");
+                let error = ApiError::new(Code::Unavailable, "watch failed; reconnect");
+                let _ = self.tx.send(error_frame(error)).await;
+                Out::Close(1011, "internal error".into())
+            }
+        };
+        let _ = self.tx.send(end).await;
+    }
+
+    async fn send(&self, out: Out) -> Result<(), Stop> {
+        self.tx.send(out).await.map_err(|_| Stop::Gone)
+    }
+
+    async fn serve(
+        &mut self,
+        mut rx: broadcast::Receiver<Arc<EventRow>>,
+        mut ctl: mpsc::Receiver<ClientFrame>,
+        backfill_to: Option<i64>,
+        heartbeat: Duration,
+    ) -> Result<(), Stop> {
+        if let Some(to) = backfill_to {
+            self.backfill(to).await?;
+        }
+        self.send(frame(&WatchFrame::CaughtUp { seq: self.last }))
+            .await?;
+        let tx = self.tx.clone();
+        let mut next_hb = Instant::now() + heartbeat;
+        loop {
+            tokio::select! {
+                () = tx.closed() => return Err(Stop::Gone),
+                () = self.inner.shutdown.cancelled() => return Ok(()),
+                c = ctl.recv() => match c {
+                    Some(c) => self.control(c).await?,
+                    None => return Err(Stop::Gone),
+                },
+                r = rx.recv() => match r {
+                    Ok(e) => {
+                        if self.on_event(&e).await? {
+                            next_hb = Instant::now() + heartbeat;
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => self.lagged(n).await?,
+                    Err(RecvError::Closed) => return Ok(()),
+                },
+                () = sleep_until(next_hb) => {
+                    // Every event `<= sent` was broadcast before `sent` was stored, so once `rx`
+                    // is drained they have all been handled.
+                    let sent = self.inner.sent.load(Ordering::Acquire);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(e) => {
+                                self.on_event(&e).await?;
+                            }
+                            Err(TryRecvError::Lagged(n)) => self.lagged(n).await?,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Closed) => return Ok(()),
+                        }
+                    }
+                    self.last = self.last.max(sent);
+                    self.send(frame(&WatchFrame::Heartbeat { seq: self.last })).await?;
+                    next_hb = Instant::now() + heartbeat;
+                }
+            }
+        }
+    }
+
+    /// Handles one live event; true if a frame was sent.
+    async fn on_event(&mut self, e: &EventRow) -> Result<bool, Stop> {
+        if e.seq <= self.last {
+            return Ok(false);
+        }
+        self.last = e.seq;
+        self.route(e).await
+    }
+
+    async fn lagged(&mut self, skipped: u64) -> Result<(), Stop> {
+        tracing::debug!(skipped, "stream lagged; backfilling");
+        let head = self.inner.head();
+        self.backfill(head).await
+    }
+
+    /// Replays events in `(last, to]` from the table; every seq `<= to` is final. The watermark
+    /// is checked before and after, since the pruner may run meanwhile.
+    async fn backfill(&mut self, to: i64) -> Result<(), Stop> {
+        let from = self.last;
+        let wm = self.inner.watermark().await?;
+        if from < wm {
+            return Err(Stop::Resync(wm));
+        }
+        while self.last < to {
+            let rows: Vec<EventRow> = sqlx::query_as(sql::EVENTS_RANGE)
+                .bind(self.last)
+                .bind(to)
+                .bind(PAGE)
+                .fetch_all(&self.inner.pool)
+                .await?;
+            let full = rows.len() as i64 == PAGE;
+            for row in rows {
+                self.last = row.seq;
+                self.route(&row).await?;
+            }
+            if !full {
+                break;
+            }
+        }
+        let wm = self.inner.watermark().await?;
+        if from < wm {
+            return Err(Stop::Resync(wm));
+        }
+        self.last = self.last.max(to);
+        Ok(())
+    }
+
+    async fn control(&mut self, c: ClientFrame) -> Result<(), Stop> {
+        match c {
+            ClientFrame::Open { issue } => {
+                let id = issue.as_str().to_owned();
+                if !self.issues.contains(&id) || self.open.contains(&id) {
+                    return Ok(());
+                }
+                if self.open.len() >= MAX_OPEN {
+                    tracing::debug!(ws = %self.ws, "open-issue limit reached; ignoring open");
+                    return Ok(());
+                }
+                let comments: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM objects WHERE type = 'comment' AND payload->>'issue' = $1",
+                )
+                .bind(&id)
+                .fetch_all(&self.inner.pool)
+                .await?;
+                for c in comments {
+                    self.open_comments.insert(c, id.clone());
+                }
+                self.open.insert(id);
+            }
+            ClientFrame::Close { issue } => {
+                let id = issue.as_str();
+                self.open.remove(id);
+                self.open_comments.retain(|_, i| i != id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivers `row` if it belongs to this stream's replica, with fill-ins first.
+    async fn route(&mut self, row: &EventRow) -> Result<bool, Stop> {
+        let Some(ty) = ObjectType::parse(&row.object_type) else {
+            return Ok(false);
+        };
+        let deleted = row.op == "delete";
+        let in_ws = row.workspace.as_deref() == Some(self.ws.as_str());
+        let id = row.object_id.as_str();
+        let payload = row.payload.as_ref();
+        let str_at = |k: &str| payload.and_then(|p| p.get(k)?.as_str()).map(str::to_owned);
+        let event = match ty {
+            ObjectType::Session if deleted && id == self.caller.session.as_str() => {
+                return Err(Stop::Fatal(ApiError::new(
+                    Code::SessionEnded,
+                    "the session was signed out or revoked",
+                )));
+            }
+            ObjectType::Workspace if id == self.ws.as_str() => {
+                if deleted {
+                    return Err(Stop::Fatal(ApiError::new(
+                        Code::NotFound,
+                        "the workspace was deleted",
+                    )));
+                }
+                AnyEvent::Workspace(typed::<Workspace>(row)?)
+            }
+            ObjectType::Member if in_ws => {
+                self.check_access().await?;
+                if let Some(u) = str_at("user") {
+                    self.fill(&[(ObjectType::User, u)]).await?;
+                }
+                AnyEvent::Member(typed::<Member>(row)?)
+            }
+            ObjectType::ProjectItem if in_ws => {
+                if deleted {
+                    if let Some(issue) = self.items.remove(id) {
+                        self.issues.remove(&issue);
+                        self.open.remove(&issue);
+                        self.open_comments.retain(|_, i| *i != issue);
+                    }
+                } else if let Some(issue) = str_at("issue") {
+                    self.items.insert(id.to_owned(), issue.clone());
+                    self.issues.insert(issue.clone());
+                    self.fill(&[(ObjectType::Issue, issue)]).await?;
+                }
+                AnyEvent::ProjectItem(typed::<ProjectItem>(row)?)
+            }
+            ObjectType::Issue if self.issues.contains(id) => {
+                if let Some(p) = payload {
+                    self.fill(&issue_refs(p)).await?;
+                }
+                if self.open.contains(id) {
+                    AnyEvent::IssueFull(typed::<Issue>(row)?)
+                } else {
+                    AnyEvent::Issue(typed::<IssueHead>(row)?)
+                }
+            }
+            ObjectType::Comment => {
+                let on_open = if deleted {
+                    self.open_comments.remove(id).is_some()
+                } else {
+                    match str_at("issue") {
+                        Some(issue) if self.open.contains(&issue) => {
+                            self.open_comments.insert(id.to_owned(), issue);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !on_open {
+                    return Ok(false);
+                }
+                if let Some(a) = str_at("author") {
+                    self.fill(&[(ObjectType::User, a)]).await?;
+                }
+                AnyEvent::Comment(typed::<Comment>(row)?)
+            }
+            ObjectType::Repo | ObjectType::User | ObjectType::Label | ObjectType::Milestone
+                if self.known.contains(id) =>
+            {
+                if deleted {
+                    self.known.remove(id);
+                    self.sent.remove(id);
+                } else {
+                    self.sent.insert(id.to_owned());
+                }
+                match ty {
+                    ObjectType::Repo => AnyEvent::Repo(typed::<Repo>(row)?),
+                    ObjectType::User => AnyEvent::User(typed::<User>(row)?),
+                    ObjectType::Label => AnyEvent::Label(typed::<Label>(row)?),
+                    _ => AnyEvent::Milestone(typed::<Milestone>(row)?),
+                }
+            }
+            _ => return Ok(false),
+        };
+        self.send(frame(&WatchFrame::Event { event })).await?;
+        Ok(true)
+    }
+
+    /// Sends each object in `refs` that this stream hasn't sent yet, at its current version.
+    async fn fill(&mut self, refs: &[(ObjectType, String)]) -> Result<(), Stop> {
+        for (ty, id) in refs {
+            if self.sent.contains(id) {
+                continue;
+            }
+            let mut conn = self.inner.pool.acquire().await?;
+            let line = replica::line(&mut conn, *ty, id).await?;
+            drop(conn);
+            self.sent.insert(id.clone());
+            if *ty != ObjectType::Issue {
+                self.known.insert(id.clone());
+            }
+            if let Some(object) = line {
+                self.send(frame(&WatchFrame::Fill { object })).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-checks the caller's access to the workspace after a membership change (plan 03
+    /// §6.6).
+    async fn check_access(&self) -> Result<(), Stop> {
+        if self.caller.server_admin {
+            return Ok(());
+        }
+        let mut conn = self.inner.pool.acquire().await?;
+        let member =
+            crate::auth::members::member_of(&mut conn, &self.ws, &self.caller.user).await?;
+        if member.is_none() {
+            return Err(Stop::Fatal(ApiError::new(
+                Code::Forbidden,
+                "you are no longer a member of this workspace",
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn typed<T: Spec>(row: &EventRow) -> Result<Event<T>, ConvertError> {
+    Event::<T>::try_from(row.clone())
+}
+
+/// The shared objects an issue payload references, plus its repo.
+fn issue_refs(p: &Value) -> Vec<(ObjectType, String)> {
+    let mut out = Vec::new();
+    let mut one = |ty, v: Option<&Value>| {
+        if let Some(s) = v.and_then(Value::as_str) {
+            out.push((ty, s.to_owned()));
+        }
+    };
+    one(ObjectType::Repo, p.get("repo"));
+    one(ObjectType::User, p.get("author"));
+    one(ObjectType::Milestone, p.get("milestone"));
+    for (ty, k) in [(ObjectType::User, "assignees"), (ObjectType::Label, "labels")] {
+        for v in p.get(k).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = v.as_str() {
+                out.push((ty, s.to_owned()));
+            }
+        }
+    }
+    out
+}

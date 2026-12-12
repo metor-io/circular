@@ -1,7 +1,7 @@
 //! The GitHub client: installation tokens, GraphQL and REST, and rate limits (D66).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -35,14 +35,15 @@ pub trait Query {
     type Data: DeserializeOwned;
 }
 
-/// A GitHub App client for the REST and GraphQL APIs.
-#[derive(Debug)]
+/// A GitHub App client for the REST and GraphQL APIs. Clones share the token cache and the
+/// rate budget, so every part of the server draws on one view of the limits.
+#[derive(Clone, Debug)]
 pub struct GitHub {
     http: reqwest::Client,
     api: Url,
     creds: AppCredentials,
-    tokens: TokenCache,
-    budget: RateBudget,
+    tokens: Arc<TokenCache>,
+    budget: Arc<RateBudget>,
     max_wait: Duration,
 }
 
@@ -85,8 +86,8 @@ impl GitHub {
             http,
             api,
             creds,
-            tokens: TokenCache::default(),
-            budget: RateBudget::default(),
+            tokens: Arc::default(),
+            budget: Arc::default(),
             max_wait: MAX_WAIT,
         })
     }
@@ -233,6 +234,28 @@ impl GitHub {
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The App's installation on the organization `org`, or `None` if it isn't installed there.
+    /// Uses the App JWT: `GET /orgs/{org}/installation`.
+    pub async fn installation_for_org(&self, org: &str) -> Result<Option<u64>, GitHubError> {
+        #[derive(Deserialize)]
+        struct Installation {
+            id: u64,
+        }
+        let jwt = self.creds.jwt(Utc::now())?;
+        let url = self.url(&format!("orgs/{org}/installation"));
+        let what = format!("installation for {org}");
+        let resp = self
+            .send(&what, (Actor::App, Resource::Core), || {
+                self.http.get(url.clone()).bearer_auth(&jwt)
+            })
+            .await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let i: Installation = decode(&what, check(&what, resp).await?).await?;
+        Ok(Some(i.id))
     }
 
     fn url(&self, path: &str) -> Url {

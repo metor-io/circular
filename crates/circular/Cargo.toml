@@ -1,0 +1,27 @@
+[package]
+name = "circular"
+description = "Circular's server and command line in one binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "circular"
+path = "src/main.rs"
+
+[dependencies]
+circular-server.workspace = true
+circular-auth.workspace = true
+clap.workspace = true
+miette = { workspace = true, features = ["fancy"] }
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["signal", "net"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

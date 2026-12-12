@@ -18,7 +18,7 @@ db-reset: db-down
     just db-up migrate
 
 migrate *args="up":
-    cargo run -q -p circular-server --bin circular-migrate -- {{args}}
+    cargo run -q -p circular -- migrate {{args}}
 
 test *args:
     cargo nextest run --workspace {{args}}
@@ -29,4 +29,4 @@ gen-errors:
 
 check:
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo check -p circular-types --target wasm32-unknown-unknown
+    cargo check -p circular-types -p circular-client --target wasm32-unknown-unknown

@@ -684,6 +684,35 @@ impl Query for ProjectDefinitionQuery {
     type Data = NodeData<GhProject>;
 }
 
+
+/// Variables of [`ProjectByNumberQuery`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct OrgProject {
+    pub org: String,
+    pub number: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectData {
+    pub organization: Option<OrgProjectOrg>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectOrg {
+    pub project_v2: Option<Node>,
+}
+
+/// An organization Project's node id by number, for workspace setup.
+pub struct ProjectByNumberQuery;
+impl Query for ProjectByNumberQuery {
+    const NAME: &'static str = "ProjectByNumber";
+    const TEXT: &'static str = "query ProjectByNumber($org: String!, $number: Int!) {
+  organization(login: $org) { projectV2(number: $number) { id } } }";
+    type Vars = OrgProject;
+    type Data = OrgProjectData;
+}
 // --- Repos -------------------------------------------------------------------------------------
 
 /// A repository.
@@ -856,6 +885,7 @@ mod tests {
         check::<RepoIssuesSinceQuery>();
         check::<TeamQuery>();
         check::<TeamBySlugQuery>();
+        check::<ProjectByNumberQuery>();
     }
 
     #[test]

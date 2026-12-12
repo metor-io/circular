@@ -47,6 +47,17 @@ pub enum ServerError {
     ReturnToInvalid(String),
     #[error("no usable GitHub token for {user}")]
     UserTokenMissing { user: String },
+    /// An error with a code and message chosen by the handler.
+    #[error("{message}")]
+    Api {
+        code: Code,
+        message: String,
+        details: serde_json::Value,
+    },
+    #[error("configuration: {0}")]
+    Config(String),
+    #[error("serving http: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 coded_diagnostic!(ServerError, |e| e.code());
@@ -70,6 +81,34 @@ impl ServerError {
             Self::SigninExpired => Code::SigninExpired,
             Self::ReturnToInvalid(_) => Code::ReturnToInvalid,
             Self::UserTokenMissing { .. } => Code::UserTokenMissing,
+            Self::Api { code, .. } => *code,
+            Self::Config(_) => Code::ServerConfig,
+            Self::Io(_) => Code::ServerIo,
+        }
+    }
+
+    /// An error with `code` and `message`.
+    pub fn api(code: Code, message: impl Into<String>) -> Self {
+        Self::Api {
+            code,
+            message: message.into(),
+            details: serde_json::Value::Null,
+        }
+    }
+
+    /// The wire form of this error. Server-side failures keep their detail out of the message.
+    pub fn to_api(&self) -> circular_types::api::ApiError {
+        let code = self.code();
+        let message = if code.http_status() >= 500 && !matches!(self, Self::GitHub(_) | Self::SigninFailed(_)) {
+            tracing::error!(error = %self, "request failed");
+            "internal error; see the server logs".to_owned()
+        } else {
+            self.to_string()
+        };
+        let e = circular_types::api::ApiError::new(code, message);
+        match self {
+            Self::Api { details, .. } => e.with_details(details.clone()),
+            _ => e,
         }
     }
 

@@ -1,0 +1,432 @@
+//! The HTTP and WebSocket wire types (plan 04 §3). Everything is JSON (D82).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::codes::Code;
+use crate::event::Event;
+use crate::github::{Comment, Label, Milestone, Repo, User};
+use crate::ids::{
+    FieldId, IssueId, LabelId, MilestoneId, OptionId, RepoId, SessionId, UserId, WorkspaceId,
+};
+use crate::issue::{Issue, IssueState};
+use crate::meta::MetaState;
+use crate::object::{Object, spec};
+use crate::project::ProjectItem;
+use crate::workspace::{
+    EstimateScale, FieldMapping, Member, ProjectRef, Role, StatusOption, Workspace,
+};
+use crate::{ClientKind, IssueRef};
+
+/// The WebSocket subprotocol. Clients may also offer `bearer.<token>` to authenticate.
+pub const SUBPROTOCOL: &str = "circular.v1";
+/// Seconds between heartbeat frames on an idle watch.
+pub const HEARTBEAT_SECS: u64 = 15;
+/// Clients reconnect after this many seconds without any frame.
+pub const CLIENT_SILENCE_SECS: u64 = 45;
+/// The close code sent after `resync_required`.
+pub const CLOSE_RESYNC: u16 = 4410;
+/// The close code sent after a fatal `error` frame.
+pub const CLOSE_ERROR: u16 = 4400;
+/// How many issues a stream may hold open at once (plan 04 §5.4).
+pub const MAX_OPEN: usize = 20;
+
+/// The body of every non-2xx response, and of `error` frames.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ApiError {
+    /// `CIR-NNNN`.
+    pub code: String,
+    /// The code's name, such as `not_found`.
+    pub name: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub details: Value,
+}
+
+impl ApiError {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            name: code.name().to_owned(),
+            message: message.into(),
+            details: Value::Null,
+        }
+    }
+
+    #[must_use]
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// The typed code, or [`Code::Unknown`] for one this build doesn't know.
+    pub fn typed_code(&self) -> Code {
+        Code::parse(&self.code).unwrap_or(Code::Unknown)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.code, self.name, self.message)
+    }
+}
+
+/// An issue without its body, as the replica holds it (plan 04 §3). Its JSON is an [`Issue`]'s
+/// without `prose`; `meta` stays, since planning views need predecessors without bodies.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct IssueHead {
+    pub repo: RepoId,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_refs: Vec<IssueRef>,
+    pub title: String,
+    pub meta: MetaState,
+    pub state: IssueState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<UserId>,
+    #[serde(default)]
+    pub assignees: Vec<UserId>,
+    #[serde(default)]
+    pub labels: Vec<LabelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<MilestoneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<IssueId>,
+    #[serde(default)]
+    pub sub_issues: Vec<IssueId>,
+    #[serde(default)]
+    pub blocked_by: Vec<IssueId>,
+    pub comment_count: u32,
+    pub github_created_at: DateTime<Utc>,
+    pub github_updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+}
+spec!(IssueHead, Issue, IssueId, unscoped);
+
+impl From<Issue> for IssueHead {
+    fn from(i: Issue) -> Self {
+        Self {
+            repo: i.repo,
+            number: i.number,
+            former_refs: i.former_refs,
+            title: i.title,
+            meta: i.meta,
+            state: i.state,
+            author: i.author,
+            assignees: i.assignees,
+            labels: i.labels,
+            milestone: i.milestone,
+            issue_type: i.issue_type,
+            parent: i.parent,
+            sub_issues: i.sub_issues,
+            blocked_by: i.blocked_by,
+            comment_count: i.comment_count,
+            github_created_at: i.github_created_at,
+            github_updated_at: i.github_updated_at,
+            closed_at: i.closed_at,
+        }
+    }
+}
+
+impl From<Object<Issue>> for Object<IssueHead> {
+    fn from(o: Object<Issue>) -> Self {
+        Self {
+            id: o.id,
+            version: o.version,
+            created_at: o.created_at,
+            updated_at: o.updated_at,
+            derived: crate::NoDerived {},
+            spec: o.spec.into(),
+        }
+    }
+}
+
+/// One line of a workspace snapshot (D84). A snapshot is a `header`, the objects grouped by kind
+/// in this order, then `end`; one without `end` was cut short.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SnapshotLine {
+    Header {
+        /// The watch stream resumes after this version.
+        version: i64,
+        workspace: WorkspaceId,
+    },
+    Workspace(Object<Workspace>),
+    Member(Object<Member>),
+    ProjectItem(Object<ProjectItem>),
+    Issue(Object<IssueHead>),
+    Repo(Object<Repo>),
+    User(Object<User>),
+    Label(Object<Label>),
+    Milestone(Object<Milestone>),
+    End {
+        /// Object lines sent.
+        count: u64,
+    },
+}
+
+/// A change to one replica object, tagged by kind.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnyEvent {
+    Workspace(Event<Workspace>),
+    Member(Event<Member>),
+    ProjectItem(Event<ProjectItem>),
+    /// An issue change for an issue that isn't open on the stream.
+    Issue(Event<IssueHead>),
+    /// An issue change for an open issue, body included (plan 04 §5.4).
+    IssueFull(Event<Issue>),
+    /// A comment on an open issue.
+    Comment(Event<Comment>),
+    Repo(Event<Repo>),
+    User(Event<User>),
+    Label(Event<Label>),
+    Milestone(Event<Milestone>),
+}
+
+impl AnyEvent {
+    pub fn seq(&self) -> i64 {
+        match self {
+            Self::Workspace(e) => e.seq(),
+            Self::Member(e) => e.seq(),
+            Self::ProjectItem(e) => e.seq(),
+            Self::Issue(e) => e.seq(),
+            Self::IssueFull(e) => e.seq(),
+            Self::Comment(e) => e.seq(),
+            Self::Repo(e) => e.seq(),
+            Self::User(e) => e.seq(),
+            Self::Label(e) => e.seq(),
+            Self::Milestone(e) => e.seq(),
+        }
+    }
+}
+
+/// Server-to-client watch frames. Within one connection, event seqs strictly increase.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum WatchFrame {
+    /// Sent once the backlog after `since` has been replayed.
+    CaughtUp { seq: i64 },
+    Event { event: AnyEvent },
+    /// An object the replica now references but the client may not hold, sent before the event
+    /// that references it (plan 04 §5.3). It carries the object's current version and doesn't
+    /// move the resume cursor.
+    Fill { object: SnapshotLine },
+    /// Sent every [`HEARTBEAT_SECS`] while idle; `seq` is safe to resume from.
+    Heartbeat { seq: i64 },
+    /// `since` is older than the kept events; the server closes with [`CLOSE_RESYNC`] and the
+    /// client reloads the snapshot (D86).
+    ResyncRequired { oldest_seq: i64 },
+    /// Fatal; the server closes with [`CLOSE_ERROR`].
+    Error { error: ApiError },
+}
+
+/// Client-to-server watch frames.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// Deliver this issue's body and comments until `close`.
+    Open { issue: IssueId },
+    Close { issue: IssueId },
+}
+
+/// `?since=` on the watch route.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+}
+
+// --- Auth -------------------------------------------------------------------------------------
+
+/// `GET /auth/github/login`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LoginParams {
+    pub return_to: String,
+    /// The client's S256 PKCE challenge.
+    pub challenge: String,
+}
+
+/// `POST /auth/exchange`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct Exchange {
+    pub code: String,
+    pub verifier: String,
+}
+
+impl std::fmt::Debug for Exchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Exchange(***)")
+    }
+}
+
+/// A session token.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TokenResponse {
+    pub token: String,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenResponse(***)")
+    }
+}
+
+/// `GET /api/v1/me`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Me {
+    pub user: UserId,
+    pub login: String,
+    pub server_admin: bool,
+    pub workspaces: Vec<MeWorkspace>,
+}
+
+/// A workspace the caller can open, with their role. Server admins see every workspace, with
+/// `role: admin`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MeWorkspace {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub role: Role,
+}
+
+/// One of the caller's sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub client: ClientKind,
+    pub signed_in_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// Whether this is the session making the request.
+    pub current: bool,
+}
+
+// --- Workspace setup ----------------------------------------------------------------------------
+
+/// `POST /api/v1/setup/projects`: an org Project by owner and number.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FindProject {
+    pub owner: String,
+    pub number: u64,
+}
+
+/// A Project field as setup shows it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProjectField {
+    pub id: FieldId,
+    pub name: String,
+    /// GitHub's data type: `SINGLE_SELECT`, `NUMBER`, `DATE`, `ITERATION`, `TEXT` and so on.
+    pub data_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ProjectFieldOption>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFieldOption {
+    pub id: OptionId,
+    pub name: String,
+}
+
+/// The roles a workspace maps to Project fields (D30).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldRole {
+    Status,
+    Priority,
+    Estimate,
+    Start,
+    Target,
+    Cycle,
+}
+
+/// What setup found in a Project, with suggestions (plan 04 §6).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProjectCandidate {
+    pub project: ProjectRef,
+    pub installation_id: u64,
+    pub fields: Vec<ProjectField>,
+    /// The suggested mapping of existing fields.
+    pub mapping: FieldMapping,
+    /// The Status field's options with suggested categories.
+    pub statuses: Vec<StatusOption>,
+    pub default_done: Option<OptionId>,
+    /// Roles with no suitable field; plan 05 creates them.
+    pub missing: Vec<FieldRole>,
+}
+
+/// `POST /api/v1/workspaces`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CreateWorkspace {
+    pub name: String,
+    pub project: FindProject,
+    pub mapping: FieldMapping,
+    #[serde(default)]
+    pub statuses: Vec<StatusOption>,
+    #[serde(default)]
+    pub default_done: Option<OptionId>,
+    #[serde(default)]
+    pub estimate_scale: EstimateScale,
+    #[serde(default)]
+    pub auto_add_repos: Vec<RepoId>,
+}
+
+/// `PATCH /api/v1/workspaces/{ws}`: absent fields are left alone.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct UpdateWorkspace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping: Option<FieldMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statuses: Option<Vec<StatusOption>>,
+    /// `Some(None)` clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub default_done: Option<Option<OptionId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_scale: Option<EstimateScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_add_repos: Option<Vec<RepoId>>,
+}
+
+/// `PUT /api/v1/workspaces/{ws}/teams`: team slugs in the Project's org, `None` to clear.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetTeams {
+    #[serde(default)]
+    pub members_team: Option<String>,
+    #[serde(default)]
+    pub admins_team: Option<String>,
+}
+
+/// `POST /api/v1/workspaces/{ws}/invites`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub login: String,
+    pub role: Role,
+}
+
+/// Distinguishes an absent field from an explicit `null`.
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &Option<Option<T>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(inner) => inner.serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}

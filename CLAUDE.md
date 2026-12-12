@@ -24,10 +24,11 @@ built.
 | `circular-types` | Model types, the metadata block codec, the field-change log rules, the `CIR-NNNN` registry. Builds for wasm. |
 | `circular-auth` | Session keys, biscuit minting and the policy, AES-GCM sealing of stored tokens, PKCE. Adapted from metor-ci-auth. |
 | `circular-github` | The GitHub App client: JWT and installation tokens, GraphQL and REST with rate limits, sync's queries, webhook verification. `FakeGitHub` behind the `testing` feature. |
-| `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync) and `auth` (sign-in, sessions, membership, user tokens). |
+| `circular-server` | `db` (schema, migrations, the write transaction `Tx`), `sync` (webhook inbox, refetch queue, writers, reconciliation, team sync, setup), `auth` (sign-in, sessions, membership, user tokens), `http` (the axum API), `hub` (the watch hub, adapted from metor-ci) and `replica` (what a workspace snapshot holds). |
+| `circular-client` | The typed HTTP client, the reconnecting workspace `Watch`, and `Replica`, the pure reducer the GUI wraps. Builds for wasm. |
+| `circular` | The binary: `serve`, `migrate` and `auth init`. |
 
-Plans 01–03 built these. Later plans add the API, the clients and the GUI
-(D50).
+Plans 01–04 built these. Later plans add the GUI and the rest of the CLI (D50).
 
 ## Commands
 
@@ -40,12 +41,12 @@ just db-up          # dev Postgres on 127.0.0.1:54339, data in .dev/pg (DATABASE
 just test           # cargo nextest run --workspace (needs db-up)
 just check          # clippy -D warnings, plus a wasm32 check of circular-types
 just gen-errors     # after adding error codes: updates codes.lock and docs/errors.md
-just migrate        # runs circular-migrate (up by default)
+just migrate        # runs `circular migrate` (up by default)
 cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCULAR_LIVE_* are set (plan 02 §8.2)
 ```
 
 Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. Their names start
-with `db_`, which `.config/nextest.toml` limits to 4 at a time.
+with `db_`, which `.config/nextest.toml` limits to 4 at a time; `db_api_` tests run one at a time.
 
 ## Code style
 

@@ -363,3 +363,48 @@ The crate builds for wasm (D50). It has three parts.
     JWT. It isn't typed in by the admin.
 
 ## Implementation notes
+
+1. **Fill-ins are their own frame, and a stream tracks two sets.** §5.3 sent a missing shared
+   object as a `create` event. That event would carry the object's current version as its `seq`,
+   which could jump the client's resume cursor past events it hadn't seen. Fill-ins are
+   `WatchFrame::Fill { object: SnapshotLine }` instead, and don't move the cursor. Each stream
+   keeps `known` (seeded with the replica's reference closure at stream start, it routes updates
+   to shared objects) and `sent` (empty at start, it decides fill-ins). Because `sent` starts
+   empty, a resumed client gets each newly referenced object once even if its snapshot lacked it.
+   Items and newly added issues are filled the same way, as heads.
+2. **`IssueHead` has no `body_version`.** The head's own `version` covers it: an issue event bumps
+   the version whether or not the body changed.
+3. **Pruning runs in the server, not the inbox worker.** `AppState::run` starts an hourly task
+   that calls `db::prune_events`, which deletes events past retention and advances
+   `event_watermark` in one statement. The inbox worker belongs to sync, which shouldn't depend on
+   API settings. Auth's own pruning stays in the inbox worker (plan 03).
+4. **New codes:** 3011 `server_config` for config file errors, and 3012 `server_io` for bind and
+   serve failures.
+5. **Deleting the workspace or a session ends the stream.** A `session` delete matching the
+   stream's own session closes it with `session_ended`. Workspace deletion closes it with
+   `not_found`, unless the member deletes in the same transaction close it with `forbidden` first.
+6. **Clients re-send their open set on the first frame of each connection**, not right after
+   connecting, since a browser socket can't send before it opens. The server ignores opens for
+   issues outside the replica and past `MAX_OPEN`.
+7. **`GitHub` is `Clone`** with a shared token cache and rate budget, so `SyncEngine` and `Auth`
+   share one budget (§2) without changing either constructor.
+8. **Setup lives partly in `sync::setup`.** Finding a Project, building the candidate and
+   checking a mapping reuse sync's private mapping helpers, so they're methods on `SyncEngine`
+   and `FoundProject`. Routes are in `http::setup`. Creating a workspace runs `bootstrap` in the
+   background; a mapping change runs `sweep_workspace`.
+9. **The snapshot streams through a channel.** `replica::read` sends lines into an mpsc channel
+   from a task that holds the REPEATABLE READ transaction, and the body counts lines on the way
+   out to fill in `end.count`. Without `end`, the client discards the snapshot.
+10. **`Auth::end_session`** was added for `DELETE /me/sessions/{id}`. It only ends the caller's
+    own sessions.
+11. **The API tests run one at a time** (`api` nextest group). The horizon is cluster-wide, so
+    `db_api_horizon`'s deliberately open transaction would stall every other API test's hub.
+    Other `db_` tests still run four at a time.
+12. **Watch semantics in tests:** a watch starts at the hub's head, which can trail the newest
+    commit by a horizon tick. Events in that gap arrive live after `caught_up`, not in the
+    backlog, so tests wait for the event itself.
+13. **Found, not fixed: concurrent upserts of one shared object can fail.** Two sync tasks
+    inserting the same repo or user at once (for instance bootstrap's sweep and a worker's refetch)
+    hit `objects_pkey` (`23505`). That error isn't retryable, so the target fails and is retried
+    by the queue. This is plan 02 behaviour; the API tests avoid it by waiting for bootstrap
+    before draining.

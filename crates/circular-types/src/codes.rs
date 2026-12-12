@@ -87,6 +87,8 @@ codes! {
     BadLocalId = 1011, "bad_local_id", 422, "Circular ids are a kind prefix and a ULID, such as ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D";
     EmptyNodeId = 1012, "empty_node_id", 422, "GitHub node ids are non-empty strings";
     MetaUnterminatedBlock = 1013, "meta_unterminated_block", 422, "the metadata block has no closing `-->` line, which hides the rest of the body on GitHub";
+    BadRequest = 1014, "bad_request", 400, "the request was malformed; see the message";
+    MappingInvalid = 1015, "mapping_invalid", 422, "a mapped field is missing from the Project or has the wrong type for its role";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
@@ -110,6 +112,10 @@ codes! {
     Unavailable = 3006, "unavailable", 503, "the server is temporarily unavailable; retry";
     MigrationFailed = 3007, "migration_failed", -, "check database connectivity and migration state";
     Database = 3008, "database", 500, "a database error occurred; see the server logs";
+    ResyncRequired = 3009, "resync_required", 410, "events were pruned; reload the snapshot and watch from its version";
+    PayloadTooLarge = 3010, "payload_too_large", 413, "the request body is over the server's limit";
+    ServerConfig = 3011, "server_config", -, "fix the server configuration file; see the message";
+    ServerIo = 3012, "server_io", -, "the server could not bind or serve its socket; check the listen address";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";
@@ -121,8 +127,12 @@ codes! {
     WebhookBadPayload = 4008, "webhook_bad_payload", 400, "the delivery is missing headers or isn't JSON";
     GithubConfig = 4009, "github_config", -, "check the paths in [server.github]: the App's private key and webhook secret must be readable files";
     GithubOauth = 4010, "github_oauth", 502, "GitHub refused an OAuth exchange or refresh; see the message";
+    AppNotInstalled = 4011, "app_not_installed", 422, "install the GitHub App on the organization that owns the Project";
+    ProjectNotFound = 4012, "project_not_found", 404, "check the owner and number; only organization Projects are supported (D65)";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
+    ClientTransport = 5011, "client_transport", -, "the server couldn't be reached; check the URL and network";
+    ClientDecode = 5012, "client_decode", -, "the server's response didn't parse; client and server versions may differ";
     // 5100–5299: CLI and config (plan 12)
 }
 

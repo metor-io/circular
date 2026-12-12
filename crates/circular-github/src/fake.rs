@@ -149,7 +149,7 @@ impl FakeGitHub {
             .await;
         Mock::given(method("GET"))
             .and(path_regex(
-                r"^/(user|users/[^/]+|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
+                r"^/(user|users/[^/]+|orgs/[^/]+/installation|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
             ))
             .respond_with(Rest(state.clone()))
             .mount(&server)
@@ -971,6 +971,15 @@ impl State {
                 typed(Some(json!({"__typename": "Team", "id": id, "slug": t.slug,
                     "organization": {"login": t.org}, "members": self.page(all, after)})))
             }
+            "ProjectByNumber" => {
+                let (org, number) = (vars["org"].as_str(), vars["number"].as_u64());
+                let project = self
+                    .projects
+                    .iter()
+                    .find(|(_, p)| Some(p.owner.as_str()) == org && Some(p.number) == number)
+                    .map(|(id, _)| json!({"id": id}));
+                json!({"organization": {"projectV2": project}})
+            }
             "TeamBySlug" => {
                 let (org, slug) = (vars["org"].as_str(), vars["slug"].as_str());
                 let team = self
@@ -1114,6 +1123,16 @@ impl Respond for Rest {
                 Some(u) => ResponseTemplate::new(200).set_body_json(State::rest_user(u)),
                 None => not_found(),
             },
+            ["orgs", org, "installation"] => {
+                let known = s.repos.values().any(|r| r.owner.eq_ignore_ascii_case(org))
+                    || s.projects.values().any(|p| p.owner.eq_ignore_ascii_case(org))
+                    || s.teams.values().any(|t| t.org.eq_ignore_ascii_case(org));
+                if known {
+                    ResponseTemplate::new(200).set_body_json(json!({"id": INSTALLATION}))
+                } else {
+                    not_found()
+                }
+            }
             ["orgs", org, "teams", slug, "memberships", login] => {
                 let Some(user) = s.user_by_login(login).and_then(|u| u["id"].as_str()) else {
                     return not_found();

@@ -12,6 +12,8 @@
 1011 bad_local_id
 1012 empty_node_id
 1013 meta_unterminated_block
+1014 bad_request
+1015 mapping_invalid
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -33,6 +35,10 @@
 3006 unavailable
 3007 migration_failed
 3008 database
+3009 resync_required
+3010 payload_too_large
+3011 server_config
+3012 server_io
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited
@@ -43,4 +49,8 @@
 4008 webhook_bad_payload
 4009 github_config
 4010 github_oauth
+4011 app_not_installed
+4012 project_not_found
 5010 client_unknown_code
+5011 client_transport
+5012 client_decode

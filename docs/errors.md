@@ -19,6 +19,8 @@
 | CIR-1011 | `bad_local_id` | 422 | Circular ids are a kind prefix and a ULID, such as ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D |
 | CIR-1012 | `empty_node_id` | 422 | GitHub node ids are non-empty strings |
 | CIR-1013 | `meta_unterminated_block` | 422 | the metadata block has no closing `-->` line, which hides the rest of the body on GitHub |
+| CIR-1014 | `bad_request` | 400 | the request was malformed; see the message |
+| CIR-1015 | `mapping_invalid` | 422 | a mapped field is missing from the Project or has the wrong type for its role |
 
 ## Auth (2000–2999)
 
@@ -50,6 +52,10 @@
 | CIR-3006 | `unavailable` | 503 | the server is temporarily unavailable; retry |
 | CIR-3007 | `migration_failed` | – | check database connectivity and migration state |
 | CIR-3008 | `database` | 500 | a database error occurred; see the server logs |
+| CIR-3009 | `resync_required` | 410 | events were pruned; reload the snapshot and watch from its version |
+| CIR-3010 | `payload_too_large` | 413 | the request body is over the server's limit |
+| CIR-3011 | `server_config` | – | fix the server configuration file; see the message |
+| CIR-3012 | `server_io` | – | the server could not bind or serve its socket; check the listen address |
 
 ## GitHub and sync (4000–4999)
 
@@ -65,9 +71,13 @@
 | CIR-4008 | `webhook_bad_payload` | 400 | the delivery is missing headers or isn't JSON |
 | CIR-4009 | `github_config` | – | check the paths in [server.github]: the App's private key and webhook secret must be readable files |
 | CIR-4010 | `github_oauth` | 502 | GitHub refused an OAuth exchange or refresh; see the message |
+| CIR-4011 | `app_not_installed` | 422 | install the GitHub App on the organization that owns the Project |
+| CIR-4012 | `project_not_found` | 404 | check the owner and number; only organization Projects are supported (D65) |
 
 ## Client (5000–5099)
 
 | Code | Name | HTTP | Help |
 |---|---|---|---|
 | CIR-5010 | `client_unknown_code` | – | the server sent an error code this client does not know; upgrade Circular |
+| CIR-5011 | `client_transport` | – | the server couldn't be reached; check the URL and network |
+| CIR-5012 | `client_decode` | – | the server's response didn't parse; client and server versions may differ |

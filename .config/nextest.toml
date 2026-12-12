@@ -1,7 +1,16 @@
 # Tests that use Postgres (`#[sqlx::test]`, each with its own database) share a smaller pool, so
 # creating their databases doesn't saturate a slow disk.
+#
+# The API tests run one at a time: the watch horizon is cluster-wide (pg_snapshot_xmin sees
+# every database's transactions), and `db_api_horizon` holds a transaction open on purpose, which
+# would stall the hub of every API test running beside it.
 [test-groups]
 postgres = { max-threads = 4 }
+api = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(/^db_api_/)"
+test-group = "api"
 
 [[profile.default.overrides]]
 filter = "test(/^db_/)"

@@ -8,6 +8,7 @@
 #[doc(hidden)]
 pub use miette as __miette;
 
+pub mod api;
 pub mod auth;
 pub mod codes;
 pub mod event;

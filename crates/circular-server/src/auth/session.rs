@@ -122,6 +122,27 @@ impl Auth {
         Ok(())
     }
 
+    /// Ends `user`'s session `id`; `not_found` if it isn't theirs.
+    pub async fn end_session(&self, user: &UserId, id: &SessionId) -> Result<()> {
+        self.evict(id);
+        let mut tx = Tx::begin(&self.pool).await?;
+        let s = lock::<Session>(&mut tx, id, LockMode::Update)
+            .await?
+            .filter(|s| s.spec.user == *user)
+            .ok_or_else(|| ServerError::NotFound {
+                what: format!("session {id}"),
+            })?;
+        let provenance = Provenance {
+            source: FieldSource::Circular,
+            actor: Some(user.clone()),
+            github_at: None,
+        };
+        tx.delete(&s, &provenance).await?;
+        tx.commit().await?;
+        self.evict(id);
+        Ok(())
+    }
+
     /// `user`'s live sessions, newest first.
     pub async fn sessions(&self, user: &UserId) -> Result<Vec<Object<Session>>> {
         const SQL: &str =

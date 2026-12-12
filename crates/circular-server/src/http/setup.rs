@@ -1,0 +1,252 @@
+//! Workspace setup and administration (plan 04 §6, D83).
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use circular_auth::Operation;
+use circular_types::api::{CreateWorkspace, FindProject, Invite, ProjectCandidate, SetTeams, UpdateWorkspace};
+use circular_types::codes::Code;
+use circular_types::{
+    Chart, FieldSource, Member, Object, ProjectItem, Provenance, Spec, UserId, View, Workspace,
+    WorkspaceId, WriteJob,
+};
+use serde_json::json;
+
+use super::AppState;
+use super::extract::{Body, Caller, Path};
+use crate::db::{LockMode, Tx};
+use crate::error::{Result, ServerError};
+use crate::sync::store::{self, select_objects};
+
+fn by(caller: &Caller) -> Provenance {
+    Provenance {
+        source: FieldSource::Circular,
+        actor: Some(caller.0.user.clone()),
+        github_at: None,
+    }
+}
+
+/// Runs a new workspace's first sync in the background (plan 02 §5.6).
+fn spawn_bootstrap(s: &AppState, ws: WorkspaceId) {
+    let sync = s.sync.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync.bootstrap(&ws).await {
+            tracing::error!(error = %e, %ws, "workspace bootstrap failed");
+        }
+    });
+}
+
+/// Re-reads every item after a mapping change, in the background.
+fn spawn_sweep(s: &AppState, ws: WorkspaceId) {
+    let sync = s.sync.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync.sweep_workspace(&ws).await {
+            tracing::error!(error = %e, %ws, "workspace sweep failed");
+        }
+    });
+}
+
+/// `POST /api/v1/setup/projects`.
+pub(super) async fn find_project(
+    State(s): State<AppState>,
+    caller: Caller,
+    Body(f): Body<FindProject>,
+) -> Result<Json<ProjectCandidate>> {
+    caller.check_server(&s)?;
+    let found = s.sync.find_project(&f.owner, f.number).await?;
+    Ok(Json(found.candidate(&f.owner)))
+}
+
+/// `POST /api/v1/workspaces`: stores the workspace and starts its first sync.
+pub(super) async fn create(
+    State(s): State<AppState>,
+    caller: Caller,
+    Body(c): Body<CreateWorkspace>,
+) -> Result<(StatusCode, Json<Object<Workspace>>)> {
+    caller.check_server(&s)?;
+    if c.name.trim().is_empty() {
+        return Err(ServerError::api(Code::BadRequest, "a workspace needs a name"));
+    }
+    let found = s.sync.find_project(&c.project.owner, c.project.number).await?;
+    found.validate(&c.mapping)?;
+    let mut spec = found.draft(&c.project.owner, c.mapping, c.statuses, c.default_done);
+    spec.name = c.name.trim().to_owned();
+    spec.estimate_scale = c.estimate_scale;
+    spec.auto_add_repos = c.auto_add_repos;
+    let mut tx = Tx::begin(&s.pool).await?;
+    // One workspace per Project (D6).
+    if store::workspace_for_project(tx.conn(), spec.project.id.as_str())
+        .await?
+        .is_some()
+    {
+        return Err(ServerError::api(
+            Code::BadRequest,
+            "a workspace for this Project already exists",
+        ));
+    }
+    let id = WorkspaceId::from_ulid(ulid::Ulid::new());
+    let created = tx.insert(id.clone(), &spec, &by(&caller)).await?;
+    tx.commit().await?;
+    spawn_bootstrap(&s, id);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `PATCH /api/v1/workspaces/{ws}`.
+pub(super) async fn update(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+    Body(u): Body<UpdateWorkspace>,
+) -> Result<Json<Object<Workspace>>> {
+    caller.check(&s, Operation::Configure, &ws)?;
+    let current = {
+        let mut conn = s.pool.acquire().await?;
+        store::find::<Workspace>(&mut conn, &ws).await?
+    }
+    .ok_or_else(|| ServerError::NotFound {
+        what: format!("workspace {ws}"),
+    })?;
+    let mut spec = current.spec.clone();
+    if let Some(name) = u.name {
+        if name.trim().is_empty() {
+            return Err(ServerError::api(Code::BadRequest, "a workspace needs a name"));
+        }
+        spec.name = name.trim().to_owned();
+    }
+    let remap = u.mapping.as_ref().is_some_and(|m| *m != spec.mapping);
+    if u.mapping.is_some() || u.statuses.is_some() || u.default_done.is_some() {
+        let project = s
+            .sync
+            .project_definition(spec.installation_id, spec.project.id.as_str())
+            .await?
+            .ok_or_else(|| ServerError::api(Code::ProjectNotFound, "the Project is gone"))?;
+        let found = crate::sync::FoundProject {
+            installation: spec.installation_id,
+            project,
+        };
+        let mapping = u.mapping.unwrap_or_else(|| spec.mapping.clone());
+        found.validate(&mapping)?;
+        let statuses = u.statuses.unwrap_or_else(|| spec.statuses.clone());
+        let default_done = u.default_done.unwrap_or_else(|| spec.default_done.clone());
+        if let Some(d) = &default_done
+            && statuses
+                .iter()
+                .find(|s| &s.id == d)
+                .is_none_or(|s| s.category != circular_types::StatusCategory::Done)
+        {
+            return Err(ServerError::api(
+                Code::MappingInvalid,
+                "the default done status must be a status in the done category",
+            ));
+        }
+        let draft = found.draft(&spec.project.owner, mapping, statuses, default_done);
+        spec.mapping = draft.mapping;
+        spec.statuses = draft.statuses;
+        spec.default_done = draft.default_done;
+        spec.iterations = draft.iterations;
+    }
+    if let Some(scale) = u.estimate_scale {
+        spec.estimate_scale = scale;
+    }
+    if let Some(repos) = u.auto_add_repos {
+        spec.auto_add_repos = repos;
+    }
+    let mut tx = Tx::begin(&s.pool).await?;
+    let old = tx
+        .lock::<Workspace>(&ws, LockMode::NoKeyUpdate, Some(current.version))
+        .await?;
+    let saved = if spec == old.spec {
+        old
+    } else {
+        tx.update(&old, &spec, &by(&caller)).await?
+    };
+    tx.commit().await?;
+    if remap {
+        spawn_sweep(&s, ws);
+    }
+    Ok(Json(saved))
+}
+
+async fn delete_scoped<T: Spec>(tx: &mut Tx, ws: &WorkspaceId, p: &Provenance) -> Result<()> {
+    const SQL: &str = select_objects!("WHERE workspace = $1 AND type = $2::object_type");
+    let rows: Vec<crate::db::ObjectRow> = sqlx::query_as(SQL)
+        .bind(ws.as_str())
+        .bind(T::TYPE.as_str())
+        .fetch_all(tx.conn())
+        .await?;
+    for row in rows {
+        let o = Object::<T>::try_from(row)?;
+        let o = tx.lock::<T>(&o.id, LockMode::Update, None).await?;
+        tx.delete(&o, p).await?;
+    }
+    Ok(())
+}
+
+/// `DELETE /api/v1/workspaces/{ws}`: the workspace and its scoped objects. Shared objects are
+/// left to sync's garbage collection (gap-fill 9).
+pub(super) async fn remove(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+) -> Result<StatusCode> {
+    caller.check_server(&s)?;
+    let p = by(&caller);
+    let mut tx = Tx::begin(&s.pool).await?;
+    let old = tx.lock::<Workspace>(&ws, LockMode::Update, None).await?;
+    delete_scoped::<ProjectItem>(&mut tx, &ws, &p).await?;
+    delete_scoped::<Member>(&mut tx, &ws, &p).await?;
+    delete_scoped::<View>(&mut tx, &ws, &p).await?;
+    delete_scoped::<Chart>(&mut tx, &ws, &p).await?;
+    delete_scoped::<WriteJob>(&mut tx, &ws, &p).await?;
+    tx.delete(&old, &p).await?;
+    for sql in [
+        "DELETE FROM sync_state WHERE workspace = $1",
+        "DELETE FROM sync_targets WHERE workspace = $1",
+    ] {
+        sqlx::query(sql).bind(ws.as_str()).execute(tx.conn()).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/v1/workspaces/{ws}/teams`.
+pub(super) async fn set_teams(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+    Body(t): Body<SetTeams>,
+) -> Result<StatusCode> {
+    caller.check_server(&s)?;
+    s.auth
+        .set_teams(
+            &ws,
+            t.members_team.as_deref(),
+            t.admins_team.as_deref(),
+            &caller.0.user,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/workspaces/{ws}/invites`: answers with the invited user's id.
+pub(super) async fn invite(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+    Body(i): Body<Invite>,
+) -> Result<(StatusCode, Json<serde_json::Value>)> {
+    caller.check(&s, Operation::Configure, &ws)?;
+    let user = s.auth.invite(&ws, &i.login, i.role, &caller.0.user).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "user": user }))))
+}
+
+/// `DELETE /api/v1/workspaces/{ws}/invites/{user}`.
+pub(super) async fn uninvite(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, user)): Path<(WorkspaceId, UserId)>,
+) -> Result<StatusCode> {
+    caller.check(&s, Operation::Configure, &ws)?;
+    s.auth.uninvite(&ws, &user, &caller.0.user).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -15,7 +15,7 @@ circular-auth.workspace = true
 sha2.workspace = true
 http.workspace = true
 serde.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 url.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 miette.workspace = true
@@ -25,7 +25,12 @@ sea-orm-migration.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+futures-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 ulid = { workspace = true, features = ["std"] }
 
@@ -34,3 +39,6 @@ circular-github = { workspace = true, features = ["testing"] }
 sqlx = { workspace = true, features = ["migrate"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde.workspace = true
+circular-client.workspace = true
+reqwest.workspace = true
+tracing-subscriber.workspace = true

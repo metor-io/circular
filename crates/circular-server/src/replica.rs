@@ -1,0 +1,159 @@
+//! What a workspace replica holds (plan 04 §5.1): the queries the snapshot streams and the
+//! watch hub seeds its routing from.
+
+use std::collections::{HashMap, HashSet};
+
+use circular_types::api::{IssueHead, SnapshotLine};
+use circular_types::{
+    Label, Member, Milestone, Object, ObjectType, ProjectItem, Repo, Spec, User, Workspace,
+    WorkspaceId,
+};
+use sqlx::PgConnection;
+
+use crate::db::convert::ObjectRow;
+use crate::error::Result;
+
+use crate::sync::store::select_objects;
+
+const WORKSPACE: &str = select_objects!("WHERE type = 'workspace' AND id = $1");
+const MEMBERS: &str = select_objects!("WHERE type = 'member' AND workspace = $1 ORDER BY id");
+const ITEMS: &str = select_objects!("WHERE type = 'project_item' AND workspace = $1 ORDER BY id");
+const ONE: &str = select_objects!("WHERE id = $1 AND type = $2::object_type");
+
+/// The workspace's issues: those its Project items hold.
+const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version, o.payload, o.created_at, o.updated_at
+     FROM objects o
+     WHERE o.type = 'issue' AND o.id IN (
+       SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
+     ORDER BY o.id";
+
+/// The shared objects the replica references, of the kind `$2`.
+const SHARED: &str = "WITH issues AS (
+       SELECT o.payload FROM objects o
+       WHERE o.type = 'issue' AND o.id IN (
+         SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)),
+     refs AS (
+       SELECT payload->>'repo' AS id FROM issues
+       UNION SELECT payload->>'author' FROM issues
+       UNION SELECT jsonb_array_elements_text(payload->'assignees') FROM issues
+       UNION SELECT jsonb_array_elements_text(payload->'labels') FROM issues
+       UNION SELECT payload->>'milestone' FROM issues
+       UNION SELECT payload->>'user' FROM objects WHERE type = 'member' AND workspace = $1)
+     SELECT id, type::text AS type, workspace, version, payload, created_at, updated_at
+     FROM objects WHERE type = $2::object_type AND id IN (SELECT id FROM refs WHERE id IS NOT NULL)
+     ORDER BY id";
+
+/// The kinds a replica's shared objects come in.
+pub const SHARED_KINDS: [ObjectType; 4] = [
+    ObjectType::Repo,
+    ObjectType::User,
+    ObjectType::Label,
+    ObjectType::Milestone,
+];
+
+async fn rows(
+    conn: &mut PgConnection,
+    sql: &'static str, ws: &WorkspaceId, ty: Option<ObjectType>) -> Result<Vec<ObjectRow>> {
+    let mut q = sqlx::query_as::<_, ObjectRow>(sql).bind(ws.as_str());
+    if let Some(ty) = ty {
+        q = q.bind(ty.as_str());
+    }
+    Ok(q.fetch_all(conn).await?)
+}
+
+fn typed<T: Spec>(rows: Vec<ObjectRow>) -> Result<Vec<Object<T>>> {
+    Ok(rows
+        .into_iter()
+        .map(Object::try_from)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Reads the replica of `ws` kind by kind, in snapshot order, sending each object to `out`.
+/// Returns `false` if the workspace doesn't exist. Fails with `unavailable` if `out` closes.
+pub async fn read(
+    conn: &mut PgConnection,
+    ws: &WorkspaceId,
+    out: &tokio::sync::mpsc::Sender<SnapshotLine>,
+) -> Result<bool> {
+    let emit = async |lines: Vec<SnapshotLine>| -> Result<()> {
+        for l in lines {
+            out.send(l).await.map_err(|_| {
+                crate::error::ServerError::api(
+                    circular_types::codes::Code::Unavailable,
+                    "the snapshot's reader went away",
+                )
+            })?;
+        }
+        Ok(())
+    };
+    let Some(row) = sqlx::query_as::<_, ObjectRow>(WORKSPACE)
+        .bind(ws.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(false);
+    };
+    emit(vec![SnapshotLine::Workspace(Object::<Workspace>::try_from(row)?)]).await?;
+    let members = typed::<Member>(rows(conn, MEMBERS, ws, None).await?)?;
+    emit(members.into_iter().map(SnapshotLine::Member).collect()).await?;
+    let items = typed::<ProjectItem>(rows(conn, ITEMS, ws, None).await?)?;
+    emit(items.into_iter().map(SnapshotLine::ProjectItem).collect()).await?;
+    let issues = typed::<IssueHead>(rows(conn, ISSUES, ws, None).await?)?;
+    emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
+    for ty in SHARED_KINDS {
+        let r = rows(conn, SHARED, ws, Some(ty)).await?;
+        let lines = match ty {
+            ObjectType::Repo => typed::<Repo>(r)?.into_iter().map(SnapshotLine::Repo).collect(),
+            ObjectType::User => typed::<User>(r)?.into_iter().map(SnapshotLine::User).collect(),
+            ObjectType::Label => typed::<Label>(r)?.into_iter().map(SnapshotLine::Label).collect(),
+            _ => typed::<Milestone>(r)?
+                .into_iter()
+                .map(SnapshotLine::Milestone)
+                .collect(),
+        };
+        emit(lines).await?;
+    }
+    Ok(true)
+}
+
+/// What the hub routes by: the workspace's items (item to issue) and the shared ids its replica
+/// references now.
+pub async fn routing(
+    conn: &mut PgConnection,
+    ws: &WorkspaceId,
+) -> Result<(HashMap<String, String>, HashSet<String>)> {
+    let items: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1",
+    )
+    .bind(ws.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut shared = HashSet::new();
+    for ty in SHARED_KINDS {
+        shared.extend(rows(conn, SHARED, ws, Some(ty)).await?.into_iter().map(|r| r.id));
+    }
+    Ok((items.into_iter().collect(), shared))
+}
+
+/// One object as a snapshot line, by type and id, if it exists. Issues come as heads.
+pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<Option<SnapshotLine>> {
+    let Some(row) = sqlx::query_as::<_, ObjectRow>(ONE)
+        .bind(id)
+        .bind(ty.as_str())
+        .fetch_optional(conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match ty {
+        ObjectType::Issue => SnapshotLine::Issue(Object::try_from(row)?),
+        ObjectType::Repo => SnapshotLine::Repo(Object::try_from(row)?),
+        ObjectType::User => SnapshotLine::User(Object::try_from(row)?),
+        ObjectType::Label => SnapshotLine::Label(Object::try_from(row)?),
+        ObjectType::Milestone => SnapshotLine::Milestone(Object::try_from(row)?),
+        ObjectType::ProjectItem => SnapshotLine::ProjectItem(Object::try_from(row)?),
+        ObjectType::Member => SnapshotLine::Member(Object::try_from(row)?),
+        ObjectType::Workspace => SnapshotLine::Workspace(Object::try_from(row)?),
+        _ => return Ok(None),
+    }))
+}

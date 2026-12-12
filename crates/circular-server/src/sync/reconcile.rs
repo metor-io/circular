@@ -158,7 +158,7 @@ impl SyncEngine {
     /// The full sweep for one workspace (plan 02 §6.2): refetches the Project definition, every
     /// item, issue and comment, and writes whatever differs. The first sweep orders the board
     /// with evenly spaced keys.
-    pub(super) async fn sweep_workspace(&self, ws: &WorkspaceId) -> Result<()> {
+    pub async fn sweep_workspace(&self, ws: &WorkspaceId) -> Result<()> {
         let started = Utc::now();
         let p = Provenance::new(FieldSource::Reconcile);
         self.refetch_project(ws, &p).await?;
