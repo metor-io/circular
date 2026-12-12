@@ -290,17 +290,9 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<C
             })
             .collect(),
         Field::Assignees => {
-            let mut users: Vec<_> = replica
-                .members
-                .values()
-                .filter_map(|m| replica.users.get(&m.spec.user))
-                .chain(
-                    values
-                        .iter()
-                        .flat_map(|v| v.assignees.iter())
-                        .filter_map(|u| replica.users.get(u)),
-                )
-                .collect();
+            // Everyone the workspace knows: its members, and the authors and assignees of its
+            // issues, which include you once you have signed in.
+            let mut users: Vec<_> = replica.users.values().collect();
             users.sort_by(|a, b| a.spec.login.cmp(&b.spec.login));
             users.dedup_by(|a, b| a.id == b.id);
             users
