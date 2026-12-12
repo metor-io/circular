@@ -155,6 +155,18 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Refreshes every workspace's Project definition.
+    pub(super) async fn refetch_definitions(&self) -> Result<()> {
+        let p = Provenance::new(FieldSource::Reconcile);
+        let workspaces = store::workspaces(&mut *self.pool().acquire().await?).await?;
+        for ws in &workspaces {
+            if let Err(e) = self.refetch_project(&ws.id, &p).await {
+                tracing::warn!(workspace = %ws.id, error = %e, "refreshing the Project definition");
+            }
+        }
+        Ok(())
+    }
+
     /// The full sweep for one workspace (plan 02 §6.2): refetches the Project definition, every
     /// item, issue and comment, and writes whatever differs. The first sweep orders the board
     /// with evenly spaced keys.

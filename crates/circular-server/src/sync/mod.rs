@@ -484,6 +484,11 @@ impl SyncEngine {
     async fn schedule_loop(&self, cancel: CancellationToken) {
         let (interval, _) = self.inner.config.incremental();
         let tick = interval.min(Duration::from_secs(60));
+        // Project definitions first, so a field change made while the server was down (such as
+        // GitHub backing a field with an issue field) applies before the next sweep.
+        if let Err(e) = self.refetch_definitions().await {
+            tracing::error!(error = %e, "refreshing Project definitions");
+        }
         loop {
             if let Err(e) = self.reconcile_due().await {
                 tracing::error!(error = %e, "reconciliation");
