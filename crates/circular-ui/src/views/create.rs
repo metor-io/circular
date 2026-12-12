@@ -46,6 +46,8 @@ pub struct CreateModal {
     overlay: Option<Overlay>,
     /// Drawn as a card in the page, as Linear's sub-issue composer, rather than a modal.
     inline: bool,
+    /// The board's quick-create (plan 08 §9): the title and a row of chips at a fixed height.
+    compact: bool,
 }
 
 impl EventEmitter<Closed> for CreateModal {}
@@ -87,6 +89,7 @@ impl CreateModal {
             creating: false,
             overlay: None,
             inline: false,
+            compact: false,
         }
     }
 
@@ -96,6 +99,20 @@ impl CreateModal {
         self.inline = true;
         self
     }
+
+    /// Draws the draft as the board's quick-create card: the title at body size, then the
+    /// repo, priority, assignee and label chips, the rest behind "…". Enter creates and clears
+    /// the title for the next, keeping the chips; ⌘Enter creates and closes.
+    pub fn compact(mut self, cx: &mut App) -> Self {
+        self.inline = true;
+        self.compact = true;
+        self.more = true;
+        self.title = TextField::new("Issue title", cx).font_size(px(TEXT));
+        self
+    }
+
+    /// The compact card's height, which stays fixed while it is open.
+    pub const COMPACT_HEIGHT: f32 = 12.0 * 2.0 + TEXT * 4.0 / 3.0 + 8.0 + CONTROL_HEIGHT - 4.0 + 2.0;
 
     fn close_overlay(&mut self, id: EntityId, _window: &mut Window, cx: &mut Context<Self>) {
         if Overlay::is(&self.overlay, id) {
@@ -199,6 +216,12 @@ impl CreateModal {
         cx.stop_propagation();
         let ks = &event.keystroke;
         match ks.key.as_str() {
+            "enter" if self.compact && primary_modifier(&ks.modifiers) => {
+                self.more = false;
+                self.create(cx);
+                self.more = true;
+            }
+            "enter" if self.compact => self.create(cx),
             "enter" if primary_modifier(&ks.modifiers) => self.create(cx),
             "enter" if self.part == Part::Title => self.part = Part::Body,
             "escape" => cx.emit(Closed),
@@ -387,6 +410,32 @@ impl CreateModal {
                 .hover(|s| s.bg(theme.selection_bg))
                 .child(label)
         };
+        if self.compact {
+            let card = div()
+                .id("composer")
+                .w_full()
+                .h(px(Self::COMPACT_HEIGHT))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.control_active)
+                .bg(theme.surface_bg())
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                // A click elsewhere closes an empty draft; one into its own picker doesn't.
+                .on_mouse_down_out(cx.listener(|m, _, _, cx| {
+                    if m.overlay.is_none() && m.title.text.trim().is_empty() {
+                        cx.emit(Closed);
+                    }
+                }))
+                .child(div().flex().child(title.text_size(px(TEXT))))
+                .child(div().flex().flex_row().gap(px(6.0)).overflow_hidden().children(chips));
+            let overlay = self.render_overlay(window);
+            return div().relative().child(card).children(overlay).into_any_element();
+        }
         let card = div()
             .id("composer")
             .w_full()

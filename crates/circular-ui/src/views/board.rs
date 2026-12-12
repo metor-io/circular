@@ -22,7 +22,8 @@ use crate::layout::{Completed, Display, GroupValue, Lanes, Order, Prop};
 use crate::route::Route;
 use crate::settings::Settings;
 use crate::views::PageEvent;
-use crate::views::fields::{Field, open_for_issues};
+use crate::views::create::{Closed as CreateClosed, CreateModal};
+use crate::views::fields::{Field, Values, open_for_issues};
 use crate::views::list::{change_display, issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
@@ -363,6 +364,8 @@ pub struct Cards {
     sel: Selection,
     /// Whether the focus last moved by key, so the focused card is lit.
     keyboard: bool,
+    /// The quick-create card, at the top of its lane and column (§9).
+    composer: Option<(usize, usize, Entity<CreateModal>)>,
 }
 
 impl Cards {
@@ -406,6 +409,18 @@ impl BoardDelegate for Cards {
         self.cells.lanes.get(lane).is_some_and(|l| l.folded)
     }
 
+    fn prefix_height(&self, lane: usize, column: usize) -> Pixels {
+        match &self.composer {
+            Some((l, c, _)) if (*l, *c) == (lane, column) => px(CreateModal::COMPACT_HEIGHT + CARD_GAP),
+            _ => px(0.0),
+        }
+    }
+
+    fn render_prefix(&mut self, lane: usize, column: usize, _window: &mut Window, _cx: &mut Context<Board<Self>>) -> Option<AnyElement> {
+        let (_, _, composer) = self.composer.as_ref().filter(|(l, c, _)| (*l, *c) == (lane, column))?;
+        Some(div().pb(px(CARD_GAP)).child(composer.clone()).into_any_element())
+    }
+
     fn render_card(&mut self, card: &Card, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
         let state = CardState {
             depth: card.depth,
@@ -426,6 +441,13 @@ impl BoardDelegate for Cards {
         let fold = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |v, cx| v.fold(key.clone(), cx));
         };
+        let view = self.view.clone();
+        let add = icon_action(("add", column), Icon::Add, "Create an issue", cx)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |v, cx| v.quick_create(0, column, window, cx));
+            })
+            .into_any_element();
         let w = self.workspace.read(cx);
         if folded {
             return rail(w, c, cx).id(("rail", column)).on_click(fold).into_any_element();
@@ -436,7 +458,7 @@ impl BoardDelegate for Cards {
                 fold(e, window, cx);
             })
             .into_any_element();
-        column_header(w, c, &self.display, vec![button], cx).into_any_element()
+        column_header(w, c, &self.display, vec![add, button], cx).into_any_element()
     }
 
     fn render_lane(&mut self, lane: usize, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
@@ -522,6 +544,7 @@ impl BoardView {
                 display: Display::board(),
                 sel: Selection::default(),
                 keyboard: false,
+                composer: None,
             })
         });
         let subscriptions = vec![
@@ -669,6 +692,62 @@ impl BoardView {
                 self.overlay = Some(Overlay::Menu(*position));
                 self.push(cx);
             }
+        }
+    }
+
+    /// Opens the quick-create card at the top of a cell (§9), starting with the column's status
+    /// and the lane's value.
+    pub fn quick_create(&mut self, lane: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let cells = self.cells(cx);
+        let Some(c) = cells.columns.get(column) else {
+            return;
+        };
+        let mut values = Values { status: c.status.clone(), ..Values::default() };
+        let mut parent = None;
+        let replica = &self.workspace.read(cx).replica;
+        match cells.lanes.get(lane).map(|l| &l.value) {
+            Some(GroupValue::Assignee(Some(login))) => {
+                values.assignees = replica.users.iter().filter(|(_, u)| &u.spec.login == login).map(|(id, _)| id.clone()).collect();
+            }
+            Some(GroupValue::Priority(p)) => values.priority = *p,
+            Some(GroupValue::Cycle(Some(n))) => {
+                values.cycle = replica.workspace.as_ref().and_then(|w| Some(w.spec.iterations.get(*n)?.id.clone()));
+            }
+            Some(GroupValue::Repo(name)) => {
+                values.repo = replica.repos.values().find(|r| &r.spec.name == name).map(|r| r.id.clone());
+            }
+            Some(GroupValue::Parent(p)) => parent = p.clone(),
+            _ => {}
+        }
+        let workspace = self.workspace.clone();
+        let composer = cx.new(|cx| CreateModal::new(workspace, values, parent, window, cx).compact(cx));
+        cx.subscribe_in(&composer, window, |b, _, _: &CreateClosed, window, cx| {
+            b.board.update(cx, |board, cx| {
+                board.delegate_mut().composer = None;
+                cx.notify();
+            });
+            b.home.focus(window, cx);
+        })
+        .detach();
+        self.board.update(cx, |b, cx| {
+            b.delegate_mut().composer = Some((lane, column, composer));
+            b.reveal(lane, column, 0, cx);
+        });
+    }
+
+    /// The quick-create card, while one is open.
+    pub fn composer(&self, cx: &App) -> Option<Entity<CreateModal>> {
+        self.board.read(cx).delegate().composer.as_ref().map(|(_, _, c)| c.clone())
+    }
+
+    /// `C` on the board (gap-fill 8): quick-create in the focused card's cell, else the first
+    /// unfolded column.
+    pub fn create_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cells = self.cells(cx);
+        let at = self.sel.focused.as_ref().and_then(|f| cells.find(f)).map(|f| (f.lane, f.column));
+        let first = || cells.columns.iter().position(|c| !c.folded).map(|c| (0, c));
+        if let Some((lane, column)) = at.or_else(first) {
+            self.quick_create(lane, column, window, cx);
         }
     }
 

@@ -616,6 +616,9 @@ impl Root {
             cx.stop_propagation();
             match action {
                 Action::Palette => self.open_palette(window, cx),
+                Action::Create if let Some(board) = self.shown_board().cloned() => {
+                    board.update(cx, |b, cx| b.create_here(window, cx));
+                }
                 Action::Create if self.workspace.is_some() => self.open_create(window, cx),
                 Action::GoTo => self.open_chord(window, cx),
                 Action::ToggleSidebar => views::sidebar::toggle_sidebar(cx),

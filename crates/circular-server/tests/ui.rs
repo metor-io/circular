@@ -733,6 +733,36 @@ async fn db_ui_board_moves_and_keys(pool: PgPool) {
         ui.wait_settled(w);
         ui.wait_columns(w, &[&swapped, "In Progress: ", "Done: "]);
 
+        // C opens quick-create in the focused card's column. Enter creates with the column's
+        // status and keeps the card open for the next; Escape closes it.
+        ui.keys(w, "c");
+        let composer = w
+            .read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).composer(cx))
+            .unwrap()
+            .expect("the quick-create card");
+        ui.cx.update(|cx| composer.update(cx, |m, _| m.set_title("Quick one")));
+        ui.keys(w, "enter");
+        ui.wait("the quick-created issue", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                let created = ws.replica.issues.values().find(|i| i.spec.title == "Quick one");
+                let todo = created.and_then(|i| ws.replica.item_of(&i.id)).and_then(|i| i.spec.status.clone());
+                ws.pending.is_empty() && todo.is_some_and(|s| ws.replica.workspace.as_ref().unwrap().spec.status(&s).unwrap().name == "Todo")
+            })
+            .unwrap()
+        });
+        assert!(w.read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).composer(cx).is_some()).unwrap());
+        ui.keys(w, "escape");
+        assert!(w.read_with(&ui.cx, |root, cx| root.board().unwrap().read(cx).composer(cx).is_none()).unwrap());
+        let quick = w
+            .read_with(&ui.cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.issues.values().find(|i| i.spec.title == "Quick one").unwrap().id.to_string()
+            })
+            .unwrap();
+        let swapped = format!("Todo: {quick} {i1} {i2}");
+        ui.wait_columns(w, &[&swapped, "In Progress: ", "Done: "]);
+
         // A refused move rolls back and says why.
         ui.env.gh.deny_writes(&ui.env.alice_id);
         ui.keys(w, "alt-right");

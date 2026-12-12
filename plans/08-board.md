@@ -665,3 +665,12 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
     binding answers first. Drag, scroll and look are untested in a browser.
   - `db_ui_board_moves_and_keys`: `G B`, a move by key, a drop that writes status and
     position in one request, a reorder by key, a refused move rolling back, and Space.
+- **Step 8 (2026-12-12).** `CreateModal::compact` is the inline composer with the title at
+  `TEXT`, the repo, priority, assignee and label chips, and the rest behind "…", at a fixed
+  `COMPACT_HEIGHT`. Enter creates and keeps it open, ⌘Enter creates and closes, Escape or
+  a click elsewhere with an empty title closes it. It is the widget's cell prefix. The
+  column header's `+` opens it in the first lane; a `+` per cell in lanes isn't drawn yet.
+  `C` on the board opens it in the focused card's cell, else the first unfolded column. In
+  the No status column the draft starts in the first unstarted status, as the modal does.
+  `db_ui_board_moves_and_keys` covers C, Enter, the issue landing on top in Todo, and
+  Escape.
