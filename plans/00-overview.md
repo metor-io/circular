@@ -142,6 +142,18 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D78 | Server admins | **A config list** of GitHub logins (`[server.auth] admins`). Only server admins create workspaces and set their teams. |
 | D79 | API tokens | **None in v1.** The CLI signs in through the loopback redirect (D42) and saves its session. |
 
+### Plan 04 round: API and watch
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D80 | Read model | **A workspace replica**, as in Linear. The client loads a snapshot of the whole workspace (issues without bodies, Project items, users, labels, repos, milestones, members, the workspace itself), then keeps it live from one workspace event stream. Filtering, sorting, grouping and the board run locally. Issue bodies and comments load per issue and are watched by id. |
+| D81 | API shape | **Workspace-scoped routes**: `/api/v1/workspaces/{ws}/snapshot`, `/watch`, `/issues/{id}`, `/issues/{id}/comments` and so on. Every read checks that workspace's membership (D29). A shared issue (D55) is reached through each workspace that holds it. |
+| D82 | Encoding | **JSON everywhere**, the form `tests/wire.rs` pins. HTTP responses are compressed (zstd or gzip); the WebSocket uses permessage-deflate. |
+| D83 | Setup scope | Plan 04 lets server admins **create a workspace from an existing org Project and map its existing fields**, and set status categories, teams and invites. The server then runs the first sync. Creating missing fields is a GitHub write and waits for plan 05. |
+| D84 | Snapshot | **Streamed NDJSON**, compressed: a header line naming the snapshot's version, then one object per line, grouped by kind. The watch stream resumes from that version. |
+| D85 | Streams | **One WebSocket per workspace** (`/workspaces/{ws}/watch`). Switching workspaces swaps the socket. Losing membership closes the stream with CIR-2003. |
+| D86 | Event retention | **7 days.** Older `events` rows are pruned; D44's `field_events` stay forever. A resume from before the oldest kept event gets a `resync` message, and the client reloads the snapshot. |
+
 ## Plan index and ordering (D51)
 
 | # | Plan | Depends on |
@@ -149,7 +161,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 01 | [Model, metadata block and schema](01-model-and-schema.md) | — |
 | 02 | [GitHub client and sync](02-github-sync.md) | 01 |
 | 03 | [Auth: sign-in, sessions, membership and user tokens](03-auth.md) | 01, 02 |
-| 04 | API server, watch stream, typed client | 01–03 |
+| 04 | [API server, watch stream and typed client](04-api.md) | 01–03 |
 | 05 | Write path: optimistic edits, body splicing, durable queue, status sync and reassertion | 04 |
 | 06 | Search: full-text, bge-small with candle, pgvector, fusion, filter syntax | 02, 04 |
 | 07 | GUI shell: web and native, routing, sidebar, palette and shortcuts, list, peek and issue page | 04, 05 |

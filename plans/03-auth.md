@@ -434,9 +434,10 @@ OAuth flow needs a browser and isn't tested live.
    - `github_app_authorization` deliveries carry no installation, so they are accepted without
      one.
    - Migration 3 widens `sync_targets.kind` with `team` and `revoked`.
-6. **`objects_member_user` is unique on `(user, workspace)`.** On top of that, member writes take
-   a per-workspace advisory lock (`members::lock_members`), so sign-in and team sync can't race
-   on one user's sources.
+6. **One membership per user and workspace** is enforced by plan 01's unique `objects_member`
+   index. `objects_member_user` stays a plain index on the user, as §6.1 has it. Member writes
+   also take a per-workspace advisory lock (`members::lock_members`), so sign-in and team sync
+   can't race on one user's sources.
 7. **A refused sign-in rolls back the whole transaction.** That includes any team-source changes
    the sign-in checks made; the next team sync applies those instead.
 8. **Pruning.** The inbox worker's hourly prune also deletes expired attempts, expired codes and

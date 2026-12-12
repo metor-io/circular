@@ -24,8 +24,8 @@ const UP: &[&str] = &[
        expires_at       timestamptz NOT NULL)",
     "CREATE UNIQUE INDEX objects_user_token_user ON objects ((payload->>'user')) WHERE type = 'user_token'",
     "CREATE INDEX objects_session_user ON objects ((payload->>'user')) WHERE type = 'session'",
-    // Unique, so two writers can never give one user two memberships of a workspace.
-    "CREATE UNIQUE INDEX objects_member_user ON objects ((payload->>'user'), workspace) WHERE type = 'member'",
+    // Plan 01's objects_member (workspace, user) already serves lookups of one membership.
+    "CREATE INDEX objects_member_user ON objects ((payload->>'user')) WHERE type = 'member'",
     "ALTER TABLE sync_targets DROP CONSTRAINT sync_targets_kind_check",
     "ALTER TABLE sync_targets ADD CONSTRAINT sync_targets_kind_check CHECK (kind IN
        ('issue', 'item', 'comment', 'comments', 'project', 'repo', 'order', 'ref', 'team', 'revoked'))",
