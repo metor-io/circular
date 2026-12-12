@@ -80,6 +80,8 @@ pub struct IssueList {
     semantic: bool,
     search: Option<Task<()>>,
     rows: Vec<Row>,
+    /// The longest shown key, in characters: the card style's key column fits it.
+    key_chars: usize,
     focused: Option<IssueId>,
     marked: BTreeSet<IssueId>,
     /// Where a Shift range starts.
@@ -132,6 +134,7 @@ impl IssueList {
             semantic: true,
             search: None,
             rows: Vec::new(),
+            key_chars: 0,
             focused: None,
             marked: BTreeSet::new(),
             anchor: None,
@@ -282,6 +285,17 @@ impl IssueList {
             display: &display,
             folded: &folded,
         });
+        let w = self.workspace.read(cx);
+        let key_chars = self
+            .items()
+            .filter_map(|(_, id)| {
+                let v = w.pending.view(&w.replica, id)?;
+                let repo = w.replica.repos.get(&v.issue.repo).map_or(1, |r| r.spec.name.chars().count());
+                Some(repo + 1 + v.issue.number.to_string().len())
+            })
+            .max()
+            .unwrap_or(0);
+        self.key_chars = key_chars;
         let shown: BTreeSet<IssueId> = self.items().map(|(_, id)| id.clone()).collect();
         if self.focused.as_ref().is_none_or(|f| !shown.contains(f)) {
             let first = self.items().next().map(|(_, id)| id.clone());
@@ -884,7 +898,13 @@ impl IssueList {
         let cells = self.columns(cx).into_iter().map(|col| {
             let cell = self.cell(col, id, *depth, cx);
             match col {
-                Col::Key => div().flex_none().w(px(84.0)).child(cell).into_any_element(),
+                // As wide as the longest key, so keys line up without a gap after short ones. The
+                // font is monospaced.
+                Col::Key => div()
+                    .flex_none()
+                    .w(px(self.key_chars as f32 * TEXT * 0.6 + 2.0))
+                    .child(cell)
+                    .into_any_element(),
                 Col::Title => div().flex_1().min_w_0().child(cell).into_any_element(),
                 Col::Assignees => div().flex_none().w(px(60.0)).flex().justify_end().child(cell).into_any_element(),
                 _ => cell,
