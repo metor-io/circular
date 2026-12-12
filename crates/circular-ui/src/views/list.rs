@@ -917,8 +917,16 @@ fn display_items(d: &Display) -> Vec<Choice> {
     items
 }
 
-fn change_display(d: &mut Display, id: &str) {
-    if let Some(g) = id.strip_prefix("group:") {
+pub(crate) fn change_display(d: &mut Display, id: &str) {
+    if let Some(l) = id.strip_prefix("lanes:") {
+        if let Some(l) = crate::layout::Lanes::ALL.iter().find(|x| format!("{x:?}") == l) {
+            d.lanes = *l;
+        }
+    } else if let Some(c) = id.strip_prefix("completed:") {
+        if let Some(c) = crate::layout::Completed::ALL.iter().find(|x| format!("{x:?}") == c) {
+            d.completed = *c;
+        }
+    } else if let Some(g) = id.strip_prefix("group:") {
         if let Some(g) = Grouping::ALL.iter().find(|x| format!("{x:?}") == g) {
             d.grouping = *g;
         }

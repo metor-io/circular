@@ -75,7 +75,7 @@ pub struct Lane {
 }
 
 /// A card in a cell.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Card {
     pub issue: IssueId,
     /// How deep it nests under a parent in the same cell.
@@ -91,6 +91,10 @@ pub struct Cells {
     /// Cards per lane and column, in display order. Without lanes there is one row. A folded
     /// column or lane holds no cards; its count says how many it hides.
     pub cells: Vec<Vec<Vec<Card>>>,
+    /// Every issue's parent, shown or not, so a drop can refuse a cycle (D49).
+    pub parents: BTreeMap<IssueId, IssueId>,
+    /// Issues being created, which can't be dragged yet.
+    pub drafts: BTreeSet<IssueId>,
 }
 
 /// A card's place on the board.
@@ -206,7 +210,13 @@ pub fn cells(i: &Inputs) -> Cells {
     let by_id: Vec<(String, StatusCategory)> = statuses.iter().map(|(id, c, _)| (id.clone(), *c)).collect();
     let since = i.display.completed.days().map(|d| i.now - Duration::days(d));
     let hits: Option<HashSet<&IssueId>> = i.results.map(|r| r.iter().collect());
-    let shown: Vec<Entry> = entries(i.replica, i.pending)
+    let all = entries(i.replica, i.pending);
+    let parents = all
+        .iter()
+        .filter_map(|e| Some((e.id.clone(), e.issue.parent.clone()?)))
+        .collect();
+    let drafts = i.pending.drafts().map(|(id, ..)| id.clone()).collect();
+    let shown: Vec<Entry> = all
         .into_iter()
         .filter(|e| i.query.is_none_or(|q| q.matches(e.id, &e.issue, &e.item)))
         .filter(|e| hits.as_ref().is_none_or(|h| h.contains(e.id)))
@@ -314,7 +324,7 @@ pub fn cells(i: &Inputs) -> Cells {
                 .collect()
         })
         .collect();
-    Cells { columns, lanes, cells }
+    Cells { columns, lanes, cells, parents, drafts }
 }
 
 /// A cell's cards in display order. With nesting, a card whose parent is in the same cell sits
@@ -350,8 +360,8 @@ fn arrange(mut members: Vec<&Entry>, nested: bool, order: Order) -> Vec<Card> {
 }
 
 /// Whether `drop` may land (§8.2's refused drops, §8.3's nested slots).
-pub fn can_drop(i: &Inputs, cells: &Cells, drop: &Drop) -> bool {
-    if drop.cards.is_empty() || drop.cards.iter().any(|c| i.pending.is_draft(c)) {
+pub fn can_drop(cells: &Cells, drop: &Drop) -> bool {
+    if drop.cards.is_empty() || drop.cards.iter().any(|c| cells.drafts.contains(c)) {
         return false;
     }
     let lane = cells.lanes.get(drop.lane).map(|l| &l.value);
@@ -365,9 +375,6 @@ pub fn can_drop(i: &Inputs, cells: &Cells, drop: &Drop) -> bool {
         }
         // A card can't become its own ancestor (D49).
         Some(GroupValue::Parent(Some(p))) => {
-            let all = entries(i.replica, i.pending);
-            let parent_of: BTreeMap<&IssueId, Option<&IssueId>> =
-                all.iter().map(|e| (e.id, e.issue.parent.as_ref())).collect();
             let dragged: HashSet<&IssueId> = drop.cards.iter().collect();
             let mut at = Some(p);
             let mut steps = 0;
@@ -375,7 +382,7 @@ pub fn can_drop(i: &Inputs, cells: &Cells, drop: &Drop) -> bool {
                 if dragged.contains(x) || steps > 64 {
                     return false;
                 }
-                at = parent_of.get(x).copied().flatten();
+                at = cells.parents.get(x);
                 steps += 1;
             }
         }
@@ -767,14 +774,14 @@ mod tests {
         let c = b.cells();
         // Lanes: p, No parent. `p` into its own lane would parent it to itself.
         let drop = |cards: &[&str], lane| Drop { cards: cards.iter().map(|c| id(c)).collect(), lane, column: 1, slot: 0 };
-        assert!(!can_drop(&b.inputs(), &c, &drop(&["p"], 0)));
-        assert!(can_drop(&b.inputs(), &c, &drop(&["q"], 0)));
+        assert!(!can_drop(&c, &drop(&["p"], 0)));
+        assert!(can_drop(&c, &drop(&["q"], 0)));
         // A nested card's group can't be split.
         b.display.lanes = Lanes::None;
         b.display.nested = true;
         let c = b.cells();
-        assert!(!can_drop(&b.inputs(), &c, &drop(&["q"], 0).with_slot(1)));
-        assert!(can_drop(&b.inputs(), &c, &drop(&["q"], 0).with_slot(2)));
+        assert!(!can_drop(&c, &drop(&["q"], 0).with_slot(1)));
+        assert!(can_drop(&c, &drop(&["q"], 0).with_slot(2)));
         // Dropped after a group, `q` goes after the group's top card.
         assert_eq!(b.place(&["q"], 0, 1, 2)[0].1.position, after(Some("p")));
     }

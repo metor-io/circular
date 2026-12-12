@@ -646,3 +646,22 @@ Targets: a 50,000-item Project (GitHub's limit) with 10,000 open issues, on the 
   - `views::PageEvent` replaces `ListEvent`.
   - `layout`'s `Entry`, `in_scope`, `group_*` and `compare` are crate-visible. They still take
     the list's `Inputs`; reshaping them for the board waits for `board.rs` in step 5.
+
+- **Steps 3, 5 to 7 (2026-12-12).**
+  - **metor-gpui `7c70075f`** (`sphw/circular-widgets`): `board::Board`, `drag::EdgeScroll`
+    and `ClampedText`, each with a gallery page. The pinned gpui already clamps to n lines
+    (`line_clamp` with `text_ellipsis`), so `ClampedText` is thin. The widget's `can_drop`
+    gets no slot, so `board::can_drop` is pure over `Cells` (which carries parents and
+    drafts), and a drop on a slot inside a nested group lands after the group (§8.3).
+  - **`views::board::BoardView`** owns a `QueryBar`, a `Selection` and the widget. Its
+    delegate, `Cards`, keeps the laid-out `Cells`, the display and a copy of the selection.
+    `Root` keeps the view for the workspace's session, so Back returns to its focus and
+    scroll (gap-fill 1). The sidebar item, `G B`, the keys, the right-click menu (with Move
+    to top and bottom) and the display menu are wired.
+  - **Moves by key:** `⌥↑`/`⌥↓` are drops one slot over. `⌥←`/`⌥→` are drops whose positions
+    are stripped, so the card keeps its place.
+  - **Not done yet:** the category caption row above the headers (gap-fill 2); the header's
+    `+` and quick-create (step 8); `C` still opens the create modal, since the global
+    binding answers first. Drag, scroll and look are untested in a browser.
+  - `db_ui_board_moves_and_keys`: `G B`, a move by key, a drop that writes status and
+    position in one request, a reorder by key, a refused move rolling back, and Space.

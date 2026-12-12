@@ -647,3 +647,102 @@ async fn db_ui_setup_and_settings(pool: PgPool) {
     })
     .await;
 }
+
+impl Ui {
+    /// The board's columns as `Label: ids`, lanes joined by ` | `.
+    fn columns(&mut self, w: WindowHandle<Root>) -> Vec<String> {
+        w.read_with(&self.cx, |root, cx| {
+            let Some(board) = root.board() else {
+                return Vec::new();
+            };
+            let cells = board.read(cx).cells(cx);
+            cells
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(col, c)| {
+                    let lanes: Vec<String> = (0..cells.cells.len())
+                        .map(|lane| cells.cell(lane, col).iter().map(|c| c.issue.to_string()).collect::<Vec<_>>().join(" "))
+                        .collect();
+                    format!("{}: {}", c.label, lanes.join(" | "))
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn wait_columns(&mut self, w: WindowHandle<Root>, want: &[&str]) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            let last = self.columns(w);
+            if last == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "columns stayed {last:?}, wanted {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until nothing is pending: every write landed and the replica caught up.
+    fn wait_settled(&mut self, w: WindowHandle<Root>) {
+        self.wait("the writes to land", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).pending.is_empty()).unwrap()
+        });
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_board_moves_and_keys(pool: PgPool) {
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let w = ui.open();
+        ui.live(w);
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+
+        // G B opens the board: No status holds both, then a column per status.
+        ui.keys(w, "g b");
+        assert!(matches!(ui.route(w), Route::Board { .. }));
+        let both = format!("No status: {i1} {i2}");
+        ui.wait_columns(w, &[&both, "Todo: ", "In Progress: ", "Done: "]);
+
+        // The first card starts focused; ⌥→ moves it a column, at once, then for real.
+        ui.keys(w, "alt-right");
+        let todo = format!("Todo: {i1}");
+        let rest = format!("No status: {i2}");
+        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        ui.wait_columns(w, &[&rest, &todo, "In Progress: ", "Done: "]);
+
+        // A drop above `i1` sets the status and the position in one write. No status empties,
+        // so its column goes.
+        let drop = circular_ui::board::Drop { cards: vec![IssueId::from(i2.clone())], lane: 0, column: 1, slot: 0 };
+        w.update(&mut ui.cx, |root, _, cx| {
+            root.board().unwrap().clone().update(cx, |b, cx| b.drop(&drop, false, cx));
+        })
+        .unwrap();
+        let ordered = format!("Todo: {i2} {i1}");
+        ui.wait_columns(w, &[&ordered, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        ui.wait_columns(w, &[&ordered, "In Progress: ", "Done: "]);
+
+        // ⌥↑ moves the focused card, `i1`, past its neighbour.
+        ui.keys(w, "alt-up");
+        let swapped = format!("Todo: {i1} {i2}");
+        ui.wait_columns(w, &[&swapped, "In Progress: ", "Done: "]);
+        ui.wait_settled(w);
+        ui.wait_columns(w, &[&swapped, "In Progress: ", "Done: "]);
+
+        // A refused move rolls back and says why.
+        ui.env.gh.deny_writes(&ui.env.alice_id);
+        ui.keys(w, "alt-right");
+        ui.toast("Couldn't move");
+        ui.wait_settled(w);
+        ui.wait_columns(w, &[&swapped, "In Progress: ", "Done: "]);
+
+        // Space peeks at the focused card.
+        ui.keys(w, "space");
+        assert_eq!(ui.peek(w), Some(i1.clone()));
+    })
+    .await;
+}

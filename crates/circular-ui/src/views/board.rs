@@ -4,17 +4,34 @@
 //! This module draws the parts: cards (§5), column headers and folded rails (§3.2) and lane
 //! bands (§4). Every card has one height per display, so the board virtualizes on both axes.
 
-use circular_types::{IssueId, IssueState, StatusCategory};
-use gpui::{AnyElement, App, Div, div, prelude::*, px};
-use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, theme};
+use std::collections::BTreeSet;
 
-use crate::board::{Column, Lane};
-use crate::layout::{Display, GroupValue, Prop};
+use circular_types::{IssueId, IssueState, Slug, StatusCategory};
+use gpui::{
+    Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, Pixels, Point, Render, Subscription, WeakEntity, Window, div, prelude::*, px,
+};
+use metor_gpui::board::{Board, BoardDelegate, BoardEvent};
+use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
+use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, theme};
+
+use crate::app::{History, navigate, navigate_with};
+use crate::board::{Card, Cells, Column, Direction, Drop, Focus, Inputs, Lane, cells, default_folds, place};
+use crate::keys::{self, Action};
+use crate::layout::{Completed, Display, GroupValue, Lanes, Order, Prop};
+use crate::route::Route;
+use crate::settings::Settings;
+use crate::views::PageEvent;
+use crate::views::fields::{Field, open_for_issues};
+use crate::views::list::{change_display, issue_path, issue_route};
+use crate::views::menu::{self, Choice, Kind, Pick};
+use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
+use crate::views::select::Selection;
 use crate::platform;
 use crate::views::common::{
-    SMALL, TEXT, label_pill, option_color, priority_icon, progress_pill, short_date, status_icon,
+    SMALL, TEXT, icon_action, label_pill, option_color, priority_icon, progress_pill, short_date, status_icon,
 };
-use crate::workspace::WorkspaceState;
+use crate::workspace::{Status, WorkspaceState};
 
 /// A column's width (gap-fill 3).
 pub const COLUMN_WIDTH: f32 = 300.0;
@@ -60,8 +77,6 @@ pub struct CardState {
     pub marked: bool,
     /// Whether any card is marked, so every card shows its check box.
     pub marking: bool,
-    /// Being dragged: drawn dimmed in place.
-    pub dragging: bool,
 }
 
 /// One card (§5). Fills its slot's width less the nesting indent.
@@ -111,13 +126,11 @@ pub fn card(w: &WorkspaceState, id: &IssueId, display: &Display, state: CardStat
                 })
         });
 
-    let title = div()
-        .h(px(TITLE_LINE * 2.0))
-        .line_height(px(TITLE_LINE))
-        .overflow_hidden()
+    let title = ClampedText::new(issue.title.clone(), 2)
+        .line_height(TITLE_LINE)
+        .reserve()
         .text_size(px(TEXT))
-        .text_color(if open { theme.text_primary } else { theme.text_secondary })
-        .child(issue.title.clone());
+        .text_color(if open { theme.text_primary } else { theme.text_secondary });
 
     let chips = has_chips(display).then(|| {
         let muted = |text: String| chip(&theme).text_color(theme.text_secondary).child(text);
@@ -178,7 +191,6 @@ pub fn card(w: &WorkspaceState, id: &IssueId, display: &Display, state: CardStat
         .bg(if state.marked { theme.selection_bg } else { theme.surface_bg() })
         .border_color(if state.lit { theme.control_active } else { theme.border_primary })
         .hover(|s| s.border_color(theme.text_tertiary))
-        .when(state.dragging, |c| c.opacity(0.4))
         .cursor_pointer()
         .child(key_row)
         .child(title)
@@ -340,4 +352,667 @@ pub fn lane_header(w: &WorkspaceState, lane: &Lane, cx: &App) -> Div {
         .child(div().flex_none().text_size(px(TEXT)).text_color(theme.text_primary).child(lane.label.clone()))
         .child(div().flex_none().text_size(px(SMALL)).text_color(theme.text_tertiary).child(lane.count.to_string()))
         .rounded(px(CONTROL_RADIUS))
+}
+
+/// The board widget's delegate: the laid-out cells and what drawing them needs.
+pub struct Cards {
+    view: WeakEntity<BoardView>,
+    workspace: Entity<WorkspaceState>,
+    cells: Cells,
+    display: Display,
+    sel: Selection,
+    /// Whether the focus last moved by key, so the focused card is lit.
+    keyboard: bool,
+}
+
+impl Cards {
+    pub fn cells(&self) -> &Cells {
+        &self.cells
+    }
+
+    fn as_drop(cards: &[Card], lane: usize, column: usize, slot: usize) -> Drop {
+        Drop { cards: cards.iter().map(|c| c.issue.clone()).collect(), lane, column, slot }
+    }
+}
+
+impl BoardDelegate for Cards {
+    type Card = Card;
+
+    fn columns_count(&self) -> usize {
+        self.cells.columns.len()
+    }
+
+    fn lanes_count(&self) -> usize {
+        self.cells.lanes.len()
+    }
+
+    fn cell(&self, lane: usize, column: usize) -> &[Card] {
+        self.cells.cell(lane, column)
+    }
+
+    fn card_height(&self) -> Pixels {
+        px(card_height(&self.display))
+    }
+
+    fn column_width(&self) -> Pixels {
+        px(COLUMN_WIDTH)
+    }
+
+    fn column_folded(&self, column: usize) -> bool {
+        self.cells.columns.get(column).is_some_and(|c| c.folded)
+    }
+
+    fn lane_folded(&self, lane: usize) -> bool {
+        self.cells.lanes.get(lane).is_some_and(|l| l.folded)
+    }
+
+    fn render_card(&mut self, card: &Card, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
+        let state = CardState {
+            depth: card.depth,
+            lit: self.keyboard && self.sel.focused.as_ref() == Some(&card.issue),
+            marked: self.sel.marked.contains(&card.issue),
+            marking: !self.sel.marked.is_empty(),
+        };
+        let w = self.workspace.read(cx);
+        self::card(w, &card.issue, &self.display, state, cx)
+    }
+
+    fn render_header(&mut self, column: usize, folded: bool, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
+        let Some(c) = self.cells.columns.get(column) else {
+            return div().into_any_element();
+        };
+        let key = c.fold_key();
+        let view = self.view.clone();
+        let fold = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| v.fold(key.clone(), cx));
+        };
+        let w = self.workspace.read(cx);
+        if folded {
+            return rail(w, c, cx).id(("rail", column)).on_click(fold).into_any_element();
+        }
+        let button = icon_action(("fold", column), Icon::ChevronLeft, "Fold", cx)
+            .on_click(move |e, window, cx| {
+                cx.stop_propagation();
+                fold(e, window, cx);
+            })
+            .into_any_element();
+        column_header(w, c, &self.display, vec![button], cx).into_any_element()
+    }
+
+    fn render_lane(&mut self, lane: usize, _window: &mut Window, cx: &mut Context<Board<Self>>) -> AnyElement {
+        let Some(l) = self.cells.lanes.get(lane) else {
+            return div().into_any_element();
+        };
+        let key = l.key.clone();
+        let view = self.view.clone();
+        let w = self.workspace.read(cx);
+        lane_header(w, l, cx)
+            .id(("lane", lane))
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |v, cx| v.fold(key.clone(), cx));
+            })
+            .into_any_element()
+    }
+
+    fn can_drag(&self, card: &Card) -> bool {
+        !self.cells.drafts.contains(&card.issue)
+    }
+
+    /// A marked card drags every marked card, in board order; an unmarked one only itself.
+    fn drag_set(&self, card: &Card) -> Vec<Card> {
+        if !self.sel.marked.contains(&card.issue) {
+            return vec![card.clone()];
+        }
+        self.cells
+            .cells
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|c| self.sel.marked.contains(&c.issue))
+            .cloned()
+            .collect()
+    }
+
+    fn can_drop(&self, cards: &[Card], lane: usize, column: usize) -> bool {
+        // The slot isn't known here; mid-group slots land after the group (§8.3).
+        crate::board::can_drop(&self.cells, &Self::as_drop(cards, lane, column, usize::MAX))
+    }
+}
+
+/// What floats over the board.
+enum Overlay {
+    Picker(menu::Overlay),
+    Menu(Point<Pixels>),
+}
+
+/// The board page.
+pub struct BoardView {
+    pub workspace: Entity<WorkspaceState>,
+    slug: Slug,
+    /// Where keys go back to when an overlay closes: the root's focus.
+    home: FocusHandle,
+    bar: Entity<QueryBar>,
+    board: Entity<Board<Cards>>,
+    sel: Selection,
+    keyboard: bool,
+    overlay: Option<Overlay>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The key the board's display and folds are saved under.
+const VIEW_KEY: &str = "board";
+
+impl EventEmitter<PageEvent> for BoardView {}
+
+impl BoardView {
+    pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, q: &str, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let weak = cx.weak_entity();
+        let display: OpenDisplay = {
+            let weak = weak.clone();
+            std::rc::Rc::new(move |at, window, cx| {
+                let _ = weak.update(cx, |b, cx| b.open_display(at, window, cx));
+            })
+        };
+        let bar = cx.new(|cx| QueryBar::new(workspace.clone(), q, home.clone(), cx).with_display(display));
+        let board = cx.new(|_| {
+            Board::new(Cards {
+                view: weak,
+                workspace: workspace.clone(),
+                cells: Cells::default(),
+                display: Display::board(),
+                sel: Selection::default(),
+                keyboard: false,
+            })
+        });
+        let subscriptions = vec![
+            cx.subscribe(&bar, |b, _, event: &QueryEvent, cx| match event {
+                QueryEvent::Changed => b.relayout(cx),
+                QueryEvent::Edited => b.follow_text(cx),
+            }),
+            cx.subscribe(&board, |b, _, event: &BoardEvent<Card>, cx| b.on_board(event, cx)),
+        ];
+        let mut view = Self {
+            workspace,
+            slug,
+            home,
+            bar,
+            board,
+            sel: Selection::default(),
+            keyboard: false,
+            overlay: None,
+            _subscriptions: subscriptions,
+        };
+        view.relayout(cx);
+        view
+    }
+
+    pub fn slug(&self) -> &Slug {
+        &self.slug
+    }
+
+    /// Follows the route's query.
+    pub fn set_query(&mut self, q: &str, cx: &mut Context<Self>) {
+        self.bar.update(cx, |bar, cx| bar.set_text(q, cx));
+    }
+
+    fn follow_text(&mut self, cx: &mut Context<Self>) {
+        let q = self.bar.read(cx).text().to_owned();
+        navigate_with(Route::Board { ws: self.slug.clone(), q }, History::Replace, cx);
+    }
+
+    fn display(cx: &App) -> Display {
+        Settings::get(cx).displays.get(VIEW_KEY).cloned().unwrap_or_else(Display::board)
+    }
+
+    fn folded(&self, cx: &App) -> BTreeSet<String> {
+        Settings::get(cx)
+            .folded
+            .get(VIEW_KEY)
+            .cloned()
+            .unwrap_or_else(|| default_folds(&self.workspace.read(cx).replica))
+    }
+
+    /// Folds or unfolds a column or lane by its key.
+    pub fn fold(&mut self, key: String, cx: &mut Context<Self>) {
+        let mut folded = self.folded(cx);
+        if !folded.remove(&key) {
+            folded.insert(key);
+        }
+        Settings::update(cx, |s| {
+            s.folded.insert(VIEW_KEY.into(), folded);
+        });
+        self.relayout(cx);
+    }
+
+    /// Runs `f` with the inputs [`cells`] reads.
+    fn with_inputs<R>(&self, cx: &App, f: impl FnOnce(&Inputs) -> R) -> R {
+        let display = Self::display(cx);
+        let folded = self.folded(cx);
+        let bar = self.bar.read(cx);
+        let w = self.workspace.read(cx);
+        f(&Inputs {
+            replica: &w.replica,
+            pending: &w.pending,
+            query: bar.query.as_ref(),
+            results: bar.results.as_deref(),
+            display: &display,
+            folded: &folded,
+            now: platform::now(),
+        })
+    }
+
+    fn relayout(&mut self, cx: &mut Context<Self>) {
+        let cells = self.with_inputs(cx, cells);
+        let shown: BTreeSet<IssueId> = cells.issues().cloned().collect();
+        let first = cells.first().and_then(|f| cells.card(f)).cloned();
+        self.sel.retain(&shown, first.as_ref());
+        let display = Self::display(cx);
+        self.board.update(cx, |b, cx| {
+            let d = b.delegate_mut();
+            d.cells = cells;
+            d.display = display;
+            cx.notify();
+        });
+        self.push(cx);
+    }
+
+    /// Hands the selection to the delegate, which draws it.
+    fn push(&mut self, cx: &mut Context<Self>) {
+        let (sel, keyboard) = (self.sel.clone(), self.keyboard);
+        self.board.update(cx, |b, cx| {
+            let d = b.delegate_mut();
+            d.sel = sel;
+            d.keyboard = keyboard;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// What the board shows now.
+    pub fn cells<'a>(&self, cx: &'a App) -> &'a Cells {
+        self.board.read(cx).delegate().cells()
+    }
+
+    pub fn focused(&self) -> Option<&IssueId> {
+        self.sel.focused.as_ref()
+    }
+
+    pub fn targets(&self) -> Vec<IssueId> {
+        self.sel.targets()
+    }
+
+    fn on_board(&mut self, event: &BoardEvent<Card>, cx: &mut Context<Self>) {
+        match event {
+            BoardEvent::Drop { cards, lane, column, slot } => {
+                let drop = Cards::as_drop(cards, *lane, *column, *slot);
+                self.drop(&drop, false, cx);
+            }
+            BoardEvent::Click { card, lane, column, modifiers, .. } => {
+                let issue = card.issue.clone();
+                self.keyboard = false;
+                if modifiers.shift {
+                    let items: Vec<IssueId> = self.cells(cx).cell(*lane, *column).iter().map(|c| c.issue.clone()).collect();
+                    self.sel.range(issue, &items);
+                } else if metor_gpui::primary_modifier(modifiers) {
+                    self.sel.toggle(issue);
+                } else {
+                    self.sel.focus(issue.clone());
+                    cx.emit(PageEvent::Peek(issue));
+                }
+                self.push(cx);
+            }
+            BoardEvent::ContextMenu { card, position, .. } => {
+                if !self.sel.marked.contains(&card.issue) {
+                    self.sel.marked.clear();
+                }
+                self.sel.focused = Some(card.issue.clone());
+                self.overlay = Some(Overlay::Menu(*position));
+                self.push(cx);
+            }
+        }
+    }
+
+    /// Writes a drop (§8.2). `fields_only` leaves positions alone, for moves between columns
+    /// by key, which land by their position.
+    pub fn drop(&mut self, drop: &Drop, fields_only: bool, cx: &mut Context<Self>) {
+        let mut moves = self.with_inputs(cx, |i| {
+            let cells = self.cells(cx);
+            if crate::board::can_drop(cells, drop) { place(i, cells, drop) } else { Vec::new() }
+        });
+        if fields_only {
+            for (_, p) in &mut moves {
+                p.position = None;
+            }
+            moves.retain(|(_, p)| *p != Default::default());
+        }
+        if moves.is_empty() {
+            return;
+        }
+        self.workspace.update(cx, |w, cx| w.move_cards(moves, cx));
+        self.reveal_focus(cx);
+    }
+
+    /// Scrolls the focused card into view, wherever it now shows.
+    fn reveal_focus(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.sel.focused.as_ref().and_then(|f| self.cells(cx).find(f)) else {
+            return;
+        };
+        self.board.update(cx, |b, cx| b.reveal(at.lane, at.column, at.ix, cx));
+    }
+
+    fn focus_at(&self, cx: &App) -> Option<Focus> {
+        let cells = self.cells(cx);
+        self.sel.focused.as_ref().and_then(|f| cells.find(f)).or_else(|| cells.first())
+    }
+
+    fn step(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.focus_at(cx) else {
+            return false;
+        };
+        let cells = self.cells(cx);
+        let Some(to) = cells.step(at, dir) else {
+            return true;
+        };
+        let Some(issue) = cells.card(to).cloned() else {
+            return true;
+        };
+        self.sel.focus(issue);
+        self.keyboard = true;
+        self.board.update(cx, |b, cx| b.reveal(to.lane, to.column, to.ix, cx));
+        self.push(cx);
+        true
+    }
+
+    /// Moves the focused card by key (gap-fill 7): past its neighbour, or to the next column.
+    fn shift(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
+        let (Some(issue), Some(at)) = (self.sel.focused.clone(), self.focus_at(cx)) else {
+            return false;
+        };
+        let cells = self.cells(cx);
+        let drop = match dir {
+            Direction::Up if at.ix > 0 => Drop { cards: vec![issue], lane: at.lane, column: at.column, slot: at.ix - 1 },
+            Direction::Down if at.ix + 1 < cells.cell(at.lane, at.column).len() => {
+                Drop { cards: vec![issue], lane: at.lane, column: at.column, slot: at.ix + 1 }
+            }
+            Direction::Left if at.column > 0 => Drop { cards: vec![issue], lane: at.lane, column: at.column - 1, slot: 0 },
+            Direction::Right if at.column + 1 < cells.columns.len() => {
+                Drop { cards: vec![issue], lane: at.lane, column: at.column + 1, slot: 0 }
+            }
+            _ => return true,
+        };
+        self.keyboard = true;
+        self.drop(&drop, matches!(dir, Direction::Left | Direction::Right), cx);
+        true
+    }
+
+    /// Handles a key the root passed on. Returns whether it was the board's.
+    pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        keys::action(keys::Scope::Board, &event.keystroke).is_some_and(|a| self.act(a, window, cx))
+    }
+
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::Next => self.step(Direction::Down, cx),
+            Action::Previous => self.step(Direction::Up, cx),
+            Action::Left => self.step(Direction::Left, cx),
+            Action::Right => self.step(Direction::Right, cx),
+            Action::MoveUp => self.shift(Direction::Up, cx),
+            Action::MoveDown => self.shift(Direction::Down, cx),
+            Action::MoveLeft => self.shift(Direction::Left, cx),
+            Action::MoveRight => self.shift(Direction::Right, cx),
+            Action::Mark => {
+                let Some(f) = self.sel.focused.clone() else {
+                    return false;
+                };
+                self.sel.toggle(f);
+                self.push(cx);
+                true
+            }
+            Action::MarkRange => {
+                let (Some(f), Some(at)) = (self.sel.focused.clone(), self.focus_at(cx)) else {
+                    return false;
+                };
+                let items: Vec<IssueId> = self.cells(cx).cell(at.lane, at.column).iter().map(|c| c.issue.clone()).collect();
+                self.sel.range(f, &items);
+                self.push(cx);
+                true
+            }
+            Action::MarkAll => {
+                self.sel.marked = self.cells(cx).issues().cloned().collect();
+                self.push(cx);
+                true
+            }
+            Action::ClearMarks => {
+                if self.sel.marked.is_empty() {
+                    return false;
+                }
+                self.sel.marked.clear();
+                self.push(cx);
+                true
+            }
+            Action::FocusQuery => {
+                self.bar.focus_handle(cx).focus(window, cx);
+                true
+            }
+            Action::Edit(field) => {
+                self.open(field, None, window, cx);
+                true
+            }
+            Action::Peek => {
+                let Some(f) = self.sel.focused.clone().filter(|f| !self.cells(cx).drafts.contains(f)) else {
+                    return false;
+                };
+                cx.emit(PageEvent::Peek(f));
+                true
+            }
+            Action::Open => {
+                let Some(route) = self.sel.focused.as_ref().and_then(|f| self.route_of(f, cx)) else {
+                    return false;
+                };
+                navigate(route, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn route_of(&self, issue: &IssueId, cx: &App) -> Option<Route> {
+        issue_route(&self.slug, &self.workspace.read(cx).replica, issue)
+    }
+
+    /// Opens the picker for `field` over the marked cards, else the focused one.
+    pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.targets();
+        if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, at, Self::close, window, cx) {
+            self.overlay = Some(Overlay::Picker(o));
+            cx.notify();
+        }
+    }
+
+    fn close(&mut self, id: EntityId, _window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.overlay, Some(Overlay::Picker(o)) if o.id() == id) {
+            self.overlay = None;
+            cx.notify();
+        }
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.home.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens the board's display options (§11).
+    pub fn open_display(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut shown: Option<Display> = None;
+        let live: menu::Live = Box::new(move |cx| {
+            let display = Self::display(cx);
+            if shown.as_ref() == Some(&display) {
+                return None;
+            }
+            let choices = display_items(&display);
+            shown = Some(display);
+            Some(choices)
+        });
+        let on_pick = |b: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Toggled(id, _) = pick else {
+                return;
+            };
+            Settings::update(cx, |s| change_display(s.displays.entry(VIEW_KEY.into()).or_insert_with(Display::board), &id));
+            b.relayout(cx);
+        };
+        let menu = menu::open_live(live, menu::Spec { kind: Kind::Several, placeholder: "Display options…", at }, on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));
+        cx.notify();
+    }
+
+    /// The right-click menu (§10.2): the list's, plus moving to the cell's top or bottom.
+    fn menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(issue) = self.sel.focused.clone() else {
+            return div().into_any_element();
+        };
+        let w = self.workspace.read(cx);
+        let path = issue_path(&w.replica, &issue);
+        let github = path.as_ref().map(|p| format!("https://github.com/{}/{}/issues/{}", p.owner, p.repo, p.number));
+        let link = self.route_of(&issue, cx).map(|r| format!("{}{r}", platform::origin()));
+        let key = path.as_ref().map(|p| format!("{}#{}", p.repo, p.number));
+        type MenuAction = Box<dyn Fn(&mut BoardView, &mut Window, &mut Context<BoardView>)>;
+        let item = |ix: usize, label: &'static str, cx: &mut Context<Self>, f: MenuAction| {
+            menu_item(ix, label, false, cx).on_click(cx.listener(move |b, _, window, cx| f(b, window, cx)))
+        };
+        let field = |f: Field| -> MenuAction { Box::new(move |b, window, cx| b.open(f, Some(at), window, cx)) };
+        let to_end = |top: bool| -> MenuAction {
+            Box::new(move |b, window, cx| {
+                if let Some(at) = b.focus_at(cx) {
+                    let targets = b.targets();
+                    let n = b.cells(cx).cell(at.lane, at.column).iter().filter(|c| !targets.contains(&c.issue)).count();
+                    let drop = Drop { cards: targets, lane: at.lane, column: at.column, slot: if top { 0 } else { n } };
+                    b.drop(&drop, false, cx);
+                }
+                b.close_menu(window, cx);
+            })
+        };
+        let card = menu_card(cx)
+            .id("card-menu")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|b, _, window, cx| b.close_menu(window, cx)))
+            .child(item(0, "Status…", cx, field(Field::Status)))
+            .child(item(1, "Priority…", cx, field(Field::Priority)))
+            .child(item(2, "Assignees…", cx, field(Field::Assignees)))
+            .child(item(3, "Labels…", cx, field(Field::Labels)))
+            .child(item(4, "Estimate…", cx, field(Field::Estimate)))
+            .child(item(5, "Cycle…", cx, field(Field::Cycle)))
+            .child(item(6, "Target date…", cx, field(Field::Target)))
+            .child(menu_separator(cx))
+            .child(item(7, "Move to top", cx, to_end(true)))
+            .child(item(8, "Move to bottom", cx, to_end(false)))
+            .child(menu_separator(cx))
+            .child(item(
+                9,
+                "Open on GitHub",
+                cx,
+                Box::new(move |b, window, cx| {
+                    if let Some(url) = &github {
+                        platform::open_tab(url);
+                    }
+                    b.close_menu(window, cx);
+                }),
+            ))
+            .child(item(
+                10,
+                "Copy link",
+                cx,
+                Box::new(move |b, window, cx| {
+                    if let Some(link) = &link {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                    }
+                    b.close_menu(window, cx);
+                }),
+            ))
+            .child(item(
+                11,
+                "Copy ID",
+                cx,
+                Box::new(move |b, window, cx| {
+                    if let Some(key) = &key {
+                        cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+                    }
+                    b.close_menu(window, cx);
+                }),
+            ));
+        floating("card-menu", Some(at), Anchor::TopLeft, card, cx)
+    }
+}
+
+/// The board's display options (§11).
+fn display_items(d: &Display) -> Vec<Choice> {
+    let mut items: Vec<Choice> = Lanes::ALL
+        .iter()
+        .map(|l| Choice::new(format!("lanes:{l:?}"), l.label()).section("Swimlanes").checked(d.lanes == *l))
+        .collect();
+    items.extend(Order::ALL.iter().map(|o| {
+        let choice = Choice::new(format!("order:{o:?}"), o.label()).section("Ordering").checked(d.order == *o);
+        if *o == Order::Manual && d.order != Order::Manual {
+            choice.hint("Drag to reorder needs Manual order")
+        } else {
+            choice
+        }
+    }));
+    items.extend(Completed::ALL.iter().map(|c| {
+        Choice::new(format!("completed:{c:?}"), c.label()).section("Completed issues").checked(d.completed == *c)
+    }));
+    items.push(Choice::new("nested", "Show sub-issues nested").section("Options").checked(d.nested));
+    items.extend(
+        Prop::ALL
+            .iter()
+            .map(|p| Choice::new(format!("prop:{p:?}"), p.label()).section("Properties").checked(d.shows(*p))),
+    );
+    items
+}
+
+impl Focusable for BoardView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.bar.focus_handle(cx)
+    }
+}
+
+impl Render for BoardView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        let loading = self.workspace.read(cx).status == Status::Loading;
+        let note = self.bar.read(cx).note(cx);
+        let marked = self.sel.marked.len();
+        let overlay = match &self.overlay {
+            Some(Overlay::Picker(o)) => Some(o.render(window)),
+            Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
+            None => None,
+        };
+        let body = if loading {
+            crate::views::message("Loading…", cx)
+        } else {
+            div().flex_1().min_h_0().px(px(16.0)).pt(px(12.0)).child(self.board.clone()).into_any_element()
+        };
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.bg_primary)
+            .child(self.bar.clone())
+            .when_some(note, |page, (text, color)| {
+                page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))
+            })
+            .when(marked > 0, |page| {
+                page.child(
+                    div()
+                        .mx(px(16.0))
+                        .mt(px(6.0))
+                        .text_size(px(SMALL))
+                        .text_color(theme.text_secondary)
+                        .child(format!("{marked} selected")),
+                )
+            })
+            .child(body)
+            .children(overlay)
+    }
 }

@@ -29,6 +29,7 @@ use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::Values;
 use crate::views::issue::{IssueEvent, IssueView, Mode};
 use crate::views::PageEvent;
+use crate::views::board::BoardView;
 use crate::views::list::{IssueList, find_issue, scope_of};
 use crate::workspace::WorkspaceState;
 
@@ -106,6 +107,9 @@ pub struct Root {
     workspace: Option<Entity<WorkspaceState>>,
     /// The issue list, while the route shows one.
     list: Option<Entity<IssueList>>,
+    /// The board, kept while the workspace is, so Back returns to its focus and scroll
+    /// (plan 08 gap-fill 1).
+    board: Option<Entity<BoardView>>,
     /// The issue over the list, while peeked.
     peek: Option<Entity<IssueView>>,
     /// The issue page, while the route is one.
@@ -150,6 +154,7 @@ impl Root {
             route: Route::Home,
             workspace: None,
             list: None,
+            board: None,
             peek: None,
             issue: None,
             create: None,
@@ -190,6 +195,15 @@ impl Root {
     /// The issue list, while one is shown.
     pub fn list(&self) -> Option<&Entity<IssueList>> {
         self.list.as_ref()
+    }
+
+    pub fn board(&self) -> Option<&Entity<BoardView>> {
+        self.board.as_ref()
+    }
+
+    /// The board, while the route shows it.
+    fn shown_board(&self) -> Option<&Entity<BoardView>> {
+        self.board.as_ref().filter(|_| matches!(self.route, Route::Board { .. }))
     }
 
     /// The peeked issue's view, while one is open.
@@ -235,6 +249,7 @@ impl Root {
         if !session.is_signed_in() {
             self.workspace = None;
             self.list = None;
+            self.board = None;
             self.me_task = None;
             self.switcher = None;
         } else if session.me.is_none() && self.me_task.is_none() {
@@ -346,12 +361,14 @@ impl Root {
         let Some((id, _)) = current else {
             self.workspace = None;
             self.list = None;
+            self.board = None;
             self.peek = None;
             self.issue = None;
             return;
         };
         if self.workspace.as_ref().is_some_and(|w| w.read(cx).id == id) {
             self.sync_list(cx);
+            self.sync_board(cx);
             self.sync_issue(cx);
             return;
         }
@@ -366,9 +383,11 @@ impl Root {
         .detach();
         self.workspace = Some(workspace);
         self.list = None;
+        self.board = None;
         self.peek = None;
         self.issue = None;
         self.sync_list(cx);
+        self.sync_board(cx);
         self.sync_issue(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
     }
@@ -516,6 +535,28 @@ impl Root {
         self.list = Some(list);
     }
 
+    /// Keeps the board in step with the route: made the first time the route shows it, then
+    /// kept for the workspace's session and told of a new query.
+    fn sync_board(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Board { ws, q }) = (self.workspace.clone(), &self.route) else {
+            return;
+        };
+        if let Some(board) = &self.board
+            && board.read(cx).slug() == ws
+        {
+            let q = q.clone();
+            board.update(cx, |b, cx| b.set_query(&q, cx));
+            return;
+        }
+        let (slug, q, home) = (ws.clone(), q.clone(), self.focus.clone());
+        let board = cx.new(|cx| BoardView::new(workspace, slug, &q, home, cx));
+        cx.subscribe(&board, |root, _, event: &PageEvent, cx| match event {
+            PageEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
+        })
+        .detach();
+        self.board = Some(board);
+    }
+
     /// Opens the workspace switcher at `at`, as metor-panel's right-click menus.
     pub fn open_switcher(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let session = Session::get(cx);
@@ -597,15 +638,21 @@ impl Root {
         {
             cx.stop_propagation();
             self.follow_list(cx);
+        } else if let Some(board) = self.board.clone().filter(|_| matches!(self.route, Route::Board { .. }))
+            && board.update(cx, |b, cx| b.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            self.follow_list(cx);
         }
     }
 
-    /// Moves the peek to the list's focused issue, so J and K page through the peek (§6).
+    /// Moves the peek to the page's focused issue, so J and K page through the peek (§6).
     fn follow_list(&mut self, cx: &mut Context<Self>) {
-        let Some(list) = &self.list else {
-            return;
+        let focused = match (&self.list, &self.board) {
+            (Some(list), _) => list.read(cx).focused().cloned(),
+            (None, Some(board)) if matches!(self.route, Route::Board { .. }) => board.read(cx).focused().cloned(),
+            _ => return,
         };
-        let focused = list.read(cx).focused().cloned();
         if let (Some(peek), Some(focused)) = (&self.peek, focused)
             && peek.read(cx).issue() != &focused
         {
@@ -617,7 +664,8 @@ impl Root {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_target = self.peek.is_some()
             || self.issue.is_some()
-            || self.list.as_ref().is_some_and(|l| !l.read(cx).targets().is_empty());
+            || self.list.as_ref().is_some_and(|l| !l.read(cx).targets().is_empty())
+            || self.shown_board().is_some_and(|b| !b.read(cx).targets().is_empty());
         let root = cx.weak_entity();
         let run: palette::Run = Arc::new(move |command, window, cx| {
             root.update(cx, |root, cx| root.run(command, window, cx)).ok();
@@ -659,6 +707,8 @@ impl Root {
                     view.update(cx, |v, cx| v.act(action, window, cx));
                 } else if let Some(list) = self.list.clone() {
                     list.update(cx, |l, cx| l.act(action, window, cx));
+                } else if let Some(board) = self.shown_board().cloned() {
+                    board.update(cx, |b, cx| b.act(action, window, cx));
                 }
             }
             Command::EditDescription => {
@@ -780,6 +830,7 @@ impl Root {
         }
         let body = match &self.route {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
+            Route::Board { .. } => self.board.clone().map(IntoElement::into_any_element),
             Route::Account | Route::Setup | Route::WorkspaceSettings { .. } => {
                 self.form_page.as_ref().map(FormPage::element)
             }
