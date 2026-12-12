@@ -68,7 +68,7 @@ pub fn priority_icon(priority: Option<Priority>, theme: &Theme) -> Div {
             .size(size)
             .rounded(px(3.0))
             .bg(gpui::rgb(0xdb6d28))
-            .text_size(px(10.0))
+            .text_size(px(SMALL))
             .text_color(gpui::black())
             .child("!");
     }
@@ -198,7 +198,7 @@ pub fn page_bar(title: impl IntoElement, controls: Vec<gpui::AnyElement>, cx: &A
         .px(px(16.0))
         .border_b_1()
         .border_color(theme.border_primary)
-        .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(15.0)).text_color(theme.text_primary).child(title))
+        .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(HEADING)).text_color(theme.text_primary).child(title))
         .children(controls)
 }
 
@@ -263,7 +263,7 @@ pub fn progress_pill(done: usize, total: usize, cx: &App) -> Div {
         .rounded(px(PILL_RADIUS))
         .border_1()
         .border_color(theme.border_primary)
-        .text_size(px(12.0))
+        .text_size(px(TEXT))
         .text_color(theme.text_secondary)
         .child(ring)
         .child(format!("{done}/{total}"))
@@ -282,3 +282,13 @@ pub fn elbow(cx: &App) -> Div {
         .rounded_bl(px(4.0))
         .border_color(theme.border_primary)
 }
+
+/// Body text: rows, table cells, buttons, chips, fields and menus. metor-gpui's `LABEL_SIZE`,
+/// which the root sets, so most text needs no size of its own.
+pub const TEXT: f32 = 12.0;
+/// Secondary text: hints, counts, timestamps and pills.
+pub const SMALL: f32 = 11.0;
+/// Section headings and page-bar titles.
+pub const HEADING: f32 = 14.0;
+/// An issue's title on its page or peek, and other page titles.
+pub const TITLE: f32 = 20.0;

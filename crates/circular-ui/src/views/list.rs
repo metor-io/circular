@@ -25,6 +25,7 @@ use metor_gpui::{
     StateTone, TextField, TextFieldHost, Theme, theme,
 };
 
+use crate::views::common::{SMALL, TEXT};
 use crate::app::{History, navigate, navigate_with};
 use crate::layout::{
     Display, GroupValue, Grouping, Inputs, ListStyle, Order, Prop, Row, Scope, layout, ordered_statuses,
@@ -425,7 +426,7 @@ impl IssueList {
                 cx.notify();
             }
             Action::FocusQuery => self.field_focus.focus(window, cx),
-            Action::Edit(field) => self.open(field, window, cx),
+            Action::Edit(field) => self.open(field, None, window, cx),
             Action::Peek => {
                 let Some(f) = self.focused.clone().filter(|f| !self.workspace.read(cx).pending.is_draft(f)) else {
                     return false;
@@ -448,10 +449,11 @@ impl IssueList {
         issue_route(&self.slug, &self.workspace.read(cx).replica, issue)
     }
 
-    /// Opens the picker for `field` over the targets.
-    pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the picker for `field` over the targets: at `at` when a click opened it, otherwise
+    /// centered.
+    pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.targets();
-        if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, Self::close, window, cx) {
+        if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, at, Self::close, window, cx) {
             self.overlay = Some(Overlay::Picker(o));
             cx.notify();
         }
@@ -472,7 +474,7 @@ impl IssueList {
     }
 
     /// Opens the display options (§5.3).
-    pub fn open_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_display(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         // A pick can change others (one grouping at a time), so the choices follow the display.
         let list = cx.weak_entity();
         let mut shown: Option<Display> = None;
@@ -493,7 +495,7 @@ impl IssueList {
             Settings::update(cx, |s| change_display(s.displays.entry(view).or_default(), &id));
             list.relayout(cx);
         };
-        let menu = menu::open_live(live, Kind::Several, "Display options…", on_pick, Self::close, window, cx);
+        let menu = menu::open_live(live, menu::Spec { kind: Kind::Several, placeholder: "Display options…", at }, on_pick, Self::close, window, cx);
         self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));
         cx.notify();
     }
@@ -526,7 +528,7 @@ impl IssueList {
             }))
         };
         let field = |f: Field| -> MenuAction {
-            Box::new(move |list, window, cx| list.open(f, window, cx))
+            Box::new(move |list, window, cx| list.open(f, Some(at), window, cx))
         };
         let card = menu_card(cx)
             .id("row-menu")
@@ -653,7 +655,7 @@ impl IssueList {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(TEXT))
                 .text_color(theme.text_secondary)
                 .child(
                     if *folded { Icon::ChevronRight } else { Icon::ChevronDown }
@@ -1111,10 +1113,10 @@ impl Render for IssueList {
                     .rounded(px(4.0))
                     .border_1()
                     .border_color(theme.border_primary)
-                    .text_size(px(11.0))
+                    .text_size(px(SMALL))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.selection_bg))
-                    .on_click(cx.listener(|list, _, window, cx| list.open_display(window, cx)))
+                    .on_click(cx.listener(|list, e: &gpui::ClickEvent, window, cx| list.open_display(Some(e.position()), window, cx)))
                     .child("Display"),
             );
         let note = match (&self.error, self.results.is_some() && !self.semantic) {
@@ -1148,7 +1150,7 @@ impl Render for IssueList {
         };
         let marked = self.marked.len();
         let overlay = match &self.overlay {
-            Some(Overlay::Picker(o)) => Some(o.render()),
+            Some(Overlay::Picker(o)) => Some(o.render(window)),
             Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
             None => None,
         };
@@ -1160,14 +1162,14 @@ impl Render for IssueList {
             .bg(theme.bg_primary)
             .child(field)
             .when_some(note, |page, (text, color)| {
-                page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(11.0)).text_color(color).child(text))
+                page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))
             })
             .when(marked > 0, |page| {
                 page.child(
                     div()
                         .mx(px(12.0))
                         .mt(px(6.0))
-                        .text_size(px(11.0))
+                        .text_size(px(SMALL))
                         .text_color(theme.text_secondary)
                         .child(format!(
                             "{marked} selected · S status · P priority · A assign · L labels · Esc clear"

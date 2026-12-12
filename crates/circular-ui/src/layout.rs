@@ -139,7 +139,10 @@ impl Prop {
 pub struct Display {
     pub grouping: Grouping,
     pub order: Order,
-    /// Sub-issues sit under their parent rather than in their own group (gap-fill 8).
+    /// Sub-issues sit under their parent rather than in their own group (gap-fill 8). Stored
+    /// under a new key since nesting became the default, so a display saved flat before then
+    /// nests.
+    #[serde(rename = "nest")]
     pub nested: bool,
     /// The Active view also shows done and canceled issues, grouped last.
     pub show_closed: bool,

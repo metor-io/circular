@@ -474,12 +474,61 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
             ui.cx.executor().advance_clock(Duration::from_millis(50));
         }
 
+        // The sub-issue composer: a click on its status opens the menu there, and a pick sets it.
+        let peek = w.read_with(&ui.cx, |root, _| root.peek().unwrap().clone()).unwrap();
+        w.update(&mut ui.cx, |_, window, cx| peek.update(cx, |v, cx| v.add_sub_issue(window, cx))).unwrap();
+        let composer = peek.read_with(&ui.cx, |v, _| v.composer().unwrap().clone());
+        let before = composer.read_with(&ui.cx, |m, _| m.values().status.clone());
+        let at = gpui::point(gpui::px(300.0), gpui::px(300.0));
+        w.update(&mut ui.cx, |_, window, cx| {
+            composer.update(cx, |m, cx| m.open(circular_ui::views::fields::Field::Status, Some(at), window, cx))
+        })
+        .unwrap();
+        ui.cx.run_until_parked();
+        ui.keys(w, "down enter");
+        ui.wait("the composer's status", |cx| composer.read_with(cx, |m, _| m.values().status.clone()) != before);
+        ui.keys(w, "escape");
+        ui.wait("the composer to close", |cx| peek.read_with(cx, |v, _| v.composer().is_none()));
+
         // Esc closes the peek; C opens the create modal, and ⌘Enter creates.
         ui.keys(w, "escape");
         assert_eq!(ui.peek(w), None);
         ui.keys(w, "c");
         assert!(w.read_with(&ui.cx, |root, _| root.create_modal().is_some()).unwrap());
         ui.cx.simulate_input(w.into(), "Third");
+
+        // A click on the draft's status opens its menu there, and a pick changes the draft; so
+        // does a date from the date picker.
+        let modal = w.read_with(&ui.cx, |root, _| root.create_modal().unwrap().clone()).unwrap();
+        let status = |ui: &mut Ui| modal.read_with(&ui.cx, |m, _| m.values().status.clone());
+        let before = status(ui);
+        let at = gpui::point(gpui::px(200.0), gpui::px(200.0));
+        w.update(&mut ui.cx, |_, window, cx| {
+            modal.update(cx, |m, cx| m.open(circular_ui::views::fields::Field::Status, Some(at), window, cx))
+        })
+        .unwrap();
+        ui.cx.run_until_parked();
+        ui.keys(w, "down enter");
+        ui.wait("the picked status", |cx| modal.read_with(cx, |m, _| m.values().status.clone()) != before);
+        w.update(&mut ui.cx, |_, window, cx| {
+            modal.update(cx, |m, cx| m.open(circular_ui::views::fields::Field::Target, Some(at), window, cx))
+        })
+        .unwrap();
+        ui.cx.run_until_parked();
+        ui.keys(w, "enter");
+        ui.wait("the picked date", |cx| modal.read_with(cx, |m, _| m.values().target.is_some()));
+        // The test workspace maps no target field, so clear it again before creating.
+        w.update(&mut ui.cx, |_, window, cx| {
+            modal.update(cx, |m, cx| m.open(circular_ui::views::fields::Field::Target, Some(at), window, cx))
+        })
+        .unwrap();
+        ui.cx.run_until_parked();
+        ui.keys(w, "delete");
+        ui.wait("the cleared date", |cx| modal.read_with(cx, |m, _| m.values().target.is_none()));
+        ui.wait("the menus to close", |cx| {
+            !w.read_with(cx, |root, cx| root.create_modal().unwrap().read(cx).has_overlay()).unwrap()
+        });
+
         ui.primary(w, "enter");
         ui.toast("Created");
         ui.wait("the modal to close", |cx| {

@@ -6,6 +6,7 @@ use circular_types::auth::ClientKind;
 use gpui::{App, Context, IntoElement, Render, SharedString, Task, Window, div, prelude::*, px};
 use metor_gpui::{ThemeRegistry, theme};
 
+use crate::views::common::TEXT;
 use crate::platform;
 use crate::session::Session;
 use crate::settings::Settings;
@@ -153,7 +154,7 @@ impl Render for AccountPage {
             .p(px(24.0))
             .flex()
             .flex_col()
-            .text_size(px(12.0))
+            .text_size(px(TEXT))
             .child(heading("Appearance", cx))
             .child(row("Theme", themes, cx))
             .child(row("Motion", motion, cx))

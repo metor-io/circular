@@ -7,6 +7,7 @@ use gpui::{
 };
 use metor_gpui::{CONTROL_HEIGHT, Switch, TextField, TextFieldHost, theme};
 
+use crate::views::common::TEXT;
 use crate::views::common;
 
 /// A page's text fields. One has the keys at a time: the one last clicked.
@@ -84,7 +85,7 @@ impl Form {
             .child(if active {
                 field.input_element(&self.focus, cx.entity().downgrade()).into_any_element()
             } else {
-                field.element().into_any_element()
+                field.static_element().into_any_element()
             })
     }
 }
@@ -94,7 +95,7 @@ pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .mt(px(18.0))
         .mb(px(8.0))
-        .text_size(px(13.0))
+        .text_size(px(TEXT))
         .text_color(theme(cx).text_primary)
         .child(text.into())
 }
@@ -104,7 +105,7 @@ pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .mb(px(8.0))
         .max_w(px(640.0))
-        .text_size(px(12.0))
+        .text_size(px(TEXT))
         .text_color(theme(cx).text_tertiary)
         .child(text.into())
 }

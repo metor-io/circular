@@ -14,7 +14,7 @@ use circular_types::{
     BodyEdit, IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, IntoElement,
+    AnyElement, ClickEvent, ClipboardItem, Context, Entity, EntityId, Pixels, Point, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
@@ -22,6 +22,7 @@ use metor_gpui::{
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
+use crate::views::common::{HEADING, SMALL, TEXT, TITLE};
 use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
@@ -172,6 +173,11 @@ impl IssueView {
         self.editing.is_some()
     }
 
+    /// The sub-issue composer, while open.
+    pub fn composer(&self) -> Option<&Entity<CreateModal>> {
+        self.composer.as_ref()
+    }
+
     /// Reads the history again when the issue changed, by anyone.
     fn workspace_changed(&mut self, cx: &mut Context<Self>) {
         let version = self
@@ -210,15 +216,16 @@ impl IssueView {
         match action {
             Action::EditDescription => self.edit_body(window, cx),
             Action::Close if self.mode == Mode::Peek => cx.emit(IssueEvent::Close),
-            Action::Edit(field) => self.open(field, window, cx),
+            Action::Edit(field) => self.open(field, None, window, cx),
             _ => return false,
         }
         true
     }
 
-    pub fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the picker for `field`: at `at` when a click opened it, otherwise centered.
+    pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
-        if let Some(o) = open_for_issues(field, &workspace, vec![self.issue.clone()], Self::close, window, cx) {
+        if let Some(o) = open_for_issues(field, &workspace, vec![self.issue.clone()], at, Self::close, window, cx) {
             self.overlay = Some(o);
             cx.notify();
         }
@@ -253,7 +260,7 @@ impl IssueView {
         let Some(v) = w.pending.view(&w.replica, &self.issue) else {
             return;
         };
-        let mut field = TextField::new("Title", cx);
+        let mut field = TextField::new("Title", cx).font_size(px(TITLE));
         fill(&mut field, &v.issue.title);
         self.start(Editing::Title(field), window, cx);
     }
@@ -276,7 +283,7 @@ impl IssueView {
     }
 
     /// Opens the sub-issue composer, in the parent's repo.
-    fn add_sub_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_sub_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer.is_some() {
             return;
         }
@@ -387,7 +394,7 @@ impl IssueView {
     }
 
     /// Opens a picker of issues to add as blocking this one.
-    fn add_blocker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_blocker(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let w = self.workspace.read(cx);
         let Some(view) = w.pending.view(&w.replica, &self.issue) else {
             return;
@@ -421,7 +428,7 @@ impl IssueView {
                     cx,
                 );
         };
-        let menu = menu::open(items, Kind::One, "Blocked by…", on_pick, Self::close, window, cx);
+        let menu = menu::open(items, menu::Spec { kind: Kind::One, placeholder: "Blocked by…", at }, on_pick, Self::close, window, cx);
         self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
@@ -484,7 +491,7 @@ impl IssueView {
             .px(px(16.0))
             .border_b_1()
             .border_color(theme.border_primary)
-            .child(place.flex_1().min_w_0().text_size(px(13.0)))
+            .child(place.flex_1().min_w_0().text_size(px(TEXT)))
             .child(
                 div()
                     .id("open-github")
@@ -494,7 +501,7 @@ impl IssueView {
                     .flex()
                     .items_center()
                     .rounded(px(4.0))
-                    .text_size(px(11.0))
+                    .text_size(px(SMALL))
                     .text_color(theme.text_secondary)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.selection_bg).text_color(theme.text_primary))
@@ -573,7 +580,7 @@ impl IssueView {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.selection_bg))
                 .tooltip(move |_, cx| TooltipText::build(field.label().into(), cx))
-                .on_click(cx.listener(move |view, _, window, cx| view.open(field, window, cx)))
+                .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| view.open(field, Some(e.position()), window, cx)))
                 .child(lead)
                 .child(
                     div()
@@ -625,7 +632,7 @@ impl IssueView {
         div()
             .flex()
             .flex_col()
-            .text_size(px(12.0))
+            .text_size(px(TEXT))
             .child(properties)
             .child(labels)
             .into_any_element()
@@ -674,7 +681,7 @@ impl IssueView {
                         .on_key_down(cx.listener(Self::on_edit_key))
                         .child(editor.field.input_element(&self.edit_focus, cx.entity().downgrade())),
                 )
-                .child(div().text_size(px(11.0)).text_color(theme.text_tertiary).child(hint))
+                .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(hint))
                 .into_any_element();
         }
         let body: AnyElement = match prose {
@@ -682,7 +689,7 @@ impl IssueView {
             Some(p) if p.trim().is_empty() => div()
                 .id("empty-description")
                 .text_color(theme.text_tertiary)
-                .text_size(px(14.0))
+                .text_size(px(HEADING))
                 .cursor_pointer()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
                 .child("Add description…")
@@ -698,7 +705,7 @@ impl IssueView {
                 col.child(
                     div()
                         .id("edit-description")
-                        .text_size(px(11.0))
+                        .text_size(px(SMALL))
                         .text_color(theme.text_tertiary)
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.text_primary))
@@ -713,7 +720,7 @@ impl IssueView {
         div()
             .mt(px(8.0))
             .mb(px(4.0))
-            .text_size(px(12.0))
+            .text_size(px(TEXT))
             .text_color(theme.text_secondary)
             .child(title.to_string())
     }
@@ -800,13 +807,13 @@ impl IssueView {
                 ..Default::default()
             };
             if ix == 0 {
-                col = col.child(div().text_size(px(11.0)).text_color(theme.text_tertiary).child("Blocked by"));
+                col = col.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Blocked by"));
             }
             col = col.child(self.issue_line(100 + ix, b, Some(remove), cx));
         }
         for (n, b) in blocking.iter().enumerate() {
             if n == 0 {
-                col = col.child(div().text_size(px(11.0)).text_color(theme.text_tertiary).child("Blocking"));
+                col = col.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Blocking"));
             }
             col = col.child(self.issue_line(200 + n, b, None, cx));
         }
@@ -850,7 +857,7 @@ impl IssueView {
         }
         col = col.child(
             add_button("add-blocker", "Add blocked by", &theme)
-                .on_click(cx.listener(|view, _, window, cx| view.add_blocker(window, cx))),
+                .on_click(cx.listener(|view, e: &ClickEvent, window, cx| view.add_blocker(Some(e.position()), window, cx))),
         );
         col.into_any_element()
     }
@@ -902,10 +909,10 @@ impl IssueView {
         let theme = theme(cx);
         let replica = &self.workspace.read(cx).replica;
         let mut col = div().flex().flex_col().gap(px(6.0)).child(
-            div().mt(px(8.0)).mb(px(4.0)).text_size(px(14.0)).text_color(theme.text_primary).child("Activity"),
+            div().mt(px(8.0)).mb(px(4.0)).text_size(px(HEADING)).text_color(theme.text_primary).child("Activity"),
         );
         if let Some(e) = &self.history_error {
-            col = col.child(div().text_size(px(12.0)).text_color(theme.state_color(StateTone::Failure)).child(format!("Couldn't read the history: {e}")));
+            col = col.child(div().text_size(px(TEXT)).text_color(theme.state_color(StateTone::Failure)).child(format!("Couldn't read the history: {e}")));
         }
         for e in self.history.iter().filter(|e| e.field != "position") {
             let actor = e.actor.as_ref().and_then(|u| replica.users.get(u));
@@ -924,7 +931,7 @@ impl IssueView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT))
                     .child(avatar)
                     .child(div().text_color(theme.text_primary).child(who))
                     .child(div().flex_1().min_w_0().text_color(theme.text_secondary).child(what))
@@ -937,7 +944,7 @@ impl IssueView {
             );
         }
         if self.history.is_empty() && self.history_error.is_none() {
-            col = col.child(div().text_size(px(12.0)).text_color(theme.text_tertiary).child("No changes yet."));
+            col = col.child(div().text_size(px(TEXT)).text_color(theme.text_tertiary).child("No changes yet."));
         }
         col.into_any_element()
     }
@@ -990,7 +997,7 @@ impl TextFieldHost for IssueView {
 }
 
 impl Render for IssueView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
         let Some(view) = w.pending.view(&w.replica, &self.issue) else {
@@ -1021,14 +1028,14 @@ impl Render for IssueView {
                 .rounded(px(CONTROL_RADIUS))
                 .border_1()
                 .border_color(theme.control_active)
-                .text_size(px(22.0))
+                .text_size(px(TITLE))
                 .track_focus(&self.edit_focus)
                 .on_key_down(cx.listener(Self::on_edit_key))
                 .child(field.input_element(&self.edit_focus, cx.entity().downgrade()))
                 .into_any_element(),
             _ => div()
                 .id("title")
-                .text_size(px(22.0))
+                .text_size(px(TITLE))
                 .text_color(theme.text_primary)
                 .cursor_text()
                 .on_click(cx.listener(|view, _, window, cx| view.edit_title(window, cx)))
@@ -1050,12 +1057,12 @@ impl Render for IssueView {
             .gap(px(12.0))
             .child(title)
             .when(closed, |col| {
-                col.child(div().text_size(px(12.0)).text_color(theme.text_tertiary).child("Closed"))
+                col.child(div().text_size(px(TEXT)).text_color(theme.text_tertiary).child("Closed"))
             })
             .when(invalid_meta, |col| {
                 col.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT))
                         .text_color(theme.state_color(StateTone::Queued))
                         .child("This issue's Circular metadata block doesn't parse. Fix it on GitHub, or edit a relation here to replace it."),
                 )
@@ -1088,7 +1095,7 @@ impl Render for IssueView {
                 .p(px(12.0))
                 .child(self.render_properties(&values, cx))
         });
-        let overlay = self.overlay.as_ref().map(Overlay::render);
+        let overlay = self.overlay.as_ref().map(|o| o.render(window));
         div()
             .relative()
             .size_full()
@@ -1131,7 +1138,7 @@ fn heading(text: &'static str, theme: &Theme) -> gpui::Div {
         .flex()
         .items_end()
         .pb(px(4.0))
-        .text_size(px(11.0))
+        .text_size(px(SMALL))
         .text_color(theme.text_tertiary)
         .child(text)
 }
@@ -1148,7 +1155,7 @@ fn add_button(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Sta
         .gap(px(6.0))
         .h(px(28.0))
         .px(px(4.0))
-        .text_size(px(12.0))
+        .text_size(px(TEXT))
         .text_color(theme.text_tertiary)
         .cursor_pointer()
         .hover(move |s| s.text_color(hover))

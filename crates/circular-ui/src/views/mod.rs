@@ -59,7 +59,7 @@ pub fn sign_in(notice: Option<String>, return_to: String, cx: &App) -> AnyElemen
     centered(cx)
         .child(
             div()
-                .text_size(px(20.0))
+                .text_size(px(common::TITLE))
                 .text_color(theme.text_primary)
                 .child("Circular"),
         )
@@ -260,7 +260,7 @@ pub fn shortcuts(cx: &mut gpui::Context<crate::app::Root>) -> AnyElement {
             .children(rows)
     });
     metor_gpui::Modal::new("Keyboard shortcuts")
-        .child(div().flex().flex_row().gap(px(24.0)).text_size(px(12.0)).children(columns))
+        .child(div().flex().flex_row().gap(px(24.0)).text_size(px(common::TEXT)).children(columns))
         .on_dismiss(cx.listener(|root, _, _, cx| root.close_sheet(cx)))
         .into_any_element()
 }

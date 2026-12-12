@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EntityId, FocusHandle, Focusable, Global, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, EntityId, Pixels, Point, FocusHandle, Focusable, Global, IntoElement,
     KeyDownEvent, MouseButton, MouseMoveEvent, Render, Subscription, Task, WeakEntity, Window,
     div, prelude::*, px, relative,
 };
@@ -515,8 +515,8 @@ impl Root {
         self.list = Some(list);
     }
 
-    /// Opens the workspace switcher.
-    pub fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the workspace switcher at `at`, as metor-panel's right-click menus.
+    pub fn open_switcher(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let session = Session::get(cx);
         let Some(me) = session.me.as_ref() else {
             return;
@@ -550,7 +550,7 @@ impl Root {
                 cx.notify();
             }
         };
-        let switcher = menu::open(items, Kind::One, "Switch workspace…", on_pick, on_close, window, cx);
+        let switcher = menu::open(items, menu::Spec { kind: Kind::One, placeholder: "Switch workspace…", at: Some(at) }, on_pick, on_close, window, cx);
         self.switcher = Some(switcher);
         cx.notify();
     }
@@ -810,7 +810,7 @@ impl Render for Root {
             .font_family(font_family(cx))
             .bg(theme.bg_primary)
             .text_color(theme.text_secondary)
-            .text_size(px(12.0));
+            .text_size(px(views::common::TEXT));
         let session = Session::get(cx);
         if !session.is_signed_in() {
             let return_to = match &self.route {

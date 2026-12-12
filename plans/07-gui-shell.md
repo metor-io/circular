@@ -802,3 +802,19 @@ The first look in a browser (2026-12-12) brought two fixes and a restyle toward 
   - A nested row starts with an elbow (`common::elbow`).
   - Progress is a pill with a ring, drawn on a canvas, and the done/total count
     (`common::progress_pill`).
+- **Third browser pass.**
+  - **Type scale.** Text takes one of four sizes from `views::common`: `TEXT`, `SMALL`,
+    `HEADING` and `TITLE`. The issue title and the draft's title edit at their shown size
+    (`TextField::font_size`).
+  - **Inactive fields.** A field that doesn't have the keys draws without a caret
+    (`static_element`).
+  - **Nesting.** Nesting is stored under a new key (`nest`), so displays saved flat before
+    nesting became the default now nest.
+  - **Group headings.** In the table, a group's heading spans every column
+    (`TableDelegate::spans`) and is tinted `bg_secondary`.
+  - **Menus open at the click.** A menu opened by a click opens there, as metor-panel's
+    right-click menus do; one opened from a key is centered. This covers property chips,
+    the properties column, Blocked by, the display options and the workspace switcher.
+    The date picker follows the same rule.
+  - **Picks change the draft directly.** A pick in the create draft applies to it within
+    the menu's update, rather than updating the draft again from inside its own update.

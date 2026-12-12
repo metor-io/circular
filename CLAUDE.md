@@ -82,6 +82,9 @@ test clock, so timers fire), and use `platform`'s in-memory history and storage 
   `CONTROL_RADIUS` (4) for controls, `PILL_RADIUS` (3) for pills and 6 for cards and popups.
   Colors come from the theme. Circles drawn as data, such as the sub-issue progress ring,
   are the exception.
+- **Text sizes come from the type scale** in `views::common`: `TEXT` (12, metor's
+  `LABEL_SIZE`, set on the root), `SMALL` (11), `HEADING` (14) and `TITLE` (20). Never a
+  literal. A `TextField` that edits larger text takes the same size with `font_size`.
 - **Wire stability:** `crates/circular-types/tests/wire.rs` pins every kind's JSON. If one
   changes unexpectedly, something broke.
 

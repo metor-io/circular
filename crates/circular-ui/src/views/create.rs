@@ -2,15 +2,15 @@
 
 use circular_types::{CreateIssue, IssueId, RepoId, StatusCategory};
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, Render, Window, anchored, deferred, div, point,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Pixels, Point, Render, Window, div, prelude::*, px,
 };
 use metor_gpui::{
     Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, DialogButton, Icon, Modal, StateTone, TextField, TextFieldHost, Toasts, TooltipText,
     primary_modifier, theme,
 };
 
+use crate::views::common::{HEADING, SMALL, TEXT};
 use crate::layout::ordered_statuses;
 use crate::settings::Settings;
 use crate::views::common::{option_color, priority_icon, status_icon};
@@ -77,7 +77,7 @@ impl CreateModal {
         focus.focus(window, cx);
         Self {
             workspace,
-            title: TextField::new("Issue title", cx),
+            title: TextField::new("Issue title", cx).font_size(px(HEADING)),
             body: TextField::new("Add a description…", cx).multiline(),
             part: Part::Title,
             focus,
@@ -104,20 +104,19 @@ impl CreateModal {
         }
     }
 
-    fn open(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the picker for `field`: at `at` when a click opened it, otherwise centered.
+    pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let choices = fields::choices(field, &self.workspace.read(cx).replica, std::slice::from_ref(&self.values));
-        let this = cx.entity().downgrade();
-        let apply = move |patch: circular_types::IssuePatch, cx: &mut App| {
-            let _ = this.update(cx, |m, cx| {
-                m.values.apply(&patch);
-                cx.notify();
-            });
+        // The pick runs while the draft is being updated, so it changes the draft directly.
+        let apply = |m: &mut Self, patch: circular_types::IssuePatch, cx: &mut Context<Self>| {
+            m.values.apply(&patch);
+            cx.notify();
         };
-        self.overlay = Some(fields::open(field, choices, apply, Self::close_overlay, window, cx));
+        self.overlay = Some(fields::open(field, choices, at, apply, Self::close_overlay, window, cx));
         cx.notify();
     }
 
-    fn open_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_repos(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let w = self.workspace.read(cx);
         let mut items: Vec<Choice> = w
             .replica
@@ -142,7 +141,7 @@ impl CreateModal {
             m.values.repo = Some(repo);
             cx.notify();
         };
-        let menu = menu::open(items, Kind::One, "Repository…", on_pick, Self::close_overlay, window, cx);
+        let menu = menu::open(items, menu::Spec { kind: Kind::One, placeholder: "Repository…", at }, on_pick, Self::close_overlay, window, cx);
         self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
@@ -229,6 +228,11 @@ impl CreateModal {
         &self.values
     }
 
+    /// Whether a picker is open over the draft.
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
     /// The properties the inline shape shows as chips whether set or not; the rest show once
     /// set, and wait behind "…" until then.
     const CHIPS: [Field; 3] = [Field::Priority, Field::Assignees, Field::Labels];
@@ -239,16 +243,16 @@ impl CreateModal {
     }
 
     /// Opens the menu of the properties behind the inline shape's "…" chip.
-    fn open_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_more(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let items = Self::more().enumerate().map(|(ix, f)| Choice::new(ix.to_string(), f.label())).collect();
-        let on_pick = |m: &mut Self, pick: Pick, window: &mut Window, cx: &mut Context<Self>| {
+        let on_pick = move |m: &mut Self, pick: Pick, window: &mut Window, cx: &mut Context<Self>| {
             if let Pick::Chose(id) = pick
                 && let Some(field) = id.parse::<usize>().ok().and_then(|ix| Self::more().nth(ix))
             {
-                m.open(field, window, cx);
+                m.open(field, at, window, cx);
             }
         };
-        let menu = menu::open(items, Kind::One, "Set a property…", on_pick, Self::close_overlay, window, cx);
+        let menu = menu::open(items, menu::Spec { kind: Kind::One, placeholder: "Set a property…", at }, on_pick, Self::close_overlay, window, cx);
         self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }
@@ -282,7 +286,7 @@ impl CreateModal {
                 .border_1()
                 .border_color(theme.border_primary)
                 .bg(theme.bg_secondary)
-                .text_size(px(12.0))
+                .text_size(px(TEXT))
                 .text_color(if set { theme.text_primary } else { theme.text_secondary })
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.selection_bg))
@@ -292,7 +296,7 @@ impl CreateModal {
         let mut chips: Vec<AnyElement> = Vec::new();
         chips.push(
             chip("composer-repo".into(), Some(Icon::Entity.svg(12.0, theme.text_tertiary).into_any_element()), repo.clone().or(Some("Repository".into())), repo.is_some())
-                .on_click(cx.listener(|m, _, window, cx| m.open_repos(window, cx)))
+                .on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open_repos(Some(e.position()), window, cx)))
                 .into_any_element(),
         );
         let mut hidden = false;
@@ -319,7 +323,7 @@ impl CreateModal {
             };
             chips.push(
                 chip(("composer-field", ix).into(), Some(lead), Some(text.unwrap_or_else(|| field.label().to_string())), set)
-                    .on_click(cx.listener(move |m, _, window, cx| m.open(field, window, cx)))
+                    .on_click(cx.listener(move |m, e: &ClickEvent, window, cx| m.open(field, Some(e.position()), window, cx)))
                     .into_any_element(),
             );
         }
@@ -327,7 +331,7 @@ impl CreateModal {
             chips.push(
                 chip("composer-more".into(), None, Some("…".into()), false)
                     .tooltip(|_, cx| TooltipText::build("More properties".into(), cx))
-                    .on_click(cx.listener(|m, _, window, cx| m.open_more(window, cx)))
+                    .on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open_more(Some(e.position()), window, cx)))
                     .into_any_element(),
             );
         }
@@ -339,7 +343,7 @@ impl CreateModal {
             let el = if this.part == part {
                 text.input_element(&this.focus, cx.entity().downgrade()).into_any_element()
             } else {
-                text.element().into_any_element()
+                text.static_element().into_any_element()
             };
             div()
                 .id(match part {
@@ -356,13 +360,13 @@ impl CreateModal {
                 }))
                 .child(el)
         };
-        let title = field(Part::Title, self, cx).text_size(px(15.0)).text_color(theme.text_primary);
-        let body = field(Part::Body, self, cx).text_size(px(13.0)).text_color(theme.text_secondary);
+        let title = field(Part::Title, self, cx).text_size(px(HEADING)).text_color(theme.text_primary);
+        let body = field(Part::Body, self, cx).text_size(px(TEXT)).text_color(theme.text_secondary);
         let status_icon = div()
             .id("composer-status")
             .cursor_pointer()
             .tooltip(|_, cx| TooltipText::build("Status".into(), cx))
-            .on_click(cx.listener(|m, _, window, cx| m.open(Field::Status, window, cx)))
+            .on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open(Field::Status, Some(e.position()), window, cx)))
             .child(status_icon(
                 status.map(|(c, _)| c),
                 status.map_or(theme.text_tertiary, |(_, c)| c),
@@ -376,7 +380,7 @@ impl CreateModal {
                 .flex()
                 .items_center()
                 .rounded(px(CONTROL_RADIUS))
-                .text_size(px(13.0))
+                .text_size(px(TEXT))
                 .text_color(theme.text_primary)
                 .cursor_pointer()
                 .when(primary, |b| b.border_1().border_color(theme.border_primary).bg(theme.bg_secondary))
@@ -409,18 +413,14 @@ impl CreateModal {
                     .child(button("composer-cancel", "Cancel", false).on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))))
                     .child(button("composer-create", "Create", true).on_click(cx.listener(|m, _, _, cx| m.create(cx)))),
             );
-        // The pickers float over the whole window, not the card: it sits inside a scrolled page.
-        let overlay = self.render_overlay().map(|o| {
-            let size = window.viewport_size();
-            deferred(anchored().position(point(px(0.0), px(0.0))).child(div().w(size.width).h(size.height).child(o)))
-                .with_priority(1)
-        });
+        // The card's pickers open where they were clicked, which places them in the window.
+        let overlay = self.render_overlay(window);
         div().relative().child(card).children(overlay).into_any_element()
     }
 
     /// The picker open over the draft, if any.
-    fn render_overlay(&self) -> Option<AnyElement> {
-        self.overlay.as_ref().map(Overlay::render)
+    fn render_overlay(&self, window: &Window) -> Option<AnyElement> {
+        self.overlay.as_ref().map(|o| o.render(window))
     }
 }
 
@@ -473,7 +473,7 @@ impl Render for CreateModal {
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(theme.border_primary)
-                .text_size(px(11.0))
+                .text_size(px(SMALL))
                 .text_color(if set { theme.text_primary } else { theme.text_tertiary })
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.selection_bg))
@@ -482,7 +482,7 @@ impl Render for CreateModal {
         let chips = Field::ALL.into_iter().zip(texts).enumerate().map(|(ix, (field, text))| {
             let set = text.is_some();
             chip(("create-field", ix), text.unwrap_or_else(|| field.label().to_string()), set)
-                .on_click(cx.listener(move |m, _, window, cx| m.open(field, window, cx)))
+                .on_click(cx.listener(move |m, e: &ClickEvent, window, cx| m.open(field, Some(e.position()), window, cx)))
         })
         .collect::<Vec<_>>();
         let field_box = |part: Part, field: &TextField, min_h: f32, this: &Self, cx: &mut Context<Self>| {
@@ -507,10 +507,10 @@ impl Render for CreateModal {
                 .child(if active {
                     field.input_element(&this.focus, cx.entity().downgrade()).into_any_element()
                 } else {
-                    field.element().into_any_element()
+                    field.static_element().into_any_element()
                 })
         };
-        let title = field_box(Part::Title, &self.title, 32.0, self, cx).text_size(px(15.0));
+        let title = field_box(Part::Title, &self.title, 32.0, self, cx).text_size(px(HEADING));
         let body = field_box(Part::Body, &self.body, 120.0, self, cx);
         let more = self.more;
         let modal = Modal::new("New issue")
@@ -525,7 +525,7 @@ impl Render for CreateModal {
                     .on_key_down(cx.listener(Self::on_key))
                     .child(
                         chip(("create-repo", 0), repo, true)
-                            .on_click(cx.listener(|m, _, window, cx| m.open_repos(window, cx))),
+                            .on_click(cx.listener(|m, e: &ClickEvent, window, cx| m.open_repos(Some(e.position()), window, cx))),
                     )
                     .child(title)
                     .child(body)
@@ -537,7 +537,7 @@ impl Render for CreateModal {
                             .flex_row()
                             .gap(px(6.0))
                             .items_center()
-                            .text_size(px(11.0))
+                            .text_size(px(SMALL))
                             .cursor_pointer()
                             .on_click(cx.listener(|m, _, _, cx| {
                                 m.more = !m.more;
@@ -557,7 +557,7 @@ impl Render for CreateModal {
                 .on_click(cx.listener(|m, _, _, cx| m.create(cx))),
             )
             .on_dismiss(cx.listener(|_, _, _, cx| cx.emit(Closed)));
-        let overlay = self.render_overlay();
+        let overlay = self.render_overlay(window);
         div().absolute().inset_0().child(modal).children(overlay).into_any_element()
     }
 }

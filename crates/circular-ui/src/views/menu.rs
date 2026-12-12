@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EntityId, Focusable, IntoElement, SharedString,
-    Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, EntityId, Focusable, IntoElement, Pixels, Point,
+    SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow};
 use metor_gpui::{DatePicker, Inspector, InspectorMode, Leading};
@@ -128,16 +128,24 @@ fn row(c: Choice, kind: Kind, on_pick: &OnPick) -> CommandRow {
     }
 }
 
+/// What a menu is: whether it takes one choice or several, what its search says while empty,
+/// and where it opens: at a click, as metor-panel's right-click menus, or centered when `None`.
+pub struct Spec<'a> {
+    pub kind: Kind,
+    pub placeholder: &'a str,
+    pub at: Option<Point<Pixels>>,
+}
+
 /// Choices that may change while their menu is open: `Some` when they did.
 pub type Live = Box<dyn FnMut(&mut App) -> Option<Vec<Choice>>>;
 
-/// Opens `choices` as a centered menu and focuses it. Picks go to `on_pick` on the owner;
+/// Opens `choices` as a menu and focuses it: at `at`, as metor-panel's right-click menus, when
+/// a click opened it, otherwise centered as the palette. Picks go to `on_pick` on the owner;
 /// `on_close` runs once the menu has faded out, with the menu's id, so the owner can tell it
 /// from one opened since. Focus returns to whatever had it before.
 pub fn open<T: 'static>(
     choices: Vec<Choice>,
-    kind: Kind,
-    placeholder: &str,
+    spec: Spec,
     on_pick: impl Fn(&mut T, Pick, &mut Window, &mut Context<T>) + 'static,
     on_close: impl Fn(&mut T, EntityId, &mut Window, &mut Context<T>) + 'static,
     window: &mut Window,
@@ -145,20 +153,20 @@ pub fn open<T: 'static>(
 ) -> Entity<Inspector> {
     let mut choices = Some(choices);
     let live: Live = Box::new(move |_| choices.take());
-    open_live(live, kind, placeholder, on_pick, on_close, window, cx)
+    open_live(live, spec, on_pick, on_close, window, cx)
 }
 
 /// Opens a menu as [`open`] does, whose choices `live` gives: once at the start, and again
 /// whenever it answers `Some`, as when a pick changes what the others show.
 pub fn open_live<T: 'static>(
     mut live: Live,
-    kind: Kind,
-    placeholder: &str,
+    spec: Spec,
     on_pick: impl Fn(&mut T, Pick, &mut Window, &mut Context<T>) + 'static,
     on_close: impl Fn(&mut T, EntityId, &mut Window, &mut Context<T>) + 'static,
     window: &mut Window,
     cx: &mut Context<T>,
 ) -> Entity<Inspector> {
+    let Spec { kind, placeholder, at } = spec;
     let owner = cx.weak_entity();
     let on_pick: OnPick = Rc::new(move |pick, window, cx| {
         owner.update(cx, |t, cx| on_pick(t, pick, window, cx)).ok();
@@ -167,7 +175,8 @@ pub fn open_live<T: 'static>(
     let parent = window.focused(cx);
     let placeholder = placeholder.to_owned();
     let menu = cx.new(|cx| {
-        let mut menu = Inspector::new(first, InspectorMode::Centered, cx);
+        let mode = at.map_or(InspectorMode::Centered, InspectorMode::Anchored);
+        let mut menu = Inspector::new(first, mode, cx);
         if !placeholder.is_empty() {
             menu.set_placeholder(&placeholder);
         }
@@ -189,7 +198,8 @@ pub fn open_live<T: 'static>(
 /// which is a menu card of its own.
 pub enum Overlay {
     Menu(Entity<Inspector>),
-    Date(Entity<DatePicker>),
+    /// The picker, and where the click that opened it was.
+    Date(Entity<DatePicker>, Option<Point<Pixels>>),
 }
 
 impl Overlay {
@@ -197,7 +207,7 @@ impl Overlay {
     pub fn id(&self) -> EntityId {
         match self {
             Self::Menu(m) => m.entity_id(),
-            Self::Date(d) => d.entity_id(),
+            Self::Date(d, _) => d.entity_id(),
         }
     }
 
@@ -206,19 +216,21 @@ impl Overlay {
         this.as_ref().is_some_and(|o| o.id() == id)
     }
 
-    /// The overlay, floating over its owner where the palette floats.
-    pub fn render(&self) -> AnyElement {
+    /// The overlay: a menu places itself; the date picker opens at its click, or where the
+    /// palette does.
+    pub fn render(&self, window: &Window) -> AnyElement {
         match self {
             Self::Menu(m) => m.clone().into_any_element(),
-            Self::Date(d) => div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .pt(px(80.0))
-                .child(d.clone())
+            Self::Date(d, Some(at)) => deferred(anchored().position(*at).snap_to_window().child(d.clone()))
+                .with_priority(1)
                 .into_any_element(),
+            Self::Date(d, None) => {
+                let size = window.viewport_size();
+                let centered = div().w(size.width).h(size.height).flex().flex_col().items_center().pt(px(80.0)).child(d.clone());
+                deferred(anchored().position(point(px(0.0), px(0.0))).child(centered))
+                    .with_priority(1)
+                    .into_any_element()
+            }
         }
     }
 }

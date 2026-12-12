@@ -8,6 +8,7 @@ use gpui::{
 };
 use metor_gpui::{StateTone, TextField, TextFieldHost, Toasts, theme};
 
+use crate::views::common::TEXT;
 use crate::app::{navigate, refresh_me};
 use crate::route::Route;
 use crate::session::Session;
@@ -252,7 +253,7 @@ impl Render for SetupPage {
             .p(px(24.0))
             .flex()
             .flex_col()
-            .text_size(px(12.0));
+            .text_size(px(TEXT));
         if !admin {
             return page.child(note("Only server admins can set up workspaces.", cx));
         }

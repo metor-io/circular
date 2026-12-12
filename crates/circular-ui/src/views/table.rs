@@ -62,13 +62,19 @@ impl TableDelegate for IssueRows {
         }
     }
 
+    /// A group's heading is one cell across the table, as metor-ci's list groups.
+    fn spans(&self, row_ix: usize) -> bool {
+        matches!(self.rows.get(row_ix), Some(Row::Header { .. }))
+    }
+
     fn row_tint(&self, row_ix: usize, cx: &App) -> Option<Hsla> {
         let list = self.list.upgrade()?;
         let list = list.read(cx);
-        let Row::Item { issue, .. } = self.rows.get(row_ix)? else {
-            return None;
-        };
         let theme = theme(cx);
+        let issue = match self.rows.get(row_ix)? {
+            Row::Header { .. } => return Some(theme.bg_secondary),
+            Row::Item { issue, .. } => issue,
+        };
         if list.lit(issue) {
             Some(theme.selection_bg)
         } else if list.marked().contains(issue) {
@@ -94,11 +100,9 @@ impl TableDelegate for IssueRows {
         let weak = self.list.clone();
         let content = match self.rows.get(row_ix) {
             Some(Row::Header { .. }) => {
-                let header = (col == Col::Title)
-                    .then(|| list.read(cx).group_header(row_ix, cx))
-                    .flatten();
+                let header = list.read(cx).group_header(row_ix, cx);
                 return cell()
-                    .id(("group-cell", row_ix * 64 + col_ix))
+                    .id(("group-cell", row_ix))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         let _ = weak.update(cx, |list, cx| list.fold_at(row_ix, cx));

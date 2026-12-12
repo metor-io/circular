@@ -14,6 +14,7 @@ use gpui::{
 };
 use metor_gpui::{StateTone, TextField, TextFieldHost, Toasts, theme};
 
+use crate::views::common::TEXT;
 use crate::app::{History, navigate_with, refresh_me};
 use crate::route::{Route, SettingsTab};
 use crate::session::Session;
@@ -638,7 +639,7 @@ impl Render for WorkspaceSettingsPage {
             .p(px(24.0))
             .flex()
             .flex_col()
-            .text_size(px(12.0))
+            .text_size(px(TEXT))
             .track_focus(&self.form.focus)
             .on_key_down(cx.listener(Self::on_key))
             .when(!admin, |col| col.child(note("Only admins can change these.", cx)))

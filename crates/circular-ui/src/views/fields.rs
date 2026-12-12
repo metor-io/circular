@@ -10,7 +10,7 @@ use circular_types::{
     IssueId, IssuePatch, IterationId, LabelId, OptionId, Priority, RepoId, SetEdit,
     StatusCategory, UserId,
 };
-use gpui::{App, AppContext, Context, Entity, EntityId, Focusable, Window};
+use gpui::{AppContext, Context, Entity, EntityId, Focusable, Pixels, Point, Window};
 use metor_gpui::{Avatar, DatePicker, DatePickerEvent, Leading};
 
 use crate::layout::{ordered_statuses, priority_label};
@@ -172,12 +172,13 @@ impl Values {
 }
 
 /// Opens the picker for `field` and focuses it: the choices [`choices`] gives, as a menu, or
-/// the date picker. A pick becomes a patch for `apply`; `close` runs with the overlay's id
+/// the date picker. A pick becomes a patch for `apply`, which runs on the owner; `close` runs with the overlay's id
 /// when it is done.
 pub fn open<T: 'static>(
     field: Field,
     (items, date): (Vec<Choice>, Option<NaiveDate>),
-    apply: impl Fn(IssuePatch, &mut App) + 'static,
+    at: Option<Point<Pixels>>,
+    apply: impl Fn(&mut T, IssuePatch, &mut Context<T>) + 'static,
     close: fn(&mut T, EntityId, &mut Window, &mut Context<T>),
     window: &mut Window,
     cx: &mut Context<T>,
@@ -199,7 +200,7 @@ pub fn open<T: 'static>(
                         ..Default::default()
                     },
                 };
-                apply(patch, cx);
+                apply(this, patch, cx);
             }
             if let Some(parent) = &parent {
                 parent.focus(window, cx);
@@ -208,20 +209,19 @@ pub fn open<T: 'static>(
         })
         .detach();
         picker.read(cx).focus_handle(cx).focus(window, cx);
-        return Overlay::Date(picker);
+        return Overlay::Date(picker, at);
     }
     let kind = if field.multiple() { Kind::Several } else { Kind::One };
     let menu = menu::open(
         items,
-        kind,
-        field.placeholder(),
-        move |_, pick, _, cx| {
+        menu::Spec { kind, placeholder: field.placeholder(), at },
+        move |this, pick, _, cx| {
             let patch = match pick {
                 Pick::Chose(id) => patch_for(field, &id),
                 Pick::Toggled(id, on) => toggle_patch(field, &id, on),
             };
             if let Some(patch) = patch {
-                apply(patch, cx);
+                apply(this, patch, cx);
             }
         },
         close,
@@ -244,6 +244,7 @@ pub fn open_for_issues<T: 'static>(
     field: Field,
     workspace: &Entity<WorkspaceState>,
     issues: Vec<IssueId>,
+    at: Option<Point<Pixels>>,
     close: fn(&mut T, EntityId, &mut Window, &mut Context<T>),
     window: &mut Window,
     cx: &mut Context<T>,
@@ -255,11 +256,11 @@ pub fn open_for_issues<T: 'static>(
     }
     let choices = choices(field, &w.replica, &values);
     let workspace = workspace.clone();
-    let apply = move |patch: IssuePatch, cx: &mut App| {
+    let apply = move |_: &mut T, patch: IssuePatch, cx: &mut Context<T>| {
         let issues = issues.clone();
         workspace.update(cx, |w, cx| w.edit_all(issues, patch, cx));
     };
-    Some(open(field, choices, apply, close, window, cx))
+    Some(open(field, choices, at, apply, close, window, cx))
 }
 
 /// The choices for `field`, checked where every one of `values` already has them.
