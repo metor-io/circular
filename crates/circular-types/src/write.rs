@@ -18,6 +18,7 @@ use crate::issue::{CloseReason, IssueRef, IssueState};
 use crate::meta::{Meta, MetaError, MetaState, Predecessor};
 use crate::object::{Object, spec};
 use crate::project::{Priority, ProjectItem};
+use crate::schedule::{Change, Shift};
 use crate::workspace::Workspace;
 
 /// A prose edit and the prose it was based on (D89). The server refuses it with
@@ -402,6 +403,19 @@ pub struct BulkPatch {
     pub patch: IssuePatch,
 }
 
+/// `POST /api/v1/workspaces/{ws}/schedule` (plan 10 §5.2, D116): a change and the moves the
+/// client's push found for it. The server pushes again and refuses with `schedule_stale`, its
+/// own [`Outcome`](crate::schedule::Outcome) in the details, when its moves differ; otherwise it
+/// queues one [`JobKind::Schedule`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleRequest {
+    pub change: Change,
+    /// The client's moves, [`Outcome::shifts`](crate::schedule::Outcome::shifts). Compared
+    /// without regard to order.
+    #[serde(default)]
+    pub expect: Vec<Shift>,
+}
+
 /// `POST /api/v1/workspaces/{ws}/issues`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CreateIssue {
@@ -458,7 +472,8 @@ pub struct WriteJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<UserId>,
     pub state: JobState,
-    /// Units of work: issues for a bulk patch, fields for field creation, else 1.
+    /// Units of work: issues for a bulk patch, fields for field creation, the change and each
+    /// move for a schedule, else 1.
     pub total: u32,
     pub done: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -476,6 +491,7 @@ impl WriteJob {
         let total = match &task {
             JobKind::Patch { issues, .. } => issues.len(),
             JobKind::CreateFields { roles } => roles.len(),
+            JobKind::Schedule { moves, .. } => moves.len() + 1,
             _ => 1,
         };
         Self {
@@ -523,6 +539,13 @@ pub enum JobKind {
     AutoAdd { issue: IssueId },
     /// Creating Project fields and mapping them (D30).
     CreateFields { roles: Vec<FieldRole> },
+    /// An auto-scheduled edit (D116): the change, then each move's dates in order, with the
+    /// requester's token.
+    Schedule {
+        change: Change,
+        /// The moves the server's push found, predecessors first.
+        moves: Vec<Shift>,
+    },
 }
 
 /// The correction a status-sync job makes.

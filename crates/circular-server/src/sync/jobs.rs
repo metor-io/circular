@@ -1,4 +1,4 @@
-//! The write-job queue (plan 05 §6.1, D88, D92): bulk patches and every write Circular makes on
+//! The wr..chain(moves.iter().map(Self::Move))ap(|i| Self::Patch(i, patch))te-job queue (plan 05 §6.1, D88, D92): bulk patches and every write Circular makes on
 //! its own.
 //!
 //! A job is a `write_job` object, so clients see it on the workspace stream. Workers lease it
@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use circular_github::{GitHubError, Mutation, Secret, Writer};
 use circular_types::codes::Code;
+use circular_types::schedule::{Change, Shift};
 use circular_types::{
-    FieldSource, IssueId, JobFailure, JobKind, JobState, Object, ProjectItem, Provenance, UserId,
+    FieldSource, IssueId, IssuePatch, JobFailure, JobKind, JobState, Object, ProjectItem, Provenance, UserId,
     WorkspaceId, WriteJob, WriteJobId,
 };
 use tokio::task::JoinSet;
@@ -355,7 +356,9 @@ impl SyncEngine {
             return Ok(());
         }
         let outcome = match &job.spec.task {
-            JobKind::Patch { .. } => self.run_patch(auth, &job, config).await?,
+            JobKind::Patch { .. } | JobKind::Schedule { .. } => {
+                self.run_units(auth, &job, config).await?
+            }
             _ => self.run_single(&job).await?,
         };
         match outcome {
@@ -408,16 +411,16 @@ impl SyncEngine {
         Ok(Outcome::Finished)
     }
 
-    /// A bulk patch: batches of issues, each batch one request with the requester's token.
-    async fn run_patch(
+    /// A bulk patch or a schedule: batches of units, each batch one request with the
+    /// requester's token.
+    async fn run_units(
         &self,
         auth: &Auth,
         job: &Object<WriteJob>,
         config: JobConfig,
     ) -> Result<Outcome> {
-        let JobKind::Patch { issues, patch } = &job.spec.task else {
-            return Ok(Outcome::Finished);
-        };
+        let units = Unit::of(&job.spec.task);
+        let issues: Vec<IssueId> = units.iter().map(|u| u.issue().clone()).collect();
         let ws = &job.spec.workspace;
         let token: Secret = match &job.spec.requested_by {
             Some(user) => match auth.user_token(user).await {
@@ -454,24 +457,22 @@ impl SyncEngine {
             self.renew_job(&job.id).await?;
 
             // Prepare issues until the batch holds `config.batch` mutations.
-            let mut prepared: Vec<(Target, std::ops::Range<usize>)> = Vec::new();
+            let mut prepared: Vec<(Target, IssuePatch, std::ops::Range<usize>)> = Vec::new();
             let mut mutations: Vec<Mutation> = Vec::new();
             let mut failures = Vec::new();
             let mut taken = 0;
-            for issue in &issues[done..] {
+            for unit in &units[done..] {
                 if taken > 0 && mutations.len() >= config.batch.max(1) {
                     break;
                 }
                 taken += 1;
-                let prep = match self.target(ws, issue).await {
-                    Ok(t) => self.prepare(t, patch).await,
-                    Err(e) => Err(e),
-                };
-                match prep {
-                    Ok((t, m)) => {
+                let issue = unit.issue();
+                match self.prepare_unit(ws, unit).await {
+                    Ok(None) => {}
+                    Ok(Some((t, patch, m))) => {
                         let start = mutations.len();
                         mutations.extend(m);
-                        prepared.push((t, start..mutations.len()));
+                        prepared.push((t, patch, start..mutations.len()));
                     }
                     Err(e) if transient(&e) => {
                         return self.transient_error(job, &issues[done..], &e).await;
@@ -490,12 +491,12 @@ impl SyncEngine {
                     if transient(&e) {
                         return self.transient_error(job, &issues[done..], &e).await;
                     }
-                    failures.extend(prepared.iter().map(|(t, _)| failure(Some(&t.issue.id), &e)));
+                    failures.extend(prepared.iter().map(|(t, ..)| failure(Some(&t.issue.id), &e)));
                     Vec::new()
                 }
             };
             if !results.is_empty() {
-                for (t, range) in &prepared {
+                for (t, patch, range) in &prepared {
                     let settled = self
                         .settle(t, patch, &mutations[range.clone()], &results[range.clone()], &p)
                         .await;
@@ -529,7 +530,7 @@ impl SyncEngine {
             JobKind::CreateFields { roles } => {
                 return self.run_create_fields(job, roles).await;
             }
-            JobKind::Patch { .. } => Ok(()),
+            JobKind::Patch { .. } | JobKind::Schedule { .. } => Ok(()),
         };
         match result {
             Ok(()) => {
@@ -627,5 +628,45 @@ fn touches(kind: &JobKind) -> Vec<String> {
         }
         JobKind::Reassert { item, .. } => vec![item.as_str().to_owned()],
         JobKind::CreateFields { .. } => Vec::new(),
+        JobKind::Schedule { change, moves } => std::iter::once(change.issue())
+            .chain(moves.iter().map(|m| &m.issue))
+            .map(|i| i.as_str().to_owned())
+            .collect(),
+    }
+}
+
+/// One issue's write in a bulk patch or a schedule job.
+pub(super) enum Unit<'a> {
+    /// A bulk patch's patch on one of its issues.
+    Patch(&'a IssueId, &'a IssuePatch),
+    /// A schedule's move.
+    Move(&'a Shift),
+    /// A schedule's change, made a patch against the issue as it stands when the unit runs.
+    Change(&'a Change),
+}
+
+impl<'a> Unit<'a> {
+    /// The units of `task`, in the order they are written: for a schedule, the change, then
+    /// each move.
+    fn of(task: &'a JobKind) -> Vec<Self> {
+        match task {
+            JobKind::Patch { issues, patch } => issues
+                .iter()
+                .map(|i| Self::Patch(i, patch))
+                .collect(),
+            JobKind::Schedule { change, moves } => std::iter::once(Self::Change(change))
+                .chain(moves.iter().map(Self::Move))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The issue the unit writes.
+    pub(super) fn issue(&self) -> &'a IssueId {
+        match self {
+            Self::Patch(issue, _) => issue,
+            Self::Move(m) => &m.issue,
+            Self::Change(change) => change.issue(),
+        }
     }
 }

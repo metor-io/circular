@@ -8,7 +8,7 @@ use circular_types::api::{
     ProjectField, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
 use circular_types::{
-    BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
+    BulkPatch, Chart, ChartId, CreateChart, ScheduleRequest, UpdateChart, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
     IssueId, IssuePatch, Object, RepoId, SessionId, UserId, Workflow, Workspace, WorkspaceId,
     WriteJob,
     WriteJobId, WriteResult,
@@ -284,6 +284,40 @@ impl Client {
     /// Queues a bulk edit; its progress arrives on the stream.
     pub async fn bulk_edit(&self, ws: &WorkspaceId, b: &BulkPatch) -> Result<Object<WriteJob>> {
         self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}/issues"), b)
+            .await
+    }
+
+    /// Queues an auto-scheduled change with the moves the client's push found (D116). A
+    /// `schedule_stale` refusal carries the server's outcome: see
+    /// [`Error::schedule_outcome`].
+    pub async fn schedule(&self, ws: &WorkspaceId, r: &ScheduleRequest) -> Result<Object<WriteJob>> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/schedule"), r)
+            .await
+    }
+
+    // Charts (plan 10 §3).
+
+    /// Creates a chart.
+    pub async fn create_chart(&self, ws: &WorkspaceId, c: &CreateChart) -> Result<Object<Chart>> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/charts"), c)
+            .await
+    }
+
+    /// Replaces a chart's name and rows. A `chart_stale` refusal carries the current chart:
+    /// see [`Error::stale_chart`].
+    pub async fn update_chart(
+        &self,
+        ws: &WorkspaceId,
+        id: &ChartId,
+        u: &UpdateChart,
+    ) -> Result<Object<Chart>> {
+        self.call(Method::PUT, &format!("api/v1/workspaces/{ws}/charts/{id}"), u)
+            .await
+    }
+
+    /// Deletes a chart.
+    pub async fn delete_chart(&self, ws: &WorkspaceId, id: &ChartId) -> Result<()> {
+        self.empty(Method::DELETE, &format!("api/v1/workspaces/{ws}/charts/{id}"), None::<&()>)
             .await
     }
 

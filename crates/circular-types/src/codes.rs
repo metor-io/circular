@@ -95,6 +95,8 @@ codes! {
     SlugTaken = 1019, "slug_taken", 409, "another workspace uses that slug; pick another";
     ScheduleCycle = 1020, "schedule_cycle", 422, "the link would make an issue wait on itself through its successors; remove a link on the path first";
     LinkSelf = 1021, "link_self", 422, "an issue can't be linked to itself";
+    ChartRowUnknown = 1022, "chart_row_unknown", 422, "a chart's members must be issues in the workspace's Project; the details list those that aren't";
+    ChartNameEmpty = 1023, "chart_name_empty", 422, "give the chart a name";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
@@ -124,6 +126,8 @@ codes! {
     ServerIo = 3012, "server_io", -, "the server could not bind or serve its socket; check the listen address";
     EditConflict = 3013, "edit_conflict", 409, "the description changed on GitHub since you started editing; merge your text into the current version and save again";
     ModelInvalid = 3014, "model_invalid", -, "the embedding model directory must hold bge-small-en-v1.5's model.safetensors, tokenizer.json and config.json";
+    ChartStale = 3015, "chart_stale", 409, "the chart changed since this edit started; apply the edit to the chart in the details and save again";
+    ScheduleStale = 3016, "schedule_stale", 409, "dates or links changed since the preview; show the outcome in the details and confirm again";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";

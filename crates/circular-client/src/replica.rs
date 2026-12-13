@@ -7,8 +7,8 @@ use chrono::NaiveDate;
 use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
 use circular_types::query::{Context, Resolved};
 use circular_types::{
-    Comment, Event, Issue, IssueId, Label, Member, Milestone, Object, ObjectType, OptionId,
-    ProjectItem, ProjectItemId, Repo, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
+    Chart, Comment, Event, Issue, IssueId, IssueRef, Label, Member, Milestone, Object, ObjectType, OptionId,
+    ProjectItem, ProjectItemId, Repo, RepoId, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
 };
 
 use crate::{Error, Result};
@@ -41,6 +41,8 @@ pub struct Replica {
     pub comments: Table<Comment>,
     /// Queued and recent writes (D92).
     pub jobs: Table<WriteJob>,
+    /// Charts (plan 10 §3).
+    pub charts: Table<Chart>,
     index: Index,
     deleted: Tombstones,
 }
@@ -53,6 +55,8 @@ struct Index {
     children: BTreeMap<IssueId, BTreeSet<IssueId>>,
     /// Issues each issue blocks.
     blocking: BTreeMap<IssueId, BTreeSet<IssueId>>,
+    /// Issues by repo and number, for resolving references.
+    numbered: BTreeMap<(RepoId, u64), IssueId>,
 }
 
 /// The seq each deleted object was deleted at, so a create or update replayed after its delete
@@ -232,6 +236,36 @@ impl Replica {
         self.index.blocking.get(blocker).into_iter().flatten()
     }
 
+    /// The issue `r` names: by its repo's name or a former one, then by the issue's former
+    /// references (D60). `None` for an issue the replica doesn't hold.
+    pub fn resolve(&self, r: &IssueRef) -> Option<IssueId> {
+        let full = format!("{}/{}", r.owner, r.repo);
+        let named = self.repos.values().filter(|o| {
+            (o.spec.owner.eq_ignore_ascii_case(&r.owner) && o.spec.name.eq_ignore_ascii_case(&r.repo))
+                || o.spec.former_names.iter().any(|f| f.eq_ignore_ascii_case(&full))
+        });
+        for repo in named {
+            if let Some(id) = self.index.numbered.get(&(repo.id.clone(), r.number)) {
+                return Some(id.clone());
+            }
+        }
+        self.issues
+            .values()
+            .find(|i| i.spec.former_refs.iter().any(|f| f.same_issue(r)))
+            .map(|i| i.id.clone())
+    }
+
+    /// The reference that names `issue` now, `owner/repo#n`.
+    pub fn issue_ref(&self, issue: &IssueId) -> Option<IssueRef> {
+        let head = &self.issues.get(issue)?.spec;
+        let repo = &self.repos.get(&head.repo)?.spec;
+        Some(IssueRef {
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            number: head.number,
+        })
+    }
+
     /// Jobs that haven't finished, oldest first.
     pub fn active_jobs(&self) -> impl Iterator<Item = &Object<WriteJob>> {
         self.jobs.values().filter(|j| !j.spec.is_finished())
@@ -284,6 +318,7 @@ impl Replica {
             SnapshotLine::Label(o) => self.deleted.upsert(&mut self.labels, o).1,
             SnapshotLine::Milestone(o) => self.deleted.upsert(&mut self.milestones, o).1,
             SnapshotLine::WriteJob(o) => self.deleted.upsert(&mut self.jobs, o).1,
+            SnapshotLine::Chart(o) => self.deleted.upsert(&mut self.charts, o).1,
         }
     }
 
@@ -335,6 +370,7 @@ impl Replica {
             AnyEvent::Label(e) => self.deleted.apply(&mut self.labels, e).1,
             AnyEvent::Milestone(e) => self.deleted.apply(&mut self.milestones, e).1,
             AnyEvent::WriteJob(e) => self.deleted.apply(&mut self.jobs, e).1,
+            AnyEvent::Chart(e) => self.deleted.apply(&mut self.charts, e).1,
         }
     }
 
@@ -388,6 +424,10 @@ impl Replica {
                     set.remove(&o.id);
                 }
             }
+            let key = (o.spec.repo.clone(), o.spec.number);
+            if ix.numbered.get(&key) == Some(&o.id) {
+                ix.numbered.remove(&key);
+            }
         }
         if let Some(n) = new {
             if let Some(p) = &n.spec.parent {
@@ -396,6 +436,8 @@ impl Replica {
             for b in &n.spec.blocked_by {
                 ix.blocking.entry(b.clone()).or_default().insert(n.id.clone());
             }
+            ix.numbered
+                .insert((n.spec.repo.clone(), n.spec.number), n.id.clone());
         }
     }
 }

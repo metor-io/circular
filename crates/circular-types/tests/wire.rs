@@ -402,6 +402,35 @@ fn workspace_and_member() {
 }
 
 #[test]
+fn chart() {
+    golden(
+        "chart_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        Chart {
+            workspace: ws(),
+            name: "Launch".into(),
+            rows: vec![node("I_kwDOparent"), node("I_kwDOchild")],
+        },
+        envelope(
+            "chart_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"workspace": "ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D", "name": "Launch",
+                   "rows": ["I_kwDOparent", "I_kwDOchild"]}),
+        ),
+    );
+    // Chart requests.
+    let create: CreateChart = serde_json::from_value(json!({"name": "Launch"})).unwrap();
+    assert!(create.rows.is_empty());
+    let update = UpdateChart {
+        base_version: 7,
+        name: "Launch".into(),
+        rows: vec![node("I_kwDOchild")],
+    };
+    assert_eq!(
+        serde_json::to_value(&update).unwrap(),
+        json!({"base_version": 7, "name": "Launch", "rows": ["I_kwDOchild"]})
+    );
+}
+
+#[test]
 fn placeholders_and_private_kinds() {
     golden(
         "view_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",

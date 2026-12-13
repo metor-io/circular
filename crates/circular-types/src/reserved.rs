@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ChartId, ViewId, WorkspaceId};
+use crate::ids::{ViewId, WorkspaceId};
 use crate::object::spec;
 
 /// A saved list or board view. Defined by plans 07 and 08.
@@ -13,10 +13,3 @@ pub struct View {
     pub workspace: WorkspaceId,
 }
 spec!(View, View, ViewId, scoped);
-
-/// A Gantt chart with explicit membership (D19). Defined by plan 10.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Chart {
-    pub workspace: WorkspaceId,
-}
-spec!(Chart, Chart, ChartId, scoped);

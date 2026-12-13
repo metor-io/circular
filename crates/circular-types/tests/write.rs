@@ -230,6 +230,76 @@ fn job_wire() {
 }
 
 #[test]
+fn schedule_wire() {
+    use circular_types::schedule::{Change, Outcome, Shift, Skip, Span};
+    let span = |a: &str, b: &str| Span {
+        start: d(a),
+        target: d(b),
+    };
+    let moves = vec![Shift {
+        issue: node("I_2"),
+        from: span("2027-01-04", "2027-01-08"),
+        to: span("2027-01-11", "2027-01-15"),
+    }];
+    let moves_json = json!([{"issue": "I_2",
+        "from": {"start": "2027-01-04", "target": "2027-01-08"},
+        "to": {"start": "2027-01-11", "target": "2027-01-15"}}]);
+    golden(
+        ScheduleRequest {
+            change: Change::Dates {
+                issue: node("I_1"),
+                start: d("2027-01-04"),
+                target: d("2027-01-10"),
+            },
+            expect: moves.clone(),
+        },
+        json!({"change": {"type": "dates", "issue": "I_1", "start": "2027-01-04", "target": "2027-01-10"},
+               "expect": moves_json}),
+    );
+    golden(
+        Change::Link {
+            successor: node("I_2"),
+            predecessor: node("I_1"),
+            kind: LinkKind::Ss,
+            lag_days: -2,
+        },
+        json!({"type": "link", "successor": "I_2", "predecessor": "I_1", "kind": "ss", "lag_days": -2}),
+    );
+    golden(
+        Change::Unlink {
+            successor: node("I_2"),
+            predecessor: node("I_1"),
+        },
+        json!({"type": "unlink", "successor": "I_2", "predecessor": "I_1"}),
+    );
+    let job = WriteJob::new(
+        WorkspaceId::parse("ws_01JF8ZQK3V7W9X2Y4Z6A8B0C1D").unwrap(),
+        JobKind::Schedule {
+            change: Change::Unlink {
+                successor: node("I_2"),
+                predecessor: node("I_1"),
+            },
+            moves: moves.clone(),
+        },
+        Some(node("U_a")),
+    );
+    assert_eq!(job.total, 2);
+    golden(
+        job.task,
+        json!({"kind": "schedule", "change": {"type": "unlink", "successor": "I_2", "predecessor": "I_1"},
+               "moves": moves_json}),
+    );
+    // The details of a `schedule_stale` refusal.
+    golden(
+        Outcome {
+            shifts: moves,
+            skipped: vec![(node("I_3"), Skip::Closed), (node("I_4"), Skip::Stub)],
+        },
+        json!({"shifts": moves_json, "skipped": [["I_3", "closed"], ["I_4", "stub"]]}),
+    );
+}
+
+#[test]
 fn apply_then_inverse_restores() {
     let patches = [
         IssuePatch {

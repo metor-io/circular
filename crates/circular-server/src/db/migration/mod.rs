@@ -8,6 +8,7 @@ mod m20261212_000003_auth;
 mod m20261212_000004_writes;
 mod m20261212_000005_search;
 mod m20261212_000006_slugs;
+mod m20261213_000007_schedule;
 
 /// Every migration, oldest first.
 pub struct Migrator;
@@ -22,6 +23,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261212_000004_writes::Migration),
             Box::new(m20261212_000005_search::Migration),
             Box::new(m20261212_000006_slugs::Migration),
+            Box::new(m20261213_000007_schedule::Migration),
         ]
     }
 }

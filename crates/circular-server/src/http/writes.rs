@@ -7,7 +7,8 @@ use circular_auth::Operation;
 use circular_github::Writer;
 use circular_types::{
     BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, IssueId, IssuePatch,
-    JobKind, Object, Workflow, Workspace, WorkspaceId, WriteJob, WriteJobId, WriteResult,
+    JobKind, Object, ScheduleRequest, Workflow, Workspace, WorkspaceId, WriteJob, WriteJobId,
+    WriteResult,
 };
 
 use super::AppState;
@@ -192,4 +193,20 @@ pub(super) async fn workflows(
 ) -> Result<Json<Vec<Workflow>>> {
     caller.check(&s, Operation::Configure, &ws)?;
     Ok(Json(s.sync.workflows(&ws).await?))
+}
+
+/// `POST /api/v1/workspaces/{ws}/schedule` (plan 10 §5.2, D116): pushes the change through the
+/// server's graph and queues it with its moves, or refuses with `schedule_stale` and the
+/// server's outcome when the client expected other moves.
+pub(super) async fn schedule(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+    Body(r): Body<ScheduleRequest>,
+) -> Result<(StatusCode, Json<Object<WriteJob>>)> {
+    caller.check(&s, Operation::Write, &ws)?;
+    // Fail early rather than in the job: the token must exist now.
+    s.auth.user_token(&caller.0.user).await?;
+    let job = s.sync.schedule(&ws, &r, &caller.0.user).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
 }
