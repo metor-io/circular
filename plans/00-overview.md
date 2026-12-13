@@ -219,6 +219,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 10 | [Timeline, charts and auto-scheduling](10-charts.md) | 05, 07, 09 |
 | 11 | Comments, cycles and burndown | 07 |
 | 12 | CLI | 04 |
+| 13 | [Live editing: Markdown live preview, CRDT documents, saving to GitHub](13-live-editing.md) | 05, 07 |
 
 ## Open questions
 
