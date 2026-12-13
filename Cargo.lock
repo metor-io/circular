@@ -1433,6 +1433,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "http",
+ "jiff",
  "metor-gpui",
  "miette",
  "rand 0.10.5",
@@ -4703,7 +4704,7 @@ dependencies = [
 [[package]]
 name = "metor-gpui"
 version = "0.14.2"
-source = "git+https://github.com/metor-io/metor?rev=9fff3216c663c646d12ba05947159d9948562bef#9fff3216c663c646d12ba05947159d9948562bef"
+source = "git+https://github.com/metor-io/metor?rev=5eb09e92169ea42a8a474430109d832a78c439dd#5eb09e92169ea42a8a474430109d832a78c439dd"
 dependencies = [
  "gpui",
  "jiff",

@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use circular_client::{Client, Pending, PendingId, Replica, WatchEvent};
+use circular_client::{ChartEdit, Client, Pending, PendingId, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
 use circular_types::history::FieldEvent;
 use circular_types::schedule::{Change, Outcome, Shift};
-use circular_types::{BulkPatch, CreateIssue, IssueId, IssuePatch, JobState, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
+use circular_types::{BulkPatch, Chart, ChartId, CreateChart, CreateIssue, IssueId, IssuePatch, JobState, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_gpui::{StateTone, Toasts};
 
@@ -399,6 +399,95 @@ impl WorkspaceState {
             let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
             None
         })
+    }
+
+    /// Every chart as it should show (plan 10 §3), by name.
+    pub fn charts(&self) -> Vec<(ChartId, Chart)> {
+        let mut charts: Vec<_> = self.pending.charts(&self.replica).into_iter().collect();
+        charts.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()).then(a.0.cmp(&b.0)));
+        charts
+    }
+
+    /// Chart `id` as it should show, with its pending edits.
+    pub fn chart(&self, id: &ChartId) -> Option<Chart> {
+        self.pending.chart(&self.replica, id)
+    }
+
+    /// Creates a chart, which shows once the server answers: creating never waits on GitHub,
+    /// so this is quick (plan 10 note 9). The task gives its id.
+    pub fn create_chart(&mut self, name: String, rows: Vec<IssueId>, cx: &mut Context<Self>) -> Task<Option<ChartId>> {
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |this, cx| {
+            match client.create_chart(&ws, &CreateChart { name, rows }).await {
+                Ok(chart) => {
+                    let id = chart.id.clone();
+                    let _ = this.update(cx, |w, cx| {
+                        w.pending.chart_saved(&id, Ok(&chart));
+                        cx.notify();
+                    });
+                    Some(id)
+                }
+                Err(e) => {
+                    if !cx.update(|cx| Session::expire(&e, cx)) {
+                        cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't create the chart: {e}"), cx));
+                    }
+                    None
+                }
+            }
+        })
+    }
+
+    /// Shows `edit` on chart `id` at once (D103) and saves it. Edits made while a save is in
+    /// flight go in the next one; a stale chart is replayed by the overlay.
+    pub fn edit_chart(&mut self, id: &ChartId, edit: ChartEdit, cx: &mut Context<Self>) {
+        if self.pending.edit_chart(&self.replica, id, edit).is_none() {
+            return;
+        }
+        cx.notify();
+        self.send_chart(id.clone(), cx);
+    }
+
+    fn send_chart(&mut self, id: ChartId, cx: &mut Context<Self>) {
+        let Some(update) = self.pending.chart_request(&self.replica, &id) else {
+            return;
+        };
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.update_chart(&ws, &id, &update).await;
+            if let Err(e) = &result
+                && e.stale_chart().is_none()
+                && !cx.update(|cx| Session::expire(e, cx))
+            {
+                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't save the chart: {e}"), cx));
+            }
+            let _ = this.update(cx, |w, cx| {
+                if w.pending.chart_saved(&id, result.as_ref()) {
+                    w.send_chart(id, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Hides chart `id` at once and deletes it; a failure shows it again.
+    pub fn delete_chart(&mut self, id: &ChartId, cx: &mut Context<Self>) {
+        self.pending.delete_chart(id);
+        cx.notify();
+        let (client, ws, id) = (self.client.clone(), self.id.clone(), id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.delete_chart(&ws, &id).await;
+            if let Err(e) = &result
+                && !cx.update(|cx| Session::expire(e, cx))
+            {
+                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't delete the chart: {e}"), cx));
+            }
+            let _ = this.update(cx, |w, cx| {
+                w.pending.chart_deleted(&id, result.as_ref().map(|_| ()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Drops pending edits `ids` from the view.

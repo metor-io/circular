@@ -387,3 +387,24 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     `schedule_stale` answer replaces the preview with the server's moves and keeps the bar open.
     New dates that move nothing else stay an ordinary inline edit, and a drawn link that moves
     nothing is written through the job at once.
+19. **Charts (step 6) are the timeline view with a chart.** `Inputs.chart` swaps the query's
+    rows for the members in the chart's order, nested under member parents; trees with no
+    dates at all go under Unscheduled (`Timeline.unscheduled`), a section row with a sentinel
+    id. Charts show their name, edited in place, in the query bar's place, with Add issues, the
+    "…" menu (Rename, Add issues…, Delete chart) and Display beside it.
+20. **Dropping before or after a row takes that row's parent**, not only at the top level: a
+    row shows where it is dropped, so it joins the target's parent (or none). Into a row makes
+    it the last child. Parent changes are inline edits; the order is a `ChartEdit::Place`.
+21. **"Add to chart…"** (list, board, timeline and chart menus; the palette, which covers the
+    issue view and peek) lists each chart twice, with sub-issues and under "Without
+    sub-issues", plus "New chart", which creates one holding the issues and opens it. The
+    chart's own Add issues is a picker of issues not on it, adding each with its sub-issues;
+    it sits in the header rather than at the foot, where the Plan's plot is.
+22. **The link menu** sets the kind with four checks and the lag with − and + (a day each)
+    rather than a number field, since menus have no text input; Remove link writes an
+    `Unlink`. Every change runs through the scheduler as drawing a link does.
+23. **Row menu** gains Add predecessor… and Add successor… (an issue picker, then an FS link),
+    Add to chart… and, on charts, Remove from chart (also ⌫).
+24. **Bars draw as list pills** (metor 5eb09e92): a dim fill in the status color inside a
+    brighter border; ghosts are faint filled bars, not dashed outlines; today is a faint line
+    with a small "Today" tag in the ruler, and drop and link markers use the drop blue.

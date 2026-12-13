@@ -336,6 +336,15 @@ impl IssueList {
         issue_route(&self.slug, &self.workspace.read(cx).replica, issue)
     }
 
+    /// Opens "Add to chart…" for the targets.
+    pub fn open_add_to_chart(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.targets();
+        if let Some(o) = crate::views::timeline::open_add_to_chart(&self.workspace.clone(), targets, at, Self::close, window, cx) {
+            self.overlay = Some(Overlay::Picker(o));
+            cx.notify();
+        }
+    }
+
     /// Opens the picker for `field` over the targets: at `at` when a click opened it, otherwise
     /// centered.
     pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
@@ -428,6 +437,12 @@ impl IssueList {
             .child(item(4, "Estimate…", cx, field(Field::Estimate)))
             .child(item(5, "Cycle…", cx, field(Field::Cycle)))
             .child(item(6, "Target date…", cx, field(Field::Target)))
+            .child(item(
+                20,
+                "Add to chart…",
+                cx,
+                Box::new(move |v, window, cx| v.open_add_to_chart(Some(at), window, cx)),
+            ))
             .child(menu_separator(cx))
             .child(item(
                 7,

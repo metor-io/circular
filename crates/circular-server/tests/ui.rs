@@ -1172,3 +1172,94 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
     })
     .await;
 }
+
+/// A chart (plan 10 §3): made from the sidebar's +, named in place, filled, reordered by a
+/// drag, an undated member drawn out of Unscheduled, a member removed with ⌫, then deleted.
+#[sqlx::test(migrations = false)]
+async fn db_ui_chart_build(pool: PgPool) {
+    use circular_client::ChartEdit;
+    use circular_types::{CreateFields, IssuePatch, api::FieldRole};
+    use metor_gpui::plan::{PlanEvent, RowTarget};
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let (i1, i2) = (IssueId::from(ui.env.i1.0.clone()), IssueId::from(ui.env.i2.0.clone()));
+        let day = |s: &str| -> chrono::NaiveDate { s.parse().unwrap() };
+        let runtime = ui.runtime.clone();
+        runtime.block_on(async {
+            let roles = vec![FieldRole::Start, FieldRole::Target];
+            ui.env.root.create_fields(&ui.env.ws, &CreateFields { roles }).await.unwrap();
+            let config = circular_server::sync::JobConfig { workers: 1, batch: 20, pause: Duration::ZERO };
+            ui.env.sync.drain_jobs(&ui.env.auth, config).await.unwrap();
+            let dates =
+                IssuePatch { start: Some(Some(day("2026-12-01"))), target: Some(Some(day("2026-12-05"))), ..IssuePatch::default() };
+            ui.env.alice.edit_issue(&ui.env.ws, &i1, &dates).await.unwrap();
+        });
+        let w = ui.open();
+        ui.live(w);
+
+        // The sidebar's + makes "Untitled chart" and opens it with its name in edit.
+        w.update(&mut ui.cx, |root, _, cx| root.new_chart(cx)).unwrap();
+        ui.wait("the chart page", |cx| w.read_with(cx, |root, _| matches!(root.route(), Route::Chart { .. })).unwrap());
+        let chart = |ui: &mut Ui| {
+            w.read_with(&ui.cx, |root, cx| {
+                let t = root.shown_timeline()?.read(cx);
+                let id = t.chart()?.clone();
+                t.workspace.read(cx).chart(&id)
+            })
+            .unwrap()
+        };
+        ui.cx.run_until_parked();
+        ui.primary(w, "a");
+        ui.cx.simulate_input(w.into(), "Launch");
+        ui.keys(w, "enter");
+        assert_eq!(chart(ui).unwrap().name, "Launch");
+
+        // Members: the dated `i1` draws a bar; the undated `i2` sits under Unscheduled.
+        let id = w.read_with(&ui.cx, |root, cx| root.shown_timeline().unwrap().read(cx).chart().cloned()).unwrap().unwrap();
+        w.update(&mut ui.cx, |root, _, cx| {
+            let ws = root.workspace().unwrap().clone();
+            ws.update(cx, |w, cx| w.edit_chart(&id, ChartEdit::Append(vec![i1.clone(), i2.clone()]), cx));
+        })
+        .unwrap();
+        ui.wait_timeline(w, &[format!("{i1} 12-01..12-05"), format!("{i2}")]);
+        let unscheduled =
+            w.read_with(&ui.cx, |root, cx| root.shown_timeline().unwrap().read(cx).timeline(cx).unscheduled).unwrap();
+        assert_eq!(unscheduled, Some(1));
+
+        // Dragging `i2` above `i1` reorders the chart, which the server keeps.
+        let emit = |ui: &mut Ui, event: PlanEvent<IssueId>| {
+            w.update(&mut ui.cx, |root, _, cx| {
+                let plan = root.shown_timeline().unwrap().read(cx).plan().clone();
+                plan.update(cx, |_, cx| cx.emit(event));
+            })
+            .unwrap();
+        };
+        emit(ui, PlanEvent::Reordered { rows: vec![i2.clone()], target: RowTarget::Before(i1.clone()) });
+        assert_eq!(chart(ui).unwrap().rows, [i2.clone(), i1.clone()]);
+        ui.wait_settled(w);
+        let saved = w
+            .read_with(&ui.cx, |root, cx| root.workspace().unwrap().read(cx).replica.charts.get(&id).map(|c| c.spec.rows.clone()))
+            .unwrap();
+        assert_eq!(saved, Some(vec![i2.clone(), i1.clone()]));
+
+        // Drawing on `i2`'s row gives it dates, so it leaves Unscheduled for its place.
+        let (s, e) = (jiff::civil::date(2026, 12, 8), jiff::civil::date(2026, 12, 9));
+        emit(ui, PlanEvent::Drawn { row: i2.clone(), start: s, end: e });
+        ui.wait_timeline(w, &[format!("{i2} 12-08..12-09"), format!("{i1} 12-01..12-05")]);
+        ui.wait_settled(w);
+
+        // ⌫ takes the focused row, `i2` once K moves up to it, off the chart; deleting the chart goes back to the timeline.
+        ui.keys(w, "k backspace");
+        ui.wait_timeline(w, &[format!("{i1} 12-01..12-05")]);
+        ui.wait_settled(w);
+        w.update(&mut ui.cx, |root, _, cx| {
+            let t = root.shown_timeline().unwrap().clone();
+            t.update(cx, |t, cx| t.delete_chart(cx));
+        })
+        .unwrap();
+        ui.wait("the timeline", |cx| w.read_with(cx, |root, _| matches!(root.route(), Route::Timeline { .. })).unwrap());
+        ui.wait_settled(w);
+        let left = w.read_with(&ui.cx, |root, cx| root.workspace().unwrap().read(cx).charts().len()).unwrap();
+        assert_eq!(left, 0);
+    })
+    .await;
+}

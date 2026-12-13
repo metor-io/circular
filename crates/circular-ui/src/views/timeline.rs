@@ -8,17 +8,19 @@ use std::collections::BTreeSet;
 
 use chrono::{Datelike, NaiveDate};
 use circular_types::schedule::{Change, Outcome, Skip};
-use circular_types::{IssueId, IssuePatch, Slug};
+use circular_client::ChartEdit;
+use circular_types::meta::LinkKind;
+use circular_types::{Chart, ChartId, IssueId, IssuePatch, Slug};
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, Pixels, Point, Render, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
-use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
+use metor_gpui::menu::{floating, menu_card, menu_heading, menu_item, menu_separator};
 use metor_gpui::plan::{
     Ghost, LinkKind as PlanKind, LinkState as PlanState, MenuTarget, Plan, PlanDelegate, PlanEvent, PlanLink, PlanRow,
-    Scale, Span,
+    RowTarget, Scale, Span,
 };
-use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, Theme, Toasts, theme};
+use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, TextField, TextFieldHost, Theme, Toasts, theme};
 
 use crate::app::{History, navigate, navigate_with};
 use crate::keys::{self, Action};
@@ -28,7 +30,8 @@ use crate::route::Route;
 use crate::settings::Settings;
 use crate::timeline::{Inputs, Row, Timeline, timeline};
 use crate::views::PageEvent;
-use crate::views::common::{SMALL, TEXT, icon_action, option_color, status_icon};
+use crate::session::Session;
+use crate::views::common::{HEADING, SMALL, TEXT, fill, icon_action, option_color, release_outside, status_icon};
 use crate::views::fields::{Field, open_for_issues};
 use crate::views::list::{change_display, issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Pick};
@@ -36,8 +39,19 @@ use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
 use crate::views::select::Selection;
 use crate::workspace::{Status, WorkspaceState};
 
-/// The key the timeline's display and folds are saved under.
-const VIEW_KEY: &str = "timeline";
+/// The key a view's display and folds are saved under: the timeline's, or one per chart.
+fn view_key(chart: Option<&ChartId>) -> String {
+    chart.map_or_else(|| "timeline".to_owned(), |c| format!("chart:{c}"))
+}
+
+fn display_of(key: &str, cx: &App) -> Display {
+    Settings::get(cx).displays.get(key).cloned().unwrap_or_else(Display::timeline)
+}
+
+/// The id of the Unscheduled section's row, which no issue has.
+fn unscheduled_row() -> IssueId {
+    IssueId::from("unscheduled".to_owned())
+}
 
 /// A day as the widget counts them.
 fn to_jiff(d: NaiveDate) -> jiff::civil::Date {
@@ -95,6 +109,8 @@ fn plan_kind(k: circular_types::meta::LinkKind) -> PlanKind {
 pub struct Rows {
     view: WeakEntity<TimelineView>,
     workspace: Entity<WorkspaceState>,
+    /// Whether the rows are a chart's, which the user orders (plan 10 §3.3).
+    chart: bool,
     timeline: Timeline,
     rows: Vec<PlanRow<IssueId>>,
     links: Vec<PlanLink<IssueId>>,
@@ -116,7 +132,7 @@ impl Rows {
                 .and_then(|s| w.replica.workspace.as_ref()?.spec.status(s))
                 .map_or(tertiary, |s| option_color(&s.color))
         };
-        self.rows = timeline
+        let mut rows: Vec<PlanRow<IssueId>> = timeline
             .rows
             .iter()
             .map(|row| {
@@ -125,16 +141,30 @@ impl Rows {
                     (None, Some((s, e))) => Span::Bar { start: to_jiff(s), end: to_jiff(e) },
                     (None, None) => Span::Undated,
                 };
+                // An undated open row is drawn on to give it dates (D114).
+                let fixed = if matches!(span, Span::Undated) { row.closed } else { !row.draggable() };
                 PlanRow {
                     id: row.issue.clone(),
                     depth: row.depth,
                     span,
                     color: color(row),
                     faint: row.closed,
-                    fixed: !row.draggable(),
+                    fixed,
                 }
             })
             .collect();
+        if let Some(at) = timeline.unscheduled {
+            let section = PlanRow {
+                id: unscheduled_row(),
+                depth: 0,
+                span: Span::Section("Unscheduled".into()),
+                color: tertiary,
+                faint: false,
+                fixed: true,
+            };
+            rows.insert(at, section);
+        }
+        self.rows = rows;
         self.links = if display.links {
             timeline
                 .links
@@ -245,14 +275,23 @@ impl PlanDelegate for Rows {
             .into_any_element()
     }
 
+    /// The marked rows, in their order, when the drag starts on one of them.
     fn drag_rows(&self, row: &IssueId) -> Vec<IssueId> {
-        vec![row.clone()]
+        if !self.sel.marked.contains(row) {
+            return vec![row.clone()];
+        }
+        self.timeline.rows.iter().filter(|r| self.sel.marked.contains(&r.issue)).map(|r| r.issue.clone()).collect()
     }
 
-    /// The workspace timeline's order comes from dates, so its rows aren't reordered (charts'
-    /// are, plan 10 §3.3).
-    fn can_reorder(&self, _rows: &[IssueId], _target: &metor_gpui::plan::RowTarget<IssueId>) -> bool {
-        false
+    /// Only a chart's rows are ordered by hand; the workspace timeline's order comes from
+    /// dates (plan 10 §3.3). A row can't go into itself or its own sub-issues, nor next to
+    /// the Unscheduled header.
+    fn can_reorder(&self, rows: &[IssueId], target: &RowTarget<IssueId>) -> bool {
+        let (RowTarget::Before(t) | RowTarget::After(t) | RowTarget::Into(t)) = target;
+        if !self.chart || *t == unscheduled_row() || rows.contains(t) {
+            return false;
+        }
+        !rows.iter().any(|r| self.timeline.descends(t, r))
     }
 }
 
@@ -266,12 +305,24 @@ pub struct Preview {
 enum Overlay {
     Picker(menu::Overlay),
     Menu(Point<Pixels>),
+    /// A link's menu: its kind, lag and removal (plan 10 §4.4).
+    Link(u64, Point<Pixels>),
+    /// The chart's own menu: rename and delete.
+    Chart(Point<Pixels>),
 }
 
 /// The timeline page.
 pub struct TimelineView {
     pub workspace: Entity<WorkspaceState>,
     slug: Slug,
+    /// The chart shown, or `None` for the workspace timeline.
+    chart: Option<ChartId>,
+    /// Whether to start editing the name once shown, as a new chart does.
+    pub rename_on_open: bool,
+    /// The chart's name, while it is edited in place.
+    name: Option<TextField>,
+    name_focus: FocusHandle,
+    name_blur: Option<Subscription>,
     home: FocusHandle,
     bar: Entity<QueryBar>,
     plan: Entity<Plan<Rows>>,
@@ -284,7 +335,15 @@ pub struct TimelineView {
 impl EventEmitter<PageEvent> for TimelineView {}
 
 impl TimelineView {
-    pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, q: &str, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace: Entity<WorkspaceState>,
+        slug: Slug,
+        q: &str,
+        chart: Option<ChartId>,
+        home: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let key = view_key(chart.as_ref());
         let weak = cx.weak_entity();
         let display: OpenDisplay = {
             let weak = weak.clone();
@@ -293,12 +352,13 @@ impl TimelineView {
             })
         };
         let bar = cx.new(|cx| QueryBar::new(workspace.clone(), q, home.clone(), cx).with_display(display));
-        let scale = Self::display(cx).scale;
+        let scale = display_of(&key, cx).scale;
         let plan = cx.new(|cx| {
             let mut plan = Plan::new(
                 Rows {
                     view: weak,
                     workspace: workspace.clone(),
+                    chart: chart.is_some(),
                     timeline: Timeline::default(),
                     rows: Vec::new(),
                     links: Vec::new(),
@@ -320,6 +380,11 @@ impl TimelineView {
         let mut view = Self {
             workspace,
             slug,
+            chart,
+            rename_on_open: false,
+            name: None,
+            name_focus: cx.focus_handle(),
+            name_blur: None,
             home,
             bar,
             plan,
@@ -355,18 +420,23 @@ impl TimelineView {
         navigate_with(Route::Timeline { ws: self.slug.clone(), q }, History::Replace, cx);
     }
 
-    fn display(cx: &App) -> Display {
-        Settings::get(cx).displays.get(VIEW_KEY).cloned().unwrap_or_else(Display::timeline)
+    fn settings_key(&self) -> String {
+        view_key(self.chart.as_ref())
     }
 
-    fn folded(cx: &App) -> BTreeSet<String> {
-        Settings::get(cx).folded.get(VIEW_KEY).cloned().unwrap_or_default()
+    fn display(&self, cx: &App) -> Display {
+        display_of(&self.settings_key(), cx)
+    }
+
+    fn folded(&self, cx: &App) -> BTreeSet<String> {
+        Settings::get(cx).folded.get(&self.settings_key()).cloned().unwrap_or_default()
     }
 
     /// Applies a display menu choice by its id and saves it.
     pub fn change_display(&mut self, id: &str, cx: &mut Context<Self>) {
+        let key = self.settings_key();
         Settings::update(cx, |s| {
-            let d = s.displays.entry(VIEW_KEY.into()).or_insert_with(Display::timeline);
+            let d = s.displays.entry(key).or_insert_with(Display::timeline);
             match id {
                 "links" => d.links = !d.links,
                 "closed" => d.show_closed = !d.show_closed,
@@ -378,8 +448,9 @@ impl TimelineView {
 
     /// Sets the scale and saves it.
     pub fn set_scale(&mut self, scale: Scale, cx: &mut Context<Self>) {
+        let key = self.settings_key();
         Settings::update(cx, |s| {
-            s.displays.entry(VIEW_KEY.into()).or_insert_with(Display::timeline).scale = scale.into();
+            s.displays.entry(key).or_insert_with(Display::timeline).scale = scale.into();
         });
         self.plan.update(cx, |p, cx| p.set_scale(scale, cx));
         cx.notify();
@@ -387,22 +458,28 @@ impl TimelineView {
 
     /// Folds or unfolds a parent's sub-issues.
     pub fn fold(&mut self, key: String, cx: &mut Context<Self>) {
-        let mut folded = Self::folded(cx);
+        let mut folded = self.folded(cx);
         if !folded.remove(&key) {
             folded.insert(key);
         }
+        let view = self.settings_key();
         Settings::update(cx, |s| {
-            s.folded.insert(VIEW_KEY.into(), folded);
+            s.folded.insert(view, folded);
         });
         self.relayout(cx);
     }
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
-        let display = Self::display(cx);
-        let folded = Self::folded(cx);
+        let display = self.display(cx);
+        let folded = self.folded(cx);
         let laid = {
             let bar = self.bar.read(cx);
             let w = self.workspace.read(cx);
+            let chart = self.chart.as_ref().map(|id| w.chart(id).unwrap_or_else(|| Chart {
+                workspace: w.id.clone(),
+                name: String::new(),
+                rows: Vec::new(),
+            }));
             timeline(&Inputs {
                 replica: &w.replica,
                 pending: &w.pending,
@@ -411,6 +488,7 @@ impl TimelineView {
                 display: &display,
                 folded: &folded,
                 now: platform::now(),
+                chart: chart.as_ref(),
             })
         };
         let shown: BTreeSet<IssueId> = laid.rows.iter().map(|r| r.issue.clone()).collect();
@@ -465,7 +543,7 @@ impl TimelineView {
                 off += 1;
             }
         }
-        let note = (off > 0).then(|| SharedString::from(format!("{off} more not on the timeline")));
+        let note = (off > 0).then(|| SharedString::from(format!("{off} more not on {}", self.place())));
         self.plan.update(cx, |p, cx| p.set_ghosts(ghosts, note, cx));
     }
 
@@ -527,9 +605,12 @@ impl TimelineView {
                 self.overlay = Some(Overlay::Menu(*position));
                 self.push_selection(cx);
             }
-            PlanEvent::ContextMenu { .. }
-            | PlanEvent::Linking { .. }
-            | PlanEvent::Reordered { .. } => {}
+            PlanEvent::ContextMenu { target: MenuTarget::Link(id), position } => {
+                self.overlay = Some(Overlay::Link(*id, *position));
+                cx.notify();
+            }
+            PlanEvent::Reordered { rows, target } => self.reorder(rows, target, cx),
+            PlanEvent::Linking { .. } => {}
         }
     }
 
@@ -601,6 +682,356 @@ impl TimelineView {
             self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
             cx.notify();
         }
+    }
+
+    /// The chart shown, if this is a chart.
+    pub fn chart(&self) -> Option<&ChartId> {
+        self.chart.as_ref()
+    }
+
+    /// What the view is called in counts of issues off it.
+    fn place(&self) -> &'static str {
+        if self.chart.is_some() { "this chart" } else { "the timeline" }
+    }
+
+    /// Moves dragged rows on a chart (plan 10 §3.3). Before or after a row puts them beside it
+    /// under that row's parent; into a row makes them its last sub-issues. A row whose parent
+    /// changes is written as an inline edit, shown at once (D103); the order is the chart's.
+    fn reorder(&mut self, rows: &[IssueId], target: &RowTarget<IssueId>, cx: &mut Context<Self>) {
+        let Some(id) = self.chart.clone() else {
+            return;
+        };
+        let Some(chart) = self.workspace.read(cx).chart(&id) else {
+            return;
+        };
+        let tl = self.timeline(cx);
+        let (parent, after) = match target {
+            RowTarget::Into(t) => {
+                // After its last child on the chart, or the row itself when it has none.
+                let last = chart
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|r| !rows.contains(r) && tl.parent_of(r) == Some(t))
+                    .cloned();
+                (Some(t.clone()), Some(last.unwrap_or_else(|| t.clone())))
+            }
+            RowTarget::Before(t) | RowTarget::After(t) => {
+                let order: Vec<&IssueId> = chart.rows.iter().filter(|r| !rows.contains(r)).collect();
+                let at = order.iter().position(|r| *r == t).unwrap_or(order.len());
+                let after = match target {
+                    RowTarget::After(_) => Some(t.clone()),
+                    _ => at.checked_sub(1).map(|i| order[i].clone()),
+                };
+                (tl.parent_of(t).cloned(), after)
+            }
+        };
+        let moves: Vec<(IssueId, IssuePatch)> = rows
+            .iter()
+            .filter(|r| tl.parent_of(r) != parent.as_ref())
+            .map(|r| (r.clone(), IssuePatch { parent: Some(parent.clone()), ..IssuePatch::default() }))
+            .collect();
+        let edit = ChartEdit::Place { issues: rows.to_vec(), after };
+        self.workspace.update(cx, |w, cx| {
+            w.edit_chart(&id, edit, cx);
+            for (issue, patch) in moves {
+                w.edit(&issue, patch, cx);
+            }
+        });
+    }
+
+    /// Takes `issues` off the chart. Their sub-issues stay, moving up to the top level.
+    pub fn remove(&mut self, issues: Vec<IssueId>, cx: &mut Context<Self>) {
+        let Some(id) = self.chart.clone() else {
+            return;
+        };
+        self.workspace.update(cx, |w, cx| w.edit_chart(&id, ChartEdit::Remove(issues), cx));
+    }
+
+    /// Opens the workspace's issues not on the chart; a pick adds it with its sub-issues.
+    pub fn open_add_issues(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chart.clone() else {
+            return;
+        };
+        let items = {
+            let w = self.workspace.read(cx);
+            let on: BTreeSet<IssueId> = w.chart(&id).map(|c| c.rows.into_iter().collect()).unwrap_or_default();
+            issue_choices(&w.replica, |i| !on.contains(i))
+        };
+        let on_pick = move |t: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Chose(issue) = pick else {
+                return;
+            };
+            let issues = with_subtree(&t.workspace.read(cx).replica, &IssueId::from(issue.to_string()));
+            t.workspace.update(cx, |w, cx| w.edit_chart(&id, ChartEdit::Append(issues), cx));
+        };
+        let spec = menu::Spec { kind: Kind::One, placeholder: "Add an issue and its sub-issues…", at };
+        let menu = menu::open(items, spec, on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));
+        cx.notify();
+    }
+
+    /// Opens an issue picker; the pick is linked before (`predecessor`) or after the focused
+    /// issue, finish to start, through the scheduler (decision 5).
+    pub fn open_link_to(&mut self, predecessor: bool, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focused) = self.sel.focused.clone() else {
+            return;
+        };
+        let items = issue_choices(&self.workspace.read(cx).replica, |i| *i != focused);
+        let on_pick = move |t: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Chose(other) = pick else {
+                return;
+            };
+            let other = IssueId::from(other.to_string());
+            let (p, s) = if predecessor { (other, focused.clone()) } else { (focused.clone(), other) };
+            t.link(p, s, LinkKind::Fs, cx);
+        };
+        let placeholder = if predecessor { "Add predecessor…" } else { "Add successor…" };
+        let menu = menu::open(items, menu::Spec { kind: Kind::One, placeholder, at }, on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Picker(menu::Overlay::Menu(menu)));
+        cx.notify();
+    }
+
+    /// Changes a link's kind or lag, through the scheduler as a new link is (plan 10 §4.4).
+    fn relink(&mut self, link: u64, kind: LinkKind, lag_days: i32, cx: &mut Context<Self>) {
+        let Some(l) = self.timeline(cx).links.get(link as usize).cloned() else {
+            return;
+        };
+        if l.kind == kind && l.lag_days == lag_days {
+            return;
+        }
+        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+        let change = Change::Link { successor: l.successor, predecessor: l.predecessor, kind, lag_days };
+        if let Some(outcome) = self.push(&change, cx) {
+            self.propose(Preview { change, outcome }, cx);
+        }
+    }
+
+    /// Removes a link. Nothing moves, so it is written at once.
+    fn unlink(&mut self, link: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(l) = self.timeline(cx).links.get(link as usize).cloned() else {
+            return;
+        };
+        let change = Change::Unlink { successor: l.successor, predecessor: l.predecessor };
+        self.close_menu(window, cx);
+        if let Some(outcome) = self.push(&change, cx) {
+            self.propose(Preview { change, outcome }, cx);
+        }
+    }
+
+    /// A link's menu: its four kinds, its lag in days (negative for a lead), and Remove.
+    fn link_menu(&self, link: u64, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        let Some(l) = self.timeline(cx).links.get(link as usize).cloned() else {
+            return div().into_any_element();
+        };
+        let (from, to) = {
+            let w = self.workspace.read(cx);
+            (w.key_of(&l.predecessor).unwrap_or_default(), w.key_of(&l.successor).unwrap_or_default())
+        };
+        let kinds = [
+            (LinkKind::Fs, "Finish to start"),
+            (LinkKind::Ss, "Start to start"),
+            (LinkKind::Ff, "Finish to finish"),
+            (LinkKind::Sf, "Start to finish"),
+        ];
+        let lag = l.lag_days;
+        let step = |id: &'static str, icon: Icon, tip: &'static str, by: i32, cx: &mut Context<Self>| {
+            icon_action(id, icon, tip, cx).on_click(cx.listener(move |t, _, _, cx| {
+                if let Some(l) = t.timeline(cx).links.get(link as usize).cloned() {
+                    t.relink(link, l.kind, l.lag_days + by, cx);
+                }
+            }))
+        };
+        let lag_text = match lag {
+            0 => "No lag".to_owned(),
+            1 | -1 => format!("{lag:+} day"),
+            _ => format!("{lag:+} days"),
+        };
+        let lag_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(12.0))
+            .h(px(CONTROL_HEIGHT))
+            .child(div().flex_1().text_size(px(TEXT)).text_color(theme.text_secondary).child("Lag"))
+            .child(step("link-lag-less", Icon::Subtract, "A day less", -1, cx))
+            .child(
+                div()
+                    .min_w(px(56.0))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(TEXT))
+                    .text_color(theme.text_primary)
+                    .child(lag_text),
+            )
+            .child(step("link-lag-more", Icon::Add, "A day more", 1, cx));
+        let mut card = menu_card(cx)
+            .id("link-menu")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|t, _, window, cx| t.close_menu(window, cx)))
+            .child(menu_heading(format!("{from} → {to}"), cx));
+        for (ix, (kind, label)) in kinds.into_iter().enumerate() {
+            card = card.child(menu_item(ix, label, l.kind == kind, cx).on_click(cx.listener(move |t, _, window, cx| {
+                t.close_menu(window, cx);
+                t.relink(link, kind, lag, cx);
+            })));
+        }
+        let card = card
+            .child(menu_separator(cx))
+            .child(lag_row)
+            .child(menu_separator(cx))
+            .child(menu_item(4, "Remove link", false, cx).on_click(cx.listener(move |t, _, window, cx| t.unlink(link, window, cx))));
+        floating("link-menu", Some(at), Anchor::TopLeft, card, cx)
+    }
+
+    /// Opens "Add to chart…" for the marked or focused issues.
+    pub fn open_add_to_chart(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.targets();
+        if let Some(o) = open_add_to_chart(&self.workspace.clone(), targets, at, Self::close, window, cx) {
+            self.overlay = Some(Overlay::Picker(o));
+            cx.notify();
+        }
+    }
+
+    /// Starts editing the chart's name in place.
+    pub fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chart) = self.chart.as_ref().and_then(|id| self.workspace.read(cx).chart(id)) else {
+            return;
+        };
+        let mut field = TextField::new("Untitled chart", cx).font_size(px(HEADING));
+        fill(&mut field, &chart.name);
+        self.name = Some(field);
+        self.overlay = None;
+        self.name_focus.focus(window, cx);
+        // As Linear: leaving the editor keeps what was typed.
+        self.name_blur = Some(cx.on_blur(&self.name_focus, window, |t, window, cx| t.commit_name(window, cx)));
+        cx.notify();
+    }
+
+    /// Ends the name edit, saving a changed, non-blank name.
+    fn commit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.name.take() else {
+            return;
+        };
+        self.name_blur = None;
+        self.home.focus(window, cx);
+        let name = field.text.trim().to_owned();
+        if let Some(id) = self.chart.clone() {
+            let old = self.workspace.read(cx).chart(&id).map(|c| c.name);
+            if !name.is_empty() && old.as_deref() != Some(name.as_str()) {
+                self.workspace.update(cx, |w, cx| w.edit_chart(&id, ChartEdit::Rename(name), cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" | "escape" => self.commit_name(window, cx),
+            _ => {
+                if let Some(field) = &mut self.name
+                    && field.handle_key_down(event, cx)
+                {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Deletes the chart and goes back to the timeline.
+    pub fn delete_chart(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.chart.clone() else {
+            return;
+        };
+        self.workspace.update(cx, |w, cx| w.delete_chart(&id, cx));
+        navigate(Route::Timeline { ws: self.slug.clone(), q: String::new() }, cx);
+    }
+
+    /// The chart's "…" menu: rename and delete.
+    fn chart_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let card = menu_card(cx)
+            .id("chart-menu")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|t, _, window, cx| t.close_menu(window, cx)))
+            .child(menu_item(0, "Rename", false, cx).on_click(cx.listener(|t, _, window, cx| t.edit_name(window, cx))))
+            .child(menu_item(1, "Add issues…", false, cx).on_click(cx.listener(move |t, _, window, cx| {
+                t.overlay = None;
+                t.open_add_issues(Some(at), window, cx);
+            })))
+            .child(menu_separator(cx))
+            .child(menu_item(2, "Delete chart", false, cx).on_click(cx.listener(|t, _, window, cx| {
+                t.close_menu(window, cx);
+                t.delete_chart(cx);
+            })));
+        floating("chart-menu", Some(at), Anchor::TopLeft, card, cx)
+    }
+
+    /// The chart's header: its name, edited in place, and its menu.
+    fn chart_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        let name = self
+            .chart
+            .as_ref()
+            .and_then(|id| self.workspace.read(cx).chart(id))
+            .map(|c| c.name)
+            .unwrap_or_default();
+        let title: AnyElement = match &self.name {
+            Some(field) => release_outside(div(), &self.name_focus)
+                .id("chart-name-editor")
+                .min_w(px(160.0))
+                .cursor_text()
+                .track_focus(&self.name_focus)
+                .on_key_down(cx.listener(Self::on_name_key))
+                .child(field.input_element(&self.name_focus, cx.entity().downgrade()))
+                .into_any_element(),
+            None => div()
+                .id("chart-name")
+                .text_size(px(HEADING))
+                .text_color(theme.text_primary)
+                .cursor_text()
+                .on_click(cx.listener(|t, _, window, cx| t.edit_name(window, cx)))
+                .child(SharedString::from(name))
+                .into_any_element(),
+        };
+        let more = icon_action("chart-more", Icon::ChevronDown, "Chart options", cx)
+            .on_click(cx.listener(|t, e: &gpui::ClickEvent, _, cx| {
+                t.overlay = Some(Overlay::Chart(e.position()));
+                cx.notify();
+            }));
+        let add = icon_action("chart-add", Icon::Add, "Add issues", cx)
+            .on_click(cx.listener(|t, e: &gpui::ClickEvent, window, cx| t.open_add_issues(Some(e.position()), window, cx)));
+        // As the query bar's Display button.
+        let display = div()
+            .id("chart-display")
+            .flex_none()
+            .px(px(8.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme.border_primary)
+            .text_size(px(SMALL))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.selection_bg))
+            .on_click(cx.listener(|t, e: &gpui::ClickEvent, window, cx| t.open_display(Some(e.position()), window, cx)))
+            .child("Display");
+        div()
+            .h(px(44.0))
+            .px(px(16.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(title)
+            .child(more)
+            .child(div().flex_1())
+            .child(add)
+            .child(display)
+            .into_any_element()
     }
 
     /// Handles a key the root passed on. Returns whether it was the timeline's.
@@ -696,6 +1127,14 @@ impl TimelineView {
                 self.plan.update(cx, |p, cx| p.show_today(cx));
                 true
             }
+            Action::RemoveFromChart => {
+                let targets = self.targets();
+                if self.chart.is_none() || targets.is_empty() {
+                    return false;
+                }
+                self.remove(targets, cx);
+                true
+            }
             Action::ScaleOut | Action::ScaleIn => {
                 let scale = self.plan.read(cx).scale().step(action == Action::ScaleOut);
                 self.set_scale(scale, cx);
@@ -734,8 +1173,9 @@ impl TimelineView {
     /// Opens the display options: links, closed issues and how far back they reach.
     pub fn open_display(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let mut shown: Option<Display> = None;
+        let key = self.settings_key();
         let live: menu::Live = Box::new(move |cx| {
-            let display = Self::display(cx);
+            let display = display_of(&key, cx);
             if shown.as_ref() == Some(&display) {
                 return None;
             }
@@ -769,6 +1209,7 @@ impl TimelineView {
             menu_item(ix, label, false, cx).on_click(cx.listener(move |t, _, window, cx| f(t, window, cx)))
         };
         let field = |f: Field| -> MenuAction { Box::new(move |t, window, cx| t.open(f, Some(at), window, cx)) };
+        let on_chart = self.chart.is_some();
         let card = menu_card(cx)
             .id("timeline-menu")
             .occlude()
@@ -780,9 +1221,25 @@ impl TimelineView {
             .child(menu_separator(cx))
             .child(item(4, "Start date…", cx, field(Field::Start)))
             .child(item(5, "Target date…", cx, field(Field::Target)))
+            .child(item(6, "Add predecessor…", cx, Box::new(move |t, window, cx| t.open_link_to(true, Some(at), window, cx))))
+            .child(item(7, "Add successor…", cx, Box::new(move |t, window, cx| t.open_link_to(false, Some(at), window, cx))))
+            .child(menu_separator(cx))
+            .child(item(8, "Add to chart…", cx, Box::new(move |t, window, cx| t.open_add_to_chart(Some(at), window, cx))))
+            .when(on_chart, |card| {
+                card.child(item(
+                    9,
+                    "Remove from chart",
+                    cx,
+                    Box::new(|t, window, cx| {
+                        let targets = t.targets();
+                        t.close_menu(window, cx);
+                        t.remove(targets, cx);
+                    }),
+                ))
+            })
             .child(menu_separator(cx))
             .child(item(
-                6,
+                10,
                 "Open on GitHub",
                 cx,
                 Box::new(move |t, window, cx| {
@@ -793,7 +1250,7 @@ impl TimelineView {
                 }),
             ))
             .child(item(
-                7,
+                11,
                 "Copy link",
                 cx,
                 Box::new(move |t, window, cx| {
@@ -815,7 +1272,7 @@ impl TimelineView {
         let skipped = preview.outcome.skipped.len();
         let mut text = format!("Moves {moves} issue{}", if moves == 1 { "" } else { "s" });
         if off > 0 {
-            text.push_str(&format!(" · {off} not on the timeline"));
+            text.push_str(&format!(" · {off} not on {}", self.place()));
         }
         if skipped > 0 {
             text.push_str(&format!(" · {skipped} skipped"));
@@ -941,6 +1398,11 @@ impl Focusable for TimelineView {
 
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rename_on_open {
+            self.rename_on_open = false;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| this.update(cx, |t, cx| t.edit_name(window, cx)));
+        }
         let theme: std::sync::Arc<Theme> = theme(cx);
         let loading = self.workspace.read(cx).status == Status::Loading;
         let note = self.bar.read(cx).note(cx);
@@ -948,37 +1410,161 @@ impl Render for TimelineView {
         let overlay = match &self.overlay {
             Some(Overlay::Picker(o)) => Some(o.render(window)),
             Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
+            Some(Overlay::Link(link, at)) => Some(self.link_menu(*link, *at, cx)),
+            Some(Overlay::Chart(at)) => Some(self.chart_menu(*at, cx)),
             None => None,
         };
         let confirm = self.preview.clone().map(|p| self.confirm_bar(&p, cx));
         let body = if loading {
             crate::views::message("Loading…", cx)
+        } else if empty && self.chart.is_some() {
+            crate::views::message("No issues on this chart yet. Add some with + above, or Add to chart… on any issue.", cx)
         } else if empty {
             crate::views::message("No issues with dates match. Set a start or target date to see one here.", cx)
         } else {
             div().flex_1().min_h_0().child(self.plan.clone()).into_any_element()
         };
         let tools = self.tools(cx);
+        let header = match self.chart {
+            Some(_) => {
+                let header = self.chart_header(cx);
+                div().flex().flex_row().items_center().pr(px(12.0)).child(div().flex_1().min_w_0().child(header)).child(tools)
+            }
+            None => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .pr(px(12.0))
+                .child(div().flex_1().min_w_0().child(self.bar.clone()))
+                .child(tools),
+        };
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.bg_primary)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pr(px(12.0))
-                    .child(div().flex_1().min_w_0().child(self.bar.clone()))
-                    .child(tools),
-            )
-            .when_some(note, |page, (text, color)| {
+            .child(header)
+            .when_some(note.filter(|_| self.chart.is_none()), |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))
             })
             .child(body)
             .children(confirm)
             .children(overlay)
+    }
+}
+
+/// The workspace's issues that `keep` accepts, as picker choices by title, keyed by id.
+pub fn issue_choices(replica: &circular_client::Replica, keep: impl Fn(&IssueId) -> bool) -> Vec<Choice> {
+    let mut items: Vec<Choice> = replica
+        .issues
+        .values()
+        .filter(|i| keep(&i.id))
+        .filter_map(|i| {
+            let path = issue_path(replica, &i.id)?;
+            Some(Choice::new(i.id.to_string(), i.spec.title.clone()).hint(format!("{}#{}", path.repo, path.number)))
+        })
+        .collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items
+}
+
+/// `issue` and every sub-issue under it, depth first, siblings by number: what adding a parent
+/// to a chart adds (decision 3).
+pub fn with_subtree(replica: &circular_client::Replica, issue: &IssueId) -> Vec<IssueId> {
+    let mut children: std::collections::HashMap<&IssueId, Vec<(u64, &IssueId)>> = std::collections::HashMap::new();
+    for (id, head) in &replica.issues {
+        if let Some(p) = &head.spec.parent {
+            children.entry(p).or_default().push((head.spec.number, id));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![issue];
+    while let Some(at) = stack.pop() {
+        if out.contains(at) {
+            continue;
+        }
+        out.push(at.clone());
+        let mut kids = children.get(at).cloned().unwrap_or_default();
+        kids.sort();
+        stack.extend(kids.into_iter().rev().map(|(_, id)| id));
+    }
+    out
+}
+
+/// Opens "Add to chart…" for `issues` (decision 3): each chart, with the issues' sub-issues or
+/// without them, or a new chart holding them, which opens.
+pub fn open_add_to_chart<T: 'static>(
+    workspace: &Entity<WorkspaceState>,
+    issues: Vec<IssueId>,
+    at: Option<Point<Pixels>>,
+    close: fn(&mut T, EntityId, &mut Window, &mut Context<T>),
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Option<menu::Overlay> {
+    if issues.is_empty() {
+        return None;
+    }
+    let charts = workspace.read(cx).charts();
+    let mut items = vec![Choice::new("new", "New chart").section("Add to")];
+    items.extend(charts.iter().map(|(id, c)| Choice::new(format!("with:{id}"), c.name.clone()).section("Add to")));
+    items.extend(
+        charts.iter().map(|(id, c)| Choice::new(format!("alone:{id}"), c.name.clone()).section("Without sub-issues")),
+    );
+    let workspace = workspace.clone();
+    let on_pick = move |_: &mut T, pick: Pick, _: &mut Window, cx: &mut Context<T>| {
+        let Pick::Chose(choice) = pick else {
+            return;
+        };
+        let (how, id) = choice.split_once(':').unwrap_or((choice.as_ref(), ""));
+        let all = || {
+            let replica = &workspace.read(cx).replica;
+            let mut all: Vec<IssueId> = Vec::new();
+            for i in &issues {
+                for s in with_subtree(replica, i) {
+                    if !all.contains(&s) {
+                        all.push(s);
+                    }
+                }
+            }
+            all
+        };
+        match how {
+            "new" => {
+                let rows = all();
+                let task = workspace.update(cx, |w, cx| w.create_chart("Untitled chart".into(), rows, cx));
+                let slug = Session::get(cx).workspace(&workspace.read(cx).id).map(|w| w.slug.clone());
+                cx.spawn(async move |_, cx| {
+                    if let (Some(id), Some(ws)) = (task.await, slug) {
+                        cx.update(|cx| navigate(Route::Chart { ws, id }, cx));
+                    }
+                })
+                .detach();
+            }
+            "with" | "alone" => {
+                let Ok(id) = ChartId::parse(id) else {
+                    return;
+                };
+                let rows = if how == "with" { all() } else { issues.clone() };
+                let n = rows.len();
+                workspace.update(cx, |w, cx| w.edit_chart(&id, ChartEdit::Append(rows), cx));
+                let name = workspace.read(cx).chart(&id).map(|c| c.name).unwrap_or_default();
+                let what = if n == 1 { "1 issue".to_owned() } else { format!("{n} issues") };
+                Toasts::push(StateTone::Success, format!("Added {what} to {name}"), cx);
+            }
+            _ => {}
+        }
+    };
+    let spec = menu::Spec { kind: Kind::One, placeholder: "Add to chart…", at };
+    Some(menu::Overlay::Menu(menu::open(items, spec, on_pick, close, window, cx)))
+}
+
+impl TextFieldHost for TimelineView {
+    fn text_field(&mut self) -> Option<&mut TextField> {
+        self.name.as_mut()
+    }
+
+    fn text_field_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 }

@@ -961,6 +961,15 @@ impl BoardView {
     }
 
     /// Opens the picker for `field` over the marked cards, else the focused one.
+    /// Opens "Add to chart…" for the targets.
+    pub fn open_add_to_chart(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.targets();
+        if let Some(o) = crate::views::timeline::open_add_to_chart(&self.workspace.clone(), targets, at, Self::close, window, cx) {
+            self.overlay = Some(Overlay::Picker(o));
+            cx.notify();
+        }
+    }
+
     pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.targets();
         if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, at, Self::close, window, cx) {
@@ -1042,6 +1051,12 @@ impl BoardView {
             .child(item(4, "Estimate…", cx, field(Field::Estimate)))
             .child(item(5, "Cycle…", cx, field(Field::Cycle)))
             .child(item(6, "Target date…", cx, field(Field::Target)))
+            .child(item(
+                20,
+                "Add to chart…",
+                cx,
+                Box::new(move |v, window, cx| v.open_add_to_chart(Some(at), window, cx)),
+            ))
             .child(menu_separator(cx))
             .child(item(7, "Move to top", cx, to_end(true)))
             .child(item(8, "Move to bottom", cx, to_end(false)))

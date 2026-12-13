@@ -27,6 +27,8 @@ pub enum Command {
     /// Opens the picker for a property of the selection or the open issue.
     Edit(Field),
     EditDescription,
+    /// Adds the selection or the open issue to a chart.
+    AddToChart,
     Create,
     Shortcuts,
     Go(Route),
@@ -60,6 +62,9 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
         for f in Field::ALL {
             add("Selection", item(Command::Edit(f), format!("Change {}…", f.label().to_lowercase())));
         }
+    }
+    if c.has_target {
+        add("Selection", item(Command::AddToChart, "Add to chart…".into()));
     }
     if c.has_issue {
         add("Selection", item(Command::EditDescription, "Edit the description".into()));

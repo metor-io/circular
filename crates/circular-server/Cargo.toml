@@ -47,6 +47,7 @@ web = ["dep:rust-embed"]
 [dev-dependencies]
 circular-ui.workspace = true
 metor-gpui.workspace = true
+jiff = "0.2"
 gpui = { workspace = true, features = ["test-support"] }
 circular-github = { workspace = true, features = ["testing"] }
 sqlx = { workspace = true, features = ["migrate"] }

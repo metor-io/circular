@@ -223,6 +223,15 @@ impl IssueView {
         true
     }
 
+    /// Opens "Add to chart…" for this issue.
+    pub fn open_add_to_chart(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let issues = vec![self.issue.clone()];
+        if let Some(o) = crate::views::timeline::open_add_to_chart(&self.workspace.clone(), issues, at, Self::close, window, cx) {
+            self.overlay = Some(o);
+            cx.notify();
+        }
+    }
+
     /// Opens the picker for `field`: at `at` when a click opened it, otherwise centered.
     pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();

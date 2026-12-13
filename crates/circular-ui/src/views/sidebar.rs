@@ -1,12 +1,12 @@
 //! The sidebar (plan 07 §4.3): the workspace switcher, the workspace's views, then settings and
 //! the account. Collapsed (`[`), it is a rail of icons.
 
-use gpui::{Entity, IntoElement, div, prelude::*, px};
+use gpui::{Entity, IntoElement, SharedString, div, prelude::*, px};
 use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, side_tab, side_tabs, theme};
 
 use crate::app::{Root, navigate};
 use crate::settings::Settings;
-use crate::views::common::collapse_toggle;
+use crate::views::common::{collapse_toggle, icon_action};
 use crate::route::{MyTab, Route, Section, SettingsTab};
 use crate::session::Session;
 use crate::workspace::WorkspaceState;
@@ -25,6 +25,13 @@ pub fn sidebar(
     let slug = current.map(|w| w.slug.clone());
     let section = route.section();
     let login = session.me.as_ref().map(|m| m.login.clone()).unwrap_or_default();
+    let charts: Vec<(circular_types::ChartId, String)> = workspace
+        .map(|w| w.read(cx).charts().into_iter().map(|(id, c)| (id, c.name)).collect())
+        .unwrap_or_default();
+    let shown_chart = match route {
+        Route::Chart { id, .. } => Some(id.clone()),
+        _ => None,
+    };
 
     let header = div()
         .id("workspace-switcher")
@@ -109,13 +116,36 @@ pub fn sidebar(
             section == Section::Board,
             ws_route(|ws| Route::Board { ws, q: String::new() }),
         ))
-        .child(page(
-            "timeline",
-            "Timeline",
-            Icon::Chart,
-            section == Section::Timeline,
-            ws_route(|ws| Route::Timeline { ws, q: String::new() }),
-        ))
+        .child({
+            let tab = page(
+                "timeline",
+                "Timeline",
+                Icon::Chart,
+                section == Section::Timeline && shown_chart.is_none(),
+                ws_route(|ws| Route::Timeline { ws, q: String::new() }),
+            );
+            if compact || slug.is_none() {
+                tab
+            } else {
+                tab.end(icon_action("new-chart", Icon::Add, "New chart", cx).on_click(cx.listener(|root, _, _, cx| {
+                    cx.stop_propagation();
+                    root.new_chart(cx);
+                })))
+            }
+        })
+        // Charts, by name, under the timeline (plan 10 §4.1).
+        .children(charts.into_iter().filter(|_| !compact).map(|(id, name)| {
+            let active = shown_chart.as_ref() == Some(&id);
+            let to = slug.clone().map(|ws| Route::Chart { ws, id: id.clone() });
+            side_tab(SharedString::from(format!("chart-{id}")), name)
+                .indent(22.0)
+                .active(active)
+                .on_click(move |_, _, cx| {
+                    if let Some(to) = to.clone() {
+                        navigate(to, cx);
+                    }
+                })
+        }))
         // Later plans' views, shown so the shape of the app is clear.
         .child(page("cycles", "Cycles", Icon::Loop, false, None))
         .child(div().flex_1())

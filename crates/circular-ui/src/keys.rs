@@ -72,6 +72,8 @@ pub enum Action {
     /// A wider or a narrower timeline scale.
     ScaleOut,
     ScaleIn,
+    /// Takes the marked or focused issues off the chart shown.
+    RemoveFromChart,
 }
 
 /// A modifier a binding needs.
@@ -213,6 +215,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["t"], N, T, "Today", A::Today),
     Binding::new(&["-"], N, T, "Zoom out", A::ScaleOut),
     Binding::new(&["="], N, T, "Zoom in", A::ScaleIn),
+    Binding::new(&["backspace"], N, T, "Remove from the chart", A::RemoveFromChart),
     Binding::new(&["s"], N, T, "Status", A::Edit(Field::Status)),
     Binding::new(&["p"], N, T, "Priority", A::Edit(Field::Priority)),
     Binding::new(&["a"], N, T, "Assignees", A::Edit(Field::Assignees)),

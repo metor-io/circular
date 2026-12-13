@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use circular_types::Slug;
+use circular_types::{ChartId, Slug};
 use url::form_urlencoded;
 
 /// Which issues `/{slug}/issues` lists.
@@ -138,6 +138,11 @@ pub enum Route {
         ws: Slug,
         q: String,
     },
+    /// A named chart (plan 10 §3): chosen issues in an order the user drags.
+    Chart {
+        ws: Slug,
+        id: ChartId,
+    },
     Issue {
         ws: Slug,
         issue: IssuePath,
@@ -179,6 +184,7 @@ impl Route {
             | Self::MyIssues { ws, .. }
             | Self::Board { ws, .. }
             | Self::Timeline { ws, .. }
+            | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => Some(ws),
             _ => None,
@@ -193,6 +199,7 @@ impl Route {
             | Self::MyIssues { ws, .. }
             | Self::Board { ws, .. }
             | Self::Timeline { ws, .. }
+            | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => *ws = slug,
             _ => {}
@@ -205,7 +212,7 @@ impl Route {
             Self::Issues { .. } | Self::Issue { .. } => Section::Issues,
             Self::MyIssues { .. } => Section::MyIssues,
             Self::Board { .. } => Section::Board,
-            Self::Timeline { .. } => Section::Timeline,
+            Self::Timeline { .. } | Self::Chart { .. } => Section::Timeline,
             Self::WorkspaceSettings { .. } => Section::Settings,
             Self::Account => Section::Account,
             _ => Section::None,
@@ -223,6 +230,7 @@ impl Route {
             Self::MyIssues { .. } => "My issues".into(),
             Self::Board { .. } => "Board".into(),
             Self::Timeline { .. } => "Timeline".into(),
+            Self::Chart { .. } => "Chart".into(),
             Self::Issue { issue, .. } => format!("{}#{}", issue.repo, issue.number),
             Self::WorkspaceSettings { tab, .. } => format!("{} settings", tab.label()),
             Self::NotFound(_) => "Not found".into(),
@@ -271,6 +279,10 @@ impl Route {
             ["timeline"] => Self::Timeline {
                 ws,
                 q: param("q").unwrap_or_default().to_string(),
+            },
+            ["chart", id] => match ChartId::parse(id) {
+                Ok(id) => Self::Chart { ws, id },
+                Err(_) => not_found(),
             },
             ["issue", owner, repo, number] => match number.parse() {
                 Ok(number) if number > 0 => Self::Issue {
@@ -339,6 +351,7 @@ impl fmt::Display for Route {
                 let query = form_urlencoded::Serializer::new(String::new()).append_pair("q", q).finish();
                 write!(f, "/{ws}/timeline?{query}")
             }
+            Self::Chart { ws, id } => write!(f, "/{ws}/chart/{id}"),
             Self::Issue { ws, issue } => write!(
                 f,
                 "/{ws}/issue/{}/{}/{}",
@@ -398,6 +411,10 @@ mod tests {
             Route::Timeline {
                 ws: ws.clone(),
                 q: "label:ui".into(),
+            },
+            Route::Chart {
+                ws: ws.clone(),
+                id: ChartId::parse("chart_01M9NENMH02WFTXTPVX3XY7YXT").unwrap(),
             },
             Route::Issue {
                 ws: ws.clone(),

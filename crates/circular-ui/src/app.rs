@@ -113,6 +113,8 @@ pub struct Root {
     board: Option<Entity<BoardView>>,
     /// The timeline, kept while the workspace is, as the board is.
     timeline: Option<Entity<TimelineView>>,
+    /// A chart just created, whose name opens for editing when its page does.
+    new_chart: Option<circular_types::ChartId>,
     /// The issue over the list, while peeked.
     peek: Option<Entity<IssueView>>,
     /// The issue page, while the route is one.
@@ -159,6 +161,7 @@ impl Root {
             list: None,
             board: None,
             timeline: None,
+            new_chart: None,
             peek: None,
             issue: None,
             create: None,
@@ -207,7 +210,7 @@ impl Root {
 
     /// The timeline, while the route shows it.
     pub fn shown_timeline(&self) -> Option<&Entity<TimelineView>> {
-        self.timeline.as_ref().filter(|_| matches!(self.route, Route::Timeline { .. }))
+        self.timeline.as_ref().filter(|_| matches!(self.route, Route::Timeline { .. } | Route::Chart { .. }))
     }
 
     /// The board, while the route shows it.
@@ -574,23 +577,59 @@ impl Root {
     /// Keeps the timeline in step with the route, as [`sync_board`](Self::sync_board) does the
     /// board.
     fn sync_timeline(&mut self, cx: &mut Context<Self>) {
-        let (Some(workspace), Route::Timeline { ws, q }) = (self.workspace.clone(), &self.route) else {
+        // The workspace timeline and each chart are their own view, with their own folds and
+        // display.
+        let (ws, q, chart) = match &self.route {
+            Route::Timeline { ws, q } => (ws, q.clone(), None),
+            Route::Chart { ws, id } => (ws, String::new(), Some(id.clone())),
+            _ => return,
+        };
+        let Some(workspace) = self.workspace.clone() else {
             return;
         };
         if let Some(timeline) = &self.timeline
             && timeline.read(cx).slug() == ws
+            && timeline.read(cx).chart() == chart.as_ref()
         {
-            let q = q.clone();
             timeline.update(cx, |t, cx| t.set_query(&q, cx));
             return;
         }
-        let (slug, q, home) = (ws.clone(), q.clone(), self.focus.clone());
-        let timeline = cx.new(|cx| TimelineView::new(workspace, slug, &q, home, cx));
+        let (slug, home) = (ws.clone(), self.focus.clone());
+        let rename = chart.is_some() && self.new_chart.as_ref() == chart.as_ref();
+        if rename {
+            self.new_chart = None;
+        }
+        let timeline = cx.new(|cx| {
+            let mut t = TimelineView::new(workspace, slug, &q, chart, home, cx);
+            t.rename_on_open = rename;
+            t
+        });
         cx.subscribe(&timeline, |root, _, event: &PageEvent, cx| match event {
             PageEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
         })
         .detach();
         self.timeline = Some(timeline);
+    }
+
+    /// Creates "Untitled chart" and opens it with its name in edit (plan 10 §4.1).
+    pub fn new_chart(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let Some(ws) = Session::get(cx).workspace(&workspace.read(cx).id).map(|w| w.slug.clone()) else {
+            return;
+        };
+        let task = workspace.update(cx, |w, cx| w.create_chart("Untitled chart".into(), Vec::new(), cx));
+        cx.spawn(async move |root, cx| {
+            let Some(id) = task.await else {
+                return;
+            };
+            let _ = root.update(cx, |root, cx| {
+                root.new_chart = Some(id.clone());
+                navigate(Route::Chart { ws, id }, cx);
+            });
+        })
+        .detach();
     }
 
     /// Opens the workspace switcher at `at`, as metor-panel's right-click menus.
@@ -764,6 +803,17 @@ impl Root {
                     view.update(cx, |v, cx| v.act(Action::EditDescription, window, cx));
                 }
             }
+            Command::AddToChart => {
+                if let Some(view) = self.peek.clone().or_else(|| self.issue.clone()) {
+                    view.update(cx, |v, cx| v.open_add_to_chart(None, window, cx));
+                } else if let Some(list) = self.list.clone() {
+                    list.update(cx, |l, cx| l.open_add_to_chart(None, window, cx));
+                } else if let Some(board) = self.shown_board().cloned() {
+                    board.update(cx, |b, cx| b.open_add_to_chart(None, window, cx));
+                } else if let Some(timeline) = self.shown_timeline().cloned() {
+                    timeline.update(cx, |t, cx| t.open_add_to_chart(None, window, cx));
+                }
+            }
             Command::Create => self.open_create(window, cx),
             Command::Shortcuts => {
                 self.sheet = true;
@@ -887,7 +937,7 @@ impl Root {
         let body = match &self.route {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
             Route::Board { .. } => self.board.clone().map(IntoElement::into_any_element),
-            Route::Timeline { .. } => self.timeline.clone().map(IntoElement::into_any_element),
+            Route::Timeline { .. } | Route::Chart { .. } => self.timeline.clone().map(IntoElement::into_any_element),
             Route::Account | Route::Setup | Route::WorkspaceSettings { .. } => {
                 self.form_page.as_ref().map(FormPage::element)
             }

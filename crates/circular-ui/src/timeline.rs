@@ -12,7 +12,7 @@ use circular_client::{Pending, Replica};
 use circular_types::meta::{LinkKind, MetaState};
 use circular_types::query::Resolved;
 use circular_types::schedule::{Graph, LinkEnd, LinkState, Task};
-use circular_types::{IssueId, IssueRef, IssueState, OptionId, StatusCategory};
+use circular_types::{Chart, IssueId, IssueRef, IssueState, OptionId, StatusCategory};
 
 use crate::layout::{Display, Entry, entries, ordered_statuses};
 
@@ -29,6 +29,8 @@ pub struct Inputs<'a> {
     pub folded: &'a BTreeSet<String>,
     /// Now, for the window closed issues show within.
     pub now: DateTime<Utc>,
+    /// The chart shown, whose members and order replace the query's (plan 10 §3).
+    pub chart: Option<&'a Chart>,
 }
 
 /// One row: an issue, at its depth in the tree.
@@ -91,11 +93,29 @@ pub struct Timeline {
     pub links: Vec<Link>,
     /// Every issue in the Project, not only those shown, so a push reaches issues off the view.
     pub graph: Graph,
+    /// On a chart, the first row of the Unscheduled section: members with no dates at all.
+    pub unscheduled: Option<usize>,
 }
 
 impl Timeline {
     pub fn row(&self, issue: &IssueId) -> Option<&Row> {
         self.rows.iter().find(|r| r.issue == *issue)
+    }
+
+    /// Whether `row` is shown under `ancestor`: among the rows after it that are deeper.
+    pub fn descends(&self, row: &IssueId, ancestor: &IssueId) -> bool {
+        let Some(at) = self.rows.iter().position(|r| r.issue == *ancestor) else {
+            return false;
+        };
+        let depth = self.rows[at].depth;
+        self.rows[at + 1..].iter().take_while(|r| r.depth > depth).any(|r| r.issue == *row)
+    }
+
+    /// The shown parent of `row`: the nearest shallower row above it.
+    pub fn parent_of(&self, row: &IssueId) -> Option<&IssueId> {
+        let at = self.rows.iter().position(|r| r.issue == *row)?;
+        let depth = self.rows[at].depth;
+        self.rows[..at].iter().rev().find(|r| r.depth < depth).map(|r| &r.issue)
     }
 
     /// Whether `issue` is a row.
@@ -134,113 +154,132 @@ fn refs(replica: &Replica) -> HashMap<IssueRef, IssueId> {
     out
 }
 
-/// Builds the timeline (decision 4): open issues with a start or a target, and closed ones
-/// that closed within the display's completed window when it shows closed issues, filtered by
-/// the query. Each sits under its parent, which shows for its sake even when it has no dates
-/// or doesn't match. Siblings are ordered by their first day, then their last, then key.
-pub fn timeline(i: &Inputs) -> Timeline {
-    let statuses: Vec<(String, StatusCategory)> =
-        ordered_statuses(i.replica).into_iter().map(|(id, c, _)| (id, c)).collect();
-    let since = i.display.completed.days().map(|d| i.now - Duration::days(d));
-    let hits: Option<HashSet<&IssueId>> = i.results.map(|r| r.iter().collect());
-    let all = entries(i.replica, i.pending);
-    let closed_of = |e: &Entry| matches!(e.issue.state, IssueState::Closed { .. });
+/// Each parent's shown children, in display order; `None` holds the top level.
+type Children<'a> = HashMap<Option<&'a IssueId>, Vec<&'a IssueId>>;
 
-    let lookup = refs(i.replica);
-    let graph = Graph::new(all.iter().map(|e| task(e, closed_of(e))), |r| lookup.get(r).cloned());
-
-    let by_id: HashMap<&IssueId, &Entry> = all.iter().map(|e| (e.id, e)).collect();
-    let dated = |e: &Entry| e.item.start.is_some() || e.item.target.is_some();
-    let in_window = |e: &Entry| {
-        if !closed_of(e) {
-            return true;
-        }
-        i.display.show_closed && since.zip(e.issue.closed_at).is_none_or(|(since, at)| at >= since)
-    };
-    let matched: Vec<&IssueId> = all
-        .iter()
-        .filter(|e| dated(e) && in_window(e))
-        .filter(|e| i.query.is_none_or(|q| q.matches(e.id, &e.issue, &e.item)))
-        .filter(|e| hits.as_ref().is_none_or(|h| h.contains(e.id)))
-        .map(|e| e.id)
-        .collect();
-
-    // The matched issues and their ancestors, as a tree.
-    let mut shown: HashSet<&IssueId> = HashSet::new();
-    let mut children: HashMap<Option<&IssueId>, Vec<&IssueId>> = HashMap::new();
-    for &id in &matched {
-        let mut at = id;
-        while shown.insert(at) {
-            let parent = by_id.get(at).and_then(|e| e.issue.parent.as_ref()).filter(|p| by_id.contains_key(p));
-            children.entry(parent).or_default().push(at);
-            match parent {
-                Some(p) => at = p,
-                None => break,
-            }
+/// An issue's extent: its own dates and every shown descendant's, for brackets and ordering.
+fn extent<'a>(
+    id: &'a IssueId,
+    by_id: &HashMap<&'a IssueId, &Entry<'a>>,
+    children: &Children<'a>,
+    memo: &mut HashMap<&'a IssueId, Option<(NaiveDate, NaiveDate)>>,
+) -> Option<(NaiveDate, NaiveDate)> {
+    if let Some(done) = memo.get(id) {
+        return *done;
+    }
+    // Marked first, so a loop in the data ends rather than recursing forever.
+    memo.insert(id, None);
+    let own = by_id.get(id).and_then(|e| match (e.item.start, e.item.target) {
+        (Some(s), Some(t)) => Some((s, t.max(s))),
+        (Some(d), None) | (None, Some(d)) => Some((d, d)),
+        (None, None) => None,
+    });
+    let mut span = own;
+    for c in children.get(&Some(id)).into_iter().flatten() {
+        if let Some((s, t)) = extent(c, by_id, children, memo) {
+            span = Some(span.map_or((s, t), |(a, b)| (a.min(s), b.max(t))));
         }
     }
+    memo.insert(id, span);
+    span
+}
 
-    // Each issue's extent, its own dates and its descendants', for brackets and ordering.
-    fn extent<'a>(
-        id: &'a IssueId,
-        by_id: &HashMap<&'a IssueId, &Entry<'a>>,
-        children: &HashMap<Option<&'a IssueId>, Vec<&'a IssueId>>,
-        memo: &mut HashMap<&'a IssueId, Option<(NaiveDate, NaiveDate)>>,
-    ) -> Option<(NaiveDate, NaiveDate)> {
-        if let Some(done) = memo.get(id) {
-            return *done;
-        }
-        let own = by_id.get(id).and_then(|e| match (e.item.start, e.item.target) {
-            (Some(s), Some(t)) => Some((s, t.max(s))),
-            (Some(d), None) | (None, Some(d)) => Some((d, d)),
-            (None, None) => None,
-        });
-        let mut span = own;
-        for c in children.get(&Some(id)).into_iter().flatten() {
-            if let Some((s, t)) = extent(c, by_id, children, memo) {
-                span = Some(span.map_or((s, t), |(a, b)| (a.min(s), b.max(t))));
-            }
-        }
-        memo.insert(id, span);
-        span
-    }
-    let mut memo = HashMap::new();
-    for &id in &shown {
-        extent(id, &by_id, &children, &mut memo);
-    }
-    let number = |id: &IssueId| i.replica.issues.get(id).map_or(0, |h| h.spec.number);
-    for list in children.values_mut() {
-        list.sort_by_key(|id| {
-            let span = memo.get(id).copied().flatten();
-            (span.map(|s| s.0), span.map(|s| s.1), number(id), (*id).clone())
-        });
-        list.dedup();
-    }
-
-    let mut rows = Vec::with_capacity(shown.len());
-    let mut stack: Vec<(&IssueId, u8)> = children.get(&None).into_iter().flatten().rev().map(|id| (*id, 0)).collect();
+/// The rows for `roots` and their unfolded descendants, depth first.
+fn emit<'a>(
+    roots: &[&'a IssueId],
+    children: &Children<'a>,
+    by_id: &HashMap<&'a IssueId, &Entry<'a>>,
+    memo: &HashMap<&'a IssueId, Option<(NaiveDate, NaiveDate)>>,
+    folded: &BTreeSet<String>,
+    statuses: &[(String, StatusCategory)],
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut seen: HashSet<&IssueId> = HashSet::new();
+    let mut stack: Vec<(&IssueId, u8)> = roots.iter().rev().map(|id| (*id, 0)).collect();
     while let Some((id, depth)) = stack.pop() {
         let Some(e) = by_id.get(id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
         let kids = children.get(&Some(id));
         let has_kids = kids.is_some_and(|k| !k.is_empty());
-        let folded = has_kids && i.folded.contains(&Row::fold_key_for(id));
+        let is_folded = has_kids && folded.contains(&Row::fold_key_for(id));
         rows.push(Row {
             issue: id.clone(),
             depth,
             start: e.item.start,
             target: e.item.target,
             summary: if has_kids { memo.get(id).copied().flatten() } else { None },
-            folded,
-            closed: closed_of(e),
+            folded: is_folded,
+            closed: matches!(e.issue.state, IssueState::Closed { .. }),
             status: e.item.status.clone(),
-            category: e.category(&statuses),
+            category: e.category(statuses),
         });
-        if has_kids && !folded {
+        if has_kids && !is_folded {
             for kid in kids.into_iter().flatten().rev() {
                 stack.push((kid, depth.saturating_add(1)));
             }
         }
     }
+    rows
+}
+
+/// A chart's rows (plan 10 §3.3): its members in the chart's order, each under its parent when
+/// the parent is a member too. Trees with no dates at all sit under Unscheduled, whose first
+/// row the second value gives.
+fn chart_rows<'a>(
+    i: &Inputs<'a>,
+    chart: &'a Chart,
+    by_id: &HashMap<&'a IssueId, &Entry<'a>>,
+    statuses: &[(String, StatusCategory)],
+) -> (Vec<Row>, Option<usize>) {
+    let closed = |id: &IssueId| by_id.get(id).is_some_and(|e| matches!(e.issue.state, IssueState::Closed { .. }));
+    let mut members: Vec<&IssueId> = Vec::new();
+    for id in &chart.rows {
+        // Members that left the Project are skipped, not dropped (plan 10 §3.2).
+        if by_id.contains_key(id) && (i.display.show_closed || !closed(id)) && !members.contains(&id) {
+            members.push(id);
+        }
+    }
+    let on: HashSet<&IssueId> = members.iter().copied().collect();
+    let mut children: Children = HashMap::new();
+    for &id in &members {
+        let parent = by_id.get(id).and_then(|e| e.issue.parent.as_ref()).filter(|p| on.contains(p));
+        children.entry(parent).or_default().push(id);
+    }
+    let mut memo = HashMap::new();
+    for &id in &members {
+        extent(id, by_id, &children, &mut memo);
+    }
+    let roots = children.get(&None).cloned().unwrap_or_default();
+    let (dated, undated): (Vec<&IssueId>, Vec<&IssueId>) =
+        roots.into_iter().partition(|id| memo.get(id).copied().flatten().is_some());
+    let mut rows = emit(&dated, &children, by_id, &memo, i.folded, statuses);
+    let unscheduled = (!undated.is_empty()).then_some(rows.len());
+    rows.extend(emit(&undated, &children, by_id, &memo, i.folded, statuses));
+    (rows, unscheduled)
+}
+
+/// Builds the timeline (decision 4): open issues with a start or a target, and closed ones
+/// that closed within the display's completed window when it shows closed issues, filtered by
+/// the query. Each sits under its parent, which shows for its sake even when it has no dates
+/// or doesn't match. Siblings are ordered by their first day, then their last, then key.
+///
+/// On a chart, its members show instead, in its order ([`chart_rows`]).
+pub fn timeline(i: &Inputs) -> Timeline {
+    let statuses: Vec<(String, StatusCategory)> =
+        ordered_statuses(i.replica).into_iter().map(|(id, c, _)| (id, c)).collect();
+    let all = entries(i.replica, i.pending);
+    let closed_of = |e: &Entry| matches!(e.issue.state, IssueState::Closed { .. });
+
+    let lookup = refs(i.replica);
+    let graph = Graph::new(all.iter().map(|e| task(e, closed_of(e))), |r| lookup.get(r).cloned());
+    let by_id: HashMap<&IssueId, &Entry> = all.iter().map(|e| (e.id, e)).collect();
+
+    let (rows, unscheduled) = match i.chart {
+        Some(chart) => chart_rows(i, chart, &by_id, &statuses),
+        None => (workspace_rows(i, &all, &by_id, &statuses), None),
+    };
 
     let on_rows: HashSet<&IssueId> = rows.iter().map(|r| &r.issue).collect();
     let links = graph
@@ -256,7 +295,59 @@ pub fn timeline(i: &Inputs) -> Timeline {
             })
         })
         .collect();
-    Timeline { rows, links, graph }
+    Timeline { rows, links, graph, unscheduled }
+}
+
+/// The workspace timeline's rows: the matched issues and their ancestors, siblings by date.
+fn workspace_rows<'a>(
+    i: &Inputs,
+    all: &'a [Entry<'a>],
+    by_id: &HashMap<&'a IssueId, &'a Entry<'a>>,
+    statuses: &[(String, StatusCategory)],
+) -> Vec<Row> {
+    let since = i.display.completed.days().map(|d| i.now - Duration::days(d));
+    let hits: Option<HashSet<&IssueId>> = i.results.map(|r| r.iter().collect());
+    let dated = |e: &Entry| e.item.start.is_some() || e.item.target.is_some();
+    let in_window = |e: &Entry| {
+        if !matches!(e.issue.state, IssueState::Closed { .. }) {
+            return true;
+        }
+        i.display.show_closed && since.zip(e.issue.closed_at).is_none_or(|(since, at)| at >= since)
+    };
+    let matched: Vec<&IssueId> = all
+        .iter()
+        .filter(|e| dated(e) && in_window(e))
+        .filter(|e| i.query.is_none_or(|q| q.matches(e.id, &e.issue, &e.item)))
+        .filter(|e| hits.as_ref().is_none_or(|h| h.contains(e.id)))
+        .map(|e| e.id)
+        .collect();
+    let mut shown: HashSet<&IssueId> = HashSet::new();
+    let mut children: Children = HashMap::new();
+    for &id in &matched {
+        let mut at = id;
+        while shown.insert(at) {
+            let parent = by_id.get(at).and_then(|e| e.issue.parent.as_ref()).filter(|p| by_id.contains_key(p));
+            children.entry(parent).or_default().push(at);
+            match parent {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+    }
+    let mut memo = HashMap::new();
+    for &id in &shown {
+        extent(id, by_id, &children, &mut memo);
+    }
+    let number = |id: &IssueId| i.replica.issues.get(id).map_or(0, |h| h.spec.number);
+    for list in children.values_mut() {
+        list.sort_by_key(|id| {
+            let span = memo.get(id).copied().flatten();
+            (span.map(|s| s.0), span.map(|s| s.1), number(id), (*id).clone())
+        });
+        list.dedup();
+    }
+    let roots = children.get(&None).cloned().unwrap_or_default();
+    emit(&roots, &children, by_id, &memo, i.folded, statuses)
 }
 
 #[cfg(test)]
@@ -269,11 +360,12 @@ mod tests {
         pending: Pending,
         display: Display,
         folded: BTreeSet<String>,
+        chart: Option<Chart>,
     }
 
     impl Fixture {
         fn new(issues: Vec<Issue_>) -> Self {
-            Self { replica: replica(&issues), pending: Pending::default(), display: Display::timeline(), folded: BTreeSet::new() }
+            Self { replica: replica(&issues), pending: Pending::default(), display: Display::timeline(), folded: BTreeSet::new(), chart: None }
         }
 
         fn timeline(&self) -> Timeline {
@@ -285,6 +377,7 @@ mod tests {
                 display: &self.display,
                 folded: &self.folded,
                 now: t(23),
+                chart: self.chart.as_ref(),
             })
         }
 
@@ -368,5 +461,29 @@ mod tests {
         let d: NaiveDate = "2026-12-09".parse().unwrap();
         assert_eq!(row.days(), Some((d, d)));
         assert!(!row.draggable());
+    }
+
+    #[test]
+    fn a_chart_shows_its_members_in_its_order_with_unscheduled_last() {
+        let id = |s: &str| IssueId::from(s.to_owned());
+        let mut f = Fixture::new(vec![
+            dated("a", "2026-12-20", "2026-12-22"),
+            dated("b", "2026-12-02", "2026-12-04"),
+            issue("p", Some("todo"), "a1"),
+            Issue_ { parent: Some("p"), ..dated("c", "2026-12-10", "2026-12-11") },
+            Issue_ { parent: Some("p"), ..issue("d", Some("todo"), "a1") },
+            issue("u", Some("todo"), "a1"),
+            dated("off", "2026-12-01", "2026-12-02"),
+        ]);
+        f.chart = Some(Chart {
+            workspace: f.replica.workspace.as_ref().unwrap().id.clone(),
+            name: "Plan".into(),
+            rows: ["u", "a", "d", "p", "b", "c", "gone"].map(id).to_vec(),
+        });
+        // The chart's order, not the dates'; children under a member parent; an undated
+        // child stays in its tree; the undated root goes last; a non-member and an unknown
+        // member don't show.
+        assert_eq!(f.show(), ["a", "p [10..11]", ">d", ">c", "b", "u"]);
+        assert_eq!(f.timeline().unscheduled, Some(5));
     }
 }
