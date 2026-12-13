@@ -9,6 +9,7 @@ mod reconcile;
 mod edit;
 mod fields;
 mod jobs;
+mod schedule;
 mod setup;
 mod status;
 pub(crate) mod store;

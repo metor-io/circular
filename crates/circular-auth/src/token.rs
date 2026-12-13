@@ -48,7 +48,8 @@ pub enum Operation {
     Write,
     /// A write with the installation token that any member may trigger (D28).
     SystemWrite,
-    /// Changing Circular-only state: views, charts, status categories, field mappings, access.
+    /// Changing Circular-only settings: status categories, field mappings, access. Charts and
+    /// views, which any member may edit (D9), are `Write`.
     Configure,
 }
 

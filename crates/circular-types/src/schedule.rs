@@ -22,12 +22,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{NaiveDate, TimeDelta};
+use serde::{Deserialize, Serialize};
 
 use crate::coded_diagnostic;
 use crate::codes::Code;
 use crate::ids::IssueId;
-use crate::issue::IssueRef;
+use crate::api::IssueHead;
+use crate::issue::{IssueRef, IssueState};
 use crate::meta::{LinkKind, Predecessor};
+use crate::project::ProjectItem;
+use crate::write::{IssuePatch, SetEdit};
 
 /// One issue as the scheduler sees it.
 ///
@@ -50,8 +54,27 @@ pub struct Task {
     pub predecessors: Vec<Predecessor>,
 }
 
+impl Task {
+    /// The task for issue `id`, from its head and its Project item, as the replica and the
+    /// store both hold them.
+    pub fn new(id: IssueId, head: &IssueHead, item: &ProjectItem) -> Self {
+        Self {
+            id,
+            start: item.start,
+            target: item.target,
+            closed: matches!(head.state, IssueState::Closed { .. }),
+            blocked_by: head.blocked_by.clone(),
+            predecessors: head
+                .meta
+                .meta()
+                .map(|m| m.predecessors)
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// A task's dates, both set. Both days are included (D49).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     /// The first day.
     pub start: NaiveDate,
@@ -70,7 +93,10 @@ impl Span {
 }
 
 /// An edit to push through the graph.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// On the wire it is tagged by `type`: `dates`, `link` or `unlink`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
     /// New dates for one issue.
     Dates {
@@ -93,8 +119,106 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// The issue the change is written to: the dated issue, or the link's successor, whose
+    /// dependencies and metadata block hold its links (D18).
+    pub fn issue(&self) -> &IssueId {
+        match self {
+            Self::Dates { issue, .. } => issue,
+            Self::Link { successor, .. } | Self::Unlink { successor, .. } => successor,
+        }
+    }
+
+    /// The edit that writes the change to [`Self::issue`], whose head is `head`.
+    ///
+    /// Dates set the Project's start and target. An FS link with no lag is a native "blocked
+    /// by"; any other kind or lag is a metadata predecessor naming `predecessor_ref`, and
+    /// writing either removes the other (D18). `resolve` matches the block's entries to the
+    /// predecessor. An invalid block is left alone unless the link needs an entry; then the
+    /// patch sets `predecessors` anyway, and validation refuses it (D40).
+    ///
+    /// Returns `None` when the link needs an entry and `predecessor_ref` is `None`. The patch is
+    /// empty when the issue already holds the change.
+    pub fn patch(
+        &self,
+        head: &IssueHead,
+        predecessor_ref: Option<&IssueRef>,
+        resolve: impl Fn(&IssueRef) -> Option<IssueId>,
+    ) -> Option<IssuePatch> {
+        let (predecessor, link) = match self {
+            Self::Dates { start, target, .. } => {
+                return Some(IssuePatch {
+                    start: Some(Some(*start)),
+                    target: Some(Some(*target)),
+                    ..IssuePatch::default()
+                });
+            }
+            Self::Link {
+                predecessor,
+                kind,
+                lag_days,
+                ..
+            } => (predecessor, Some((*kind, *lag_days))),
+            Self::Unlink { predecessor, .. } => (predecessor, None),
+        };
+        let native = link == Some((LinkKind::Fs, 0));
+        let mut patch = IssuePatch::default();
+        let blocked = head.blocked_by.contains(predecessor);
+        if native && !blocked {
+            patch.blocked_by = Some(SetEdit::Change {
+                add: vec![predecessor.clone()],
+                remove: Vec::new(),
+            });
+        } else if !native && blocked {
+            patch.blocked_by = Some(SetEdit::Change {
+                add: Vec::new(),
+                remove: vec![predecessor.clone()],
+            });
+        }
+        let entry = match link {
+            Some((kind, lag_days)) if !native => Some(Predecessor {
+                issue: predecessor_ref?.clone(),
+                kind,
+                lag_days,
+            }),
+            _ => None,
+        };
+        let names = |r: &IssueRef| {
+            resolve(r).as_ref() == Some(predecessor)
+                || predecessor_ref.is_some_and(|p| p.same_issue(r))
+        };
+        match head.meta.meta() {
+            Some(meta) => {
+                let mut preds: Vec<Predecessor> = meta
+                    .predecessors
+                    .iter()
+                    .filter(|p| !names(&p.issue))
+                    .cloned()
+                    .collect();
+                preds.extend(entry);
+                if preds != meta.predecessors {
+                    patch.predecessors = Some(preds);
+                }
+            }
+            None => patch.predecessors = entry.map(|e| vec![e]),
+        }
+        Some(patch)
+    }
+}
+
+impl Shift {
+    /// The edit that writes the move: the Project's start and target.
+    pub fn patch(&self) -> IssuePatch {
+        IssuePatch {
+            start: Some(Some(self.to.start)),
+            target: Some(Some(self.to.target)),
+            ..IssuePatch::default()
+        }
+    }
+}
+
 /// One issue a push moves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Shift {
     pub issue: IssueId,
     /// The span before the push.
@@ -104,7 +228,8 @@ pub struct Shift {
 }
 
 /// Why a push left an issue it reached where it was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
 pub enum Skip {
     /// The issue is closed (D49).
     Closed,
@@ -114,8 +239,8 @@ pub enum Skip {
     Stub,
 }
 
-/// What a push would do.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a push would do. The `schedule_stale` error carries the server's as its details.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     /// Every issue that moves, each once with its final span, in topological order so writes
     /// land predecessors first. The changed issue's own new dates are not listed.

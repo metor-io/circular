@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::chart::Chart;
 use crate::codes::Code;
 use crate::event::Event;
 use crate::github::{Comment, Label, Milestone, Repo, User};
@@ -167,6 +168,8 @@ pub enum SnapshotLine {
     Milestone(Object<Milestone>),
     /// A queued or recent write (D92).
     WriteJob(Object<WriteJob>),
+    /// A chart (plan 10 §3).
+    Chart(Object<Chart>),
     End {
         /// Object lines sent.
         count: u64,
@@ -191,6 +194,7 @@ pub enum AnyEvent {
     Label(Event<Label>),
     Milestone(Event<Milestone>),
     WriteJob(Event<WriteJob>),
+    Chart(Event<Chart>),
 }
 
 impl AnyEvent {
@@ -207,6 +211,7 @@ impl AnyEvent {
             Self::Label(e) => e.seq(),
             Self::Milestone(e) => e.seq(),
             Self::WriteJob(e) => e.seq(),
+            Self::Chart(e) => e.seq(),
         }
     }
 }

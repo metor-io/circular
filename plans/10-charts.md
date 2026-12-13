@@ -341,3 +341,34 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
    breaks them at the lowest-indexed waiting issue. `Cycle`'s path runs from the new link's
    successor to its predecessor along existing links.
 6. **`state` and `links`** call a link `Met` when a date it needs is missing.
+7. **`Chart` (step 2)** lives in `circular_types::chart` with `CreateChart` and `UpdateChart`;
+   `SnapshotLine::Chart` and `AnyEvent::Chart` carry it, after write jobs in the snapshot.
+   Repeated rows are dropped, keeping the first; the name is stored trimmed. `chart_stale`'s
+   details are `{"chart": <the current chart>}`, `chart_row_unknown`'s `{"issues": [...]}`. A
+   row already in the stored chart passes even if its issue left the Project (§3.2).
+8. **Chart writes are `Operation::Write`**, the members' level, since any member edits any
+   chart; `Configure` stays admin-only, and its doc no longer names charts. No GitHub token is
+   needed.
+9. **Creating a chart isn't overlaid.** It never waits on GitHub, so the view awaits the
+   `POST` and then shows the answer through `Pending::chart_saved` until the stream brings it.
+10. **The chart overlay keeps edits as operations** (`circular_client::ChartEdit`: rename,
+    place, append, remove) and sends one `PUT` per chart at a time, built from the newest chart
+    known, so a `chart_stale` refusal replays the edits on the chart it carries.
+11. **`ScheduleRequest.expect` is compared as a set**, by issue and spans, since the walk's
+    order between unrelated issues may differ when the client's graph holds issues the
+    server's doesn't. The job writes the server's order.
+12. **The server's graph** is the Project's issues with links (`blocked_by` non-empty or a valid
+    block), read through the partial index `objects_issue_linked` (migration 7), plus the
+    Project issues those links name and the change's issues, sorted by id as the replica is.
+    An issue with no links is never reached, so leaving it out changes no moves; skips can
+    differ (a stub where the client says undated), which is why only moves are compared.
+13. **A schedule job's units** are the change, then each move; `Change::patch` turns a change
+    into an `IssuePatch` against the issue as it stands when the unit runs, the same function
+    the client's overlay uses. An FS link with lag is written as a metadata entry alone, the
+    native link removed (§5.2). A unit with nothing to write counts as done. Bulk patches and
+    schedules share the batch loop (`run_units`). A retried schedule runs every unit again;
+    each is idempotent.
+14. **The request checks** the change's issue is in the workspace and a linked predecessor is
+    known; validates the change's patch as an inline edit (mapped dates, `DatesReversed`, a
+    metadata entry only on a valid block) and one move's; and needs the requester's token, as
+    a bulk edit does. `schedule_cycle` carries `{"path": [...]}`.

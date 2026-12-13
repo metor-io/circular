@@ -20,7 +20,7 @@ use circular_types::api::{
 };
 use circular_types::codes::Code;
 use circular_types::{
-    Comment, Event, Issue, Label, Member, Milestone, ObjectType, ProjectItem, Repo, Spec, User,
+    Chart, Comment, Event, Issue, Label, Member, Milestone, ObjectType, ProjectItem, Repo, Spec, User,
     Workspace, WorkspaceId, WriteJob,
 };
 use serde_json::Value;
@@ -348,6 +348,7 @@ impl Watcher {
                 AnyEvent::Member(typed::<Member>(row)?)
             }
             ObjectType::WriteJob if in_ws => AnyEvent::WriteJob(typed::<WriteJob>(row)?),
+            ObjectType::Chart if in_ws => AnyEvent::Chart(typed::<Chart>(row)?),
             ObjectType::ProjectItem if in_ws => {
                 if deleted {
                     if let Some(issue) = self.items.remove(id) {

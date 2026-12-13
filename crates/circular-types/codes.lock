@@ -20,6 +20,8 @@
 1019 slug_taken
 1020 schedule_cycle
 1021 link_self
+1022 chart_row_unknown
+1023 chart_name_empty
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -47,6 +49,8 @@
 3012 server_io
 3013 edit_conflict
 3014 model_invalid
+3015 chart_stale
+3016 schedule_stale
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited

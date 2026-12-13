@@ -11,6 +11,7 @@ pub use miette as __miette;
 
 pub mod api;
 pub mod auth;
+pub mod chart;
 pub mod codes;
 pub mod event;
 pub mod github;
@@ -42,11 +43,13 @@ pub use issue::{BadIssueRef, CloseReason, Issue, IssueRef, IssueState};
 pub use meta::{LinkKind, META_VERSION, Meta, MetaError, MetaState, Predecessor};
 pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
 pub use project::{FieldValue, Priority, ProjectItem};
-pub use reserved::{Chart, View};
+pub use chart::{Chart, CreateChart, UpdateChart};
+pub use reserved::View;
 pub use slug::{Slug, SlugError};
 pub use write::{
     BodyEdit, BulkPatch, CommentBody, CreateFields, CreateIssue, IssuePatch, JobFailure, JobKind,
-    JobState, Move, PatchError, SetEdit, StateChange, StatusSync, Workflow, WriteJob, WriteResult,
+    JobState, Move, PatchError, ScheduleRequest, SetEdit, StateChange, StatusSync, Workflow, WriteJob,
+    WriteResult,
 };
 pub use workspace::{
     Access, EstimateScale, FieldMapping, IssueFieldRef, Iteration, Member, MemberSources, PriorityField,

@@ -4,16 +4,17 @@
 //! what GitHub holds. A confirmed edit stays in the overlay until the replica has caught up with
 //! the versions the server returned, so the view never flickers back to the old value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use circular_types::api::IssueHead;
+use circular_types::schedule::{Change, Graph, Shift, Task};
 use circular_types::{
-    CreateIssue, IssueId, IssuePatch, IssueState, MetaState, ProjectItem, WorkspaceId, WriteResult,
-    position,
+    Chart, ChartId, CreateIssue, IssueId, IssuePatch, IssueState, MetaState, Object, ProjectItem,
+    UpdateChart, WorkspaceId, WriteResult, position,
 };
 
-use crate::Replica;
+use crate::{ChartEdit, Error, Replica};
 
 /// One pending edit's handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,12 +54,30 @@ struct Draft {
     landed: Option<IssueId>,
 }
 
+/// A chart edit not yet confirmed.
+#[derive(Clone, Debug, PartialEq)]
+struct ChartEntry {
+    id: PendingId,
+    chart: ChartId,
+    edit: ChartEdit,
+    /// Whether the request in flight carries it.
+    sent: bool,
+}
+
 /// Edits sent but not yet in the replica, and issues being created.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pending {
     next: u64,
     entries: Vec<Entry>,
     drafts: Vec<Draft>,
+    /// Chart edits, oldest first (D119).
+    chart_edits: Vec<ChartEntry>,
+    /// Charts as the server last answered, until the replica catches up with them.
+    chart_bases: BTreeMap<ChartId, Object<Chart>>,
+    /// Charts with a request in flight: one at a time, so each is based on the last.
+    chart_sending: BTreeSet<ChartId>,
+    /// Deleted charts, and whether the server has confirmed it.
+    chart_deletes: BTreeMap<ChartId, bool>,
 }
 
 impl Pending {
@@ -111,6 +130,14 @@ impl Pending {
 
     /// Drops confirmed edits the replica has caught up with. Call after applying frames.
     pub fn settle(&mut self, replica: &Replica) {
+        self.chart_bases.retain(|id, base| {
+            replica
+                .charts
+                .get(id)
+                .is_none_or(|c| c.version < base.version)
+        });
+        self.chart_deletes
+            .retain(|id, landed| !*landed || replica.charts.contains_key(id));
         self.drafts.retain(|d| {
             d.landed
                 .as_ref()
@@ -228,7 +255,11 @@ impl Pending {
 
     /// Whether no edit or draft is pending.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.drafts.is_empty()
+        self.entries.is_empty()
+            && self.drafts.is_empty()
+            && self.chart_edits.is_empty()
+            && self.chart_bases.is_empty()
+            && self.chart_deletes.is_empty()
     }
 
     /// Every card's board key as shown: the replica's, with pending moves and drafts.
@@ -275,6 +306,175 @@ impl Pending {
             }
         }
         Some(view)
+    }
+}
+
+/// Scheduling (plan 10 §5, D116).
+impl Pending {
+    /// Shows a schedule at once (D103): `change` on its issue, then each move's dates, as
+    /// pending edits. Returns their ids, to discard once the schedule's job has finished, as a
+    /// bulk edit's are. A link whose predecessor the replica doesn't hold isn't shown.
+    pub fn schedule(&mut self, replica: &Replica, change: &Change, moves: &[Shift]) -> Vec<PendingId> {
+        let mut shown = Vec::new();
+        let predecessor = match change {
+            Change::Dates { .. } => None,
+            Change::Link { predecessor, .. } | Change::Unlink { predecessor, .. } => {
+                replica.issue_ref(predecessor)
+            }
+        };
+        let patch = self.view(replica, change.issue()).and_then(|v| {
+            change.patch(&v.issue, predecessor.as_ref(), |r| replica.resolve(r))
+        });
+        if let Some(patch) = patch.filter(|p| !p.is_empty()) {
+            shown.extend(self.apply(replica, change.issue(), patch));
+        }
+        for m in moves {
+            shown.extend(self.apply(replica, &m.issue, m.patch()));
+        }
+        shown
+    }
+
+    /// The scheduling graph of the issues as shown: every Project issue in the replica with
+    /// the pending edits applied, in id order, as the server builds its own.
+    pub fn graph(&self, replica: &Replica) -> Graph {
+        let touched: BTreeSet<&IssueId> = self.entries.iter().map(|e| &e.issue).collect();
+        let tasks = replica.issues.iter().filter_map(|(id, head)| {
+            if touched.contains(id) {
+                let v = self.view(replica, id)?;
+                return Some(Task::new(id.clone(), &v.issue, &v.item));
+            }
+            let item = replica.item_of(id)?;
+            Some(Task::new(id.clone(), &head.spec, &item.spec))
+        });
+        Graph::new(tasks, |r| replica.resolve(r))
+    }
+}
+
+/// Charts (plan 10 §3, D119). Edits are kept as operations and sent one request at a time per
+/// chart, each against the version the last answer left, so a refusal as stale replays them on
+/// the newer chart.
+///
+/// The loop a view runs: [`Self::edit_chart`], then while [`Self::chart_request`] gives a
+/// request, send it with `PUT …/charts/{id}` and pass the answer to [`Self::chart_saved`].
+impl Pending {
+    /// The chart as the server last gave it: the replica's, or a newer answer.
+    fn chart_base<'a>(&'a self, replica: &'a Replica, id: &ChartId) -> Option<&'a Object<Chart>> {
+        let held = replica.charts.get(id);
+        match (held, self.chart_bases.get(id)) {
+            (Some(h), Some(b)) if b.version > h.version => Some(b),
+            (Some(h), _) => Some(h),
+            (None, b) => b,
+        }
+    }
+
+    /// Chart `id` as the user should see it, or `None` if there is none or it is being
+    /// deleted.
+    pub fn chart(&self, replica: &Replica, id: &ChartId) -> Option<Chart> {
+        if self.chart_deletes.contains_key(id) {
+            return None;
+        }
+        let mut chart = self.chart_base(replica, id)?.spec.clone();
+        for e in self.chart_edits.iter().filter(|e| e.chart == *id) {
+            e.edit.apply(&mut chart);
+        }
+        Some(chart)
+    }
+
+    /// Every chart as the user should see it.
+    pub fn charts(&self, replica: &Replica) -> BTreeMap<ChartId, Chart> {
+        replica
+            .charts
+            .keys()
+            .chain(self.chart_bases.keys())
+            .filter_map(|id| Some((id.clone(), self.chart(replica, id)?)))
+            .collect()
+    }
+
+    /// Shows `edit` on chart `id` at once. `None` if the chart isn't shown.
+    pub fn edit_chart(&mut self, replica: &Replica, id: &ChartId, edit: ChartEdit) -> Option<PendingId> {
+        self.chart(replica, id)?;
+        let pending = PendingId(self.next);
+        self.next += 1;
+        self.chart_edits.push(ChartEntry {
+            id: pending,
+            chart: id.clone(),
+            edit,
+            sent: false,
+        });
+        Some(pending)
+    }
+
+    /// The request that saves chart `id`'s unsent edits, or `None` when there are none or a
+    /// request for the chart is still in flight. Its edits count as sent until
+    /// [`Self::chart_saved`].
+    pub fn chart_request(&mut self, replica: &Replica, id: &ChartId) -> Option<UpdateChart> {
+        if self.chart_sending.contains(id)
+            || !self.chart_edits.iter().any(|e| e.chart == *id && !e.sent)
+        {
+            return None;
+        }
+        let base = self.chart_base(replica, id)?.version;
+        let chart = self.chart(replica, id)?;
+        for e in self.chart_edits.iter_mut().filter(|e| e.chart == *id) {
+            e.sent = true;
+        }
+        self.chart_sending.insert(id.clone());
+        Some(UpdateChart {
+            base_version: base,
+            name: chart.name,
+            rows: chart.rows,
+        })
+    }
+
+    /// Records the answer to chart `id`'s request, or a created chart, which then shows before
+    /// the stream brings it. A saved chart becomes the base of later edits; one refused as
+    /// `chart_stale` replays the edits on the chart the error carries; any other failure drops
+    /// them, which rolls the view back. Returns whether another request is due.
+    pub fn chart_saved(&mut self, id: &ChartId, result: Result<&Object<Chart>, &Error>) -> bool {
+        self.chart_sending.remove(id);
+        let base = match result {
+            Ok(chart) => {
+                self.chart_edits.retain(|e| !(e.chart == *id && e.sent));
+                Some(chart.clone())
+            }
+            Err(e) => match e.stale_chart() {
+                Some(current) => {
+                    for e in self.chart_edits.iter_mut().filter(|e| e.chart == *id) {
+                        e.sent = false;
+                    }
+                    Some(current)
+                }
+                None => {
+                    self.chart_edits.retain(|e| !(e.chart == *id && e.sent));
+                    None
+                }
+            },
+        };
+        if let Some(b) = base
+            && self.chart_bases.get(id).is_none_or(|o| o.version < b.version)
+        {
+            self.chart_bases.insert(id.clone(), b);
+        }
+        self.chart_edits.iter().any(|e| e.chart == *id)
+    }
+
+    /// Hides chart `id` at once, while `DELETE …/charts/{id}` runs.
+    pub fn delete_chart(&mut self, id: &ChartId) {
+        self.chart_deletes.insert(id.clone(), false);
+        self.chart_edits.retain(|e| e.chart != *id);
+    }
+
+    /// Records the answer to deleting chart `id`: a failure shows it again.
+    pub fn chart_deleted(&mut self, id: &ChartId, result: Result<(), &Error>) {
+        match result {
+            Ok(()) => {
+                self.chart_deletes.insert(id.clone(), true);
+                self.chart_bases.remove(id);
+            }
+            Err(_) => {
+                self.chart_deletes.remove(id);
+            }
+        }
     }
 }
 

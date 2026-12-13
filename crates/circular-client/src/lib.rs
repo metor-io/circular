@@ -3,6 +3,7 @@
 //! current. Builds natively and for wasm (D50).
 
 mod backoff;
+mod chart;
 mod client;
 mod error;
 mod pending;
@@ -12,6 +13,7 @@ mod watch;
 mod ws;
 
 pub use backoff::Backoff;
+pub use chart::ChartEdit;
 pub use client::Client;
 pub use error::{Error, Result};
 pub use pending::{IssueView, Pending, PendingId};

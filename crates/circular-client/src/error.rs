@@ -3,6 +3,7 @@
 use circular_types::api::ApiError;
 use circular_types::codes::Code;
 use circular_types::coded_diagnostic;
+use circular_types::{Chart, Object};
 
 /// Convenience result alias defaulting to [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -79,5 +80,28 @@ impl From<reqwest::Error> for Error {
 impl From<url::ParseError> for Error {
     fn from(e: url::ParseError) -> Self {
         Self::Transport(format!("bad url: {e}"))
+    }
+}
+
+impl Error {
+    /// The current chart a `chart_stale` refusal carries.
+    pub fn stale_chart(&self) -> Option<Object<Chart>> {
+        match self {
+            Self::Api { error, .. } if error.typed_code() == Code::ChartStale => {
+                serde_json::from_value(error.details.get("chart")?.clone()).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// The server's own outcome a `schedule_stale` refusal carries, to preview in place of the
+    /// client's.
+    pub fn schedule_outcome(&self) -> Option<circular_types::schedule::Outcome> {
+        match self {
+            Self::Api { error, .. } if error.typed_code() == Code::ScheduleStale => {
+                serde_json::from_value(error.details.clone()).ok()
+            }
+            _ => None,
+        }
     }
 }
