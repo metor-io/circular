@@ -442,3 +442,8 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     rows it passes, and parent brackets span the proposed dates. The rows' own dates and the
     scheduling graph stay as they are. Apply writes before it clears the ghosts, so the
     rows don't step back first. A chart keeps its own order.
+32. **Reorder like cards.** A chart row dragged by its label lifts and follows the pointer,
+    and the rows it passes part to open a gap where it would land (metor's plan), replacing
+    the drop line. A row's middle still aims a drop into it, making a sub-issue; the gap holds
+    still meanwhile. Dropped back where it started, nothing is written. The gap above the
+    Unscheduled section reads as after the row over it, since the section itself takes no drops.
