@@ -49,7 +49,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | # | Topic | Decision |
 |---|-------|----------|
 | D22 | Issue view | A **peek panel** opens over the current view (Space or click). Expanding it, or pressing Enter, goes to a **full-page** issue route. |
-| D23 | Editor | v1 has a **rendered ↔ source toggle**: rendered Markdown by default, with raw Markdown edited in a multiline `TextField`. It is built so a live-styled editor can replace it in a later plan. |
+| D23 | Editor | v1 has a **rendered ↔ source toggle**: rendered Markdown by default, with raw Markdown edited in a multiline `TextField`. It is built so a live-styled editor can replace it in a later plan. *Amended by D123: the live-preview editor replaces the toggle.* |
 | D24 | Board | Status columns plus **swimlanes** (by assignee, priority, repo, parent or cycle), **sub-issue progress** on cards with optional nesting, and **inline quick-create** per column. No WIP limits. |
 | D25 | v1 scope | Besides create, edit and view, board, search, Gantt and auth, v1 includes the **comments thread**, **cycles** (from the Project's iteration field) and the **CLI**. The inbox and notifications are deferred. |
 | D26 | Issue keys | Issues are shown as **`repo#123`**, and as `owner/repo#123` when the short form is ambiguous. No configured prefixes. |
@@ -160,7 +160,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 |---|-------|----------|
 | D87 | Write API | **REST with one typed `IssuePatch`.** `PATCH …/issues/{id}` edits one issue, `PATCH …/issues` with `{ids, patch}` edits many, `POST …/issues` creates, and comments nest under the issue. Fields on the issue and on its Project item look the same to the client. The same type drives the inline write, the queued job, the client's optimistic apply and undo. |
 | D88 | Execution | **Inline single, queue bulk.** A request for one issue runs inline: re-read from GitHub, write, answer with the result or an error, so the client can roll back. Bulk edits and every system write (status sync, reassertion, auto-add, field creation, later schedule pushes) are durable jobs (D45). |
-| D89 | Body edits | **Refuse if changed.** A prose edit carries the prose it was based on. If GitHub's prose differs at write time, the server refuses with `edit_conflict` and returns the current text. Every other field stays last-write-wins (D15). |
+| D89 | Body edits | **Refuse if changed.** A prose edit carries the prose it was based on. If GitHub's prose differs at write time, the server refuses with `edit_conflict` and returns the current text. Every other field stays last-write-wins (D15). *Amended by D132: a live document merges GitHub's edits instead.* |
 | D90 | Reopen status | **The previous status.** An issue reopened on GitHub gets its last status outside `done` and `canceled`, from the field-event log (D44), else the workspace's first `unstarted` option. |
 | D91 | Plan 05 scope | **All writes:** issue fields, create, close and reopen, board moves, auto-add (D6); relations (sub-issues, native blocked-by, TOML predecessors); comments; and creating unmapped fields at setup (D30, D83). The UI plans then only add UI. |
 | D92 | Job visibility | **On the workspace stream.** `write_job` objects join the replica, so every member sees progress and failures live. Finished jobs are pruned after 7 days. |
@@ -202,6 +202,25 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D118 | Parent rows | **A parent with shown sub-issues draws a summary bracket** over their bars and its own dates; the bracket isn't dragged (plan 10 decision 1). |
 | D119 | Chart storage | **One `Chart` object holds its members in order**, replaced whole against the version it was based on (plan 10 decision 2). |
 | D120 | Broken links | **A new or changed link its dates break pushes the successor**, previewed and confirmed as a drag is (plan 10 decision 5). |
+
+### Plan 13 round: live editing
+
+| # | Topic | Decision |
+|---|-------|----------|
+| D121 | Live scope | **Issue descriptions are live documents.** The comment composer and comment edits use the same editor, single-user. Titles stay single-line last-write-wins (D15). Repo files edited through PRs come in a later plan, which the design leaves room for by keying documents by a `Target` (plan 13 decision 1). |
+| D122 | Markers | **Markdown markers are always shown, dimmed,** keeping their place and width; the content between them takes the style. Nothing is hidden, or revealed at the caret (plan 13 decision 2). |
+| D123 | Idle description | **The idle description is the live editor's static element:** the same layout with no caret, so focusing it moves nothing. Amends D23: there is no rendered ↔ source toggle (plan 13 decision 3). |
+| D124 | CRDT | **Our own operation-based text CRDT, after Zed's design,** in `circular_types::text` (wasm). It has (replica, Lamport) insertion ids, anchors, version vectors, an undo map for per-user undo and deferred ops. Only the ideas are borrowed: Zed's crates are GPL (plan 13 decision 4). |
+| D125 | Op encoding | **JSON frames** for operations, as D82 requires, pinned in `tests/wire.rs` (plan 13 decision 5). |
+| D126 | Live transport | **The workspace WebSocket carries document frames** (`DocJoin`, `DocOps`, `DocPresence` and the rest) beside `Open` and `Close`. They don't move the seq cursor (plan 13 decision 6). |
+| D127 | Document storage | **A `doc` object per target, written through `Tx`,** holds the session state, the participants and the save records. It reaches every client through the watch and never carries text. **One side table, `doc_ops`,** holds the edit log and snapshots beside it. Storage-rule amendment: a live document's unsaved edits are kept in `doc_ops` until someone saves them to GitHub or the idle autosave does (plan 13 decision 7). |
+| D128 | Cross-instance relay | **Postgres.** Each op batch is one insert into `doc_ops`, ordered per document by a transaction advisory lock and announced by `NOTIFY circular_docs` to one listener per instance (plan 13 decision 8). |
+| D129 | Saving | **Explicit save, with a safety net.** Save (⌘S, or the editor header's button) on a description, or Checkpoint on a repo file later, writes to GitHub as the person who pressed it. A document with unsaved edits and no participants for 30 minutes (`[server.live] autosave_idle`) autosaves. Unsaved drafts show on rows and in the header without joining (plan 13 decision 9). |
+| D130 | Save identity | **Whoever presses Save is the author:** the body edit uses their token, and a file commit names them as committer, with `Co-authored-by:` trailers for the other contributors since the last save. **An autosave uses the latest contributor's token,** falling back to earlier ones. The `doc` object's saves record every contributor (plan 13 decision 10). |
+| D131 | Live writers | **Only verified writers type.** A member joins read-only and becomes a writer once GitHub confirms, with their own token, that they can write the target: `viewerCanUpdate` for an issue, push access for a file. The check is cached for 10 minutes (plan 13 decision 11). |
+| D132 | GitHub edits mid-session | **Merge.** GitHub's new text is diffed against the text GitHub last held and applied as replica-0 operations at that version, so concurrent drafts survive. Amends D89 for live documents; D89 still covers non-live body edits (plan 13 decision 12). |
+| D133 | Editor widget | **In metor-gpui,** on `sphw/circular-widgets`: `editor::Editor` and `markdown::Highlighter` (pulldown-cmark). Circular keeps the CRDT and the session (plan 13 decision 13). |
+| D134 | Heading sizes | **The type scale gains `H1 = 18` and `H2 = 16`.** `H3` uses `HEADING`, and `H4`–`H6` use `TEXT`, semibold (plan 13 decision 14). |
 
 ## Plan index and ordering (D51)
 

@@ -4,301 +4,252 @@ Plan 13 replaces the description's rendered ↔ source toggle (D23) with the liv
 that D23 and `DESIGN.md` left room for, and makes that editor collaborative:
 
 - **A live-preview Markdown editor.** You type Markdown and it shows with inline formatting.
-  Most markers stay visible, dimmed, and the idle description uses the same layout, so starting
-  an edit moves nothing.
+  Markers stay visible and dimmed (D122), and the idle description uses the same layout, so
+  starting an edit moves nothing (D123).
 - **Live collaboration on a document.** Every member with it open sees edits as they are
-  typed, the other editors' cursors and selections with names and colors, and their own undo.
-- **A Zed-style operation-based CRDT** in `circular-types` (wasm). The server relays its
-  operations and keeps them in Postgres while a session is live.
-- **GitHub stays the database.** When typing settles, the server saves the merged text to
-  GitHub through the target's sink, using an editor's own token. Edits made on GitHub during a
-  session are merged in as operations from a "GitHub" replica rather than refused.
+  typed, along with the other editors' cursors and selections in their names and colors. Each
+  person has their own undo.
+- **A Zed-style operation-based CRDT** in `circular-types`, which builds for wasm (D124). The
+  server relays its operations over the workspace socket (D126) and keeps them in Postgres
+  (D127, D128).
+- **Explicit saves, with a safety net (D129, D130).** A draft is shared live in Circular, and
+  reaches GitHub when someone presses Save, as that person. A draft left with no one editing
+  for 30 minutes autosaves. Edits made on GitHub meanwhile merge into the draft (D132).
 - **Generic over the target.** A document edits a `Target`. This plan builds only
-  `Target::IssueBody`. Markdown files in repos, edited through pull requests with commits as
-  checkpoints, are a later plan's `Target::RepoFile` (§11). Nothing here assumes an issue body
+  `Target::IssueBody`. Markdown files in repos, edited through pull requests with Checkpoint as
+  their save, are a later plan's `Target::RepoFile` (§11). Nothing here assumes an issue body
   except the `IssueBody` arms of the per-target `match`es.
 
-**Numbering.** The overview's plan index already assigns 11 to comments, cycles and burndown,
-and 12 to the CLI, so this is plan 13. `plans/00-overview.md` needs a row for it in the index
-(depends on 05, 07). That edit is left for whoever records the decisions.
+**Numbering.** The overview's plan index already assigns 11 to comments, cycles and burndown
+and 12 to the CLI, so this is plan 13. The decisions are D121–D134 in `00-overview.md`.
 
 ## Settled
 
-These come from the request and the D-log, and aren't reopened:
+From the D-log before this plan:
 
-- **GitHub holds the text (D1, D5, `DESIGN.md`).** A live session is a buffer in front of the
-  target, not a second home for it. Every session ends with GitHub holding its text.
+- **GitHub holds the text (D1, D5, `DESIGN.md`).** A session is a shared draft in front of
+  the target, not a second home for the text. Every draft is either saved to GitHub or
+  autosaved.
 - **The metadata block stays out of the editor (D27, D40, D61).** For an issue, the CRDT holds
-  only `Issue.prose`, and `MetaState::join` adds the block back at save time. The codec
+  only `Issue.prose`, and `MetaState::join` adds the block back when saving. The codec
   invariant `split(join(p, m)) == (p, Valid(m))` is untouched. Files have no block.
-- **User-authored writes use the user's token (D3, D41); GitHub enforces them (D28).**
-- **Writes show at once (D103).** Local operations apply before the server sees them.
-- **Edit in place; leaving keeps what was typed; a caret only while focused; Inspector menus;
-  metor shapes and the type scale.** All of these bind the editor (CLAUDE.md, D102).
-- **Storage (decision 7, chosen by the user 2026-12-13).** Session state is a `doc` object
-  written through `Tx`. The edit log is one side table, `doc_ops`.
+- **User-authored writes use the user's token (D3, D41), and GitHub enforces them (D28).**
+- **Writes show at once (D103).** Local operations apply before the server sees them. Others
+  in Circular see a draft at once; GitHub sees it on save.
+- **The GUI rules.** Edit in place; leaving keeps what was typed; a caret only while focused;
+  menus are Inspectors; metor's shapes and the type scale (CLAUDE.md, D102).
+
+All fifteen decisions below were settled by the user on 2026-12-13, as D121–D134. Decision 15
+was folded into 9.
 
 ## Decisions
 
-Decision 7 is the user's. The others are open: each lists options and a recommendation, and
-the user decides (CLAUDE.md). Chosen ones become D121 onward.
+The options are kept for the record.
 
-1. **Scope.**
-   - (a) Issue descriptions are live. The new comment composer and comment edits use the same
+1. **Scope. D121, chosen by the user (2026-12-13): (a).**
+   - (a) Issue descriptions are live. The comment composer and comment edits use the same
      editor, single-user. Titles stay single-line last-write-wins (D15). Repo files come later
      (§11).
-   - (b) Descriptions and titles are live, as two documents per issue.
+   - (b) Descriptions and titles are both live.
    - (c) Descriptions, titles and comments are all live.
 
-   **Recommendation: (a).** Collaboration matters for the long shared text. A title is one
-   line, so its last-write-wins window is short. GitHub lets only a comment's author or a repo
-   writer edit a comment, and comments are rarely co-written. (b) is cheap to add once the CRDT
-   exists: it would need a `Target::IssueTitle`.
+   Collaboration matters for the long shared text. A title is one line, and GitHub limits who
+   may edit a comment. (b) would need only a `Target::IssueTitle`.
 
-2. **Marker display.**
-   - (a) **Shown and dimmed, always.** Every marker keeps its place and width and is drawn in
-     `text_tertiary`. The content between markers takes the style. The rule for each construct
-     is in §5.2.
-   - (b) **Revealed at the caret,** as in Typora and Obsidian: hidden until the caret enters
-     the span.
-   - (c) **Hidden.** Inline markers are hidden and structural ones shown, as in Linear and
-     Notion.
+2. **Marker display. D122, chosen by the user (2026-12-13): (a).**
+   - (a) **Shown and dimmed, always.** A marker keeps its place and width, drawn in
+     `text_tertiary` (§5.2).
+   - (b) Revealed at the caret (Typora, Obsidian).
+   - (c) Inline markers hidden (Linear, Notion).
 
-   **Recommendation: (a).** With (b), text reflows whenever the caret enters or leaves a bold
-   word, which the "nothing moves" rule forbids, and a collaborator's edit near your caret
-   reflows your line. With (c), the caret steps over invisible characters, and a selection
-   can't show what it will delete. (a) is also what was asked for: markers visible, with no
-   exceptions to memorize.
+   With (b), text reflows when the caret crosses a span, as it does when a collaborator types
+   nearby, which the "nothing moves" rule forbids. With (c), the caret steps over invisible
+   characters.
 
-3. **The idle description.**
-   - (a) It is the editor's static element (`static_element`, no caret): the same live-preview
-     layout with dimmed markers. Clicking to edit changes nothing on screen but the caret.
-   - (b) It stays rendered Markdown with markers hidden, as metor-gpui's `Markdown` does, and
-     switches on click.
+3. **The idle description. D123, chosen by the user (2026-12-13): (a). It amends D23.**
+   - (a) The idle description is the editor's `static_element`: the same layout with no
+     caret.
+   - (b) It stays rendered Markdown with markers hidden, and switches layout on click.
 
-   **Recommendation: (a).** CLAUDE.md requires that entering an editor move nothing, and (b)
-   moves everything. With (a), others' live edits also show in the idle view. This amends D23:
-   there is no toggle.
+   (b) moves everything on focus. With (a), live drafts also show in the idle view.
 
-4. **The CRDT.**
-   - (a) **Our own, after Zed** (`circular_types::text`, §4): a fragment list with tombstones,
-     (replica, Lamport) insertion ids, anchors, version vectors, an undo map and deferred ops.
-   - (b) **yrs** (MIT, 0.28, active): `TextRef`, `StickyIndex` anchors, and an `UndoManager`
-     with tracked origins. Updates use lib0 binary encoding.
-   - (c) **cola** (MIT, 0.5): a small op-based text CRDT with anchors. It doesn't store text
-     and has no undo.
-   - (d) **loro** or **automerge** (MIT): full document CRDTs, with about 4.6 MB and 3.6 MB of
-     wasm.
+4. **The CRDT. D124, chosen by the user (2026-12-13): (a).**
+   - (a) **Our own, after Zed** (`circular_types::text`, §4).
+   - (b) yrs (MIT): `TextRef`, `StickyIndex`, `UndoManager`, lib0 binary updates.
+   - (c) cola (MIT): no text storage, no undo.
+   - (d) loro or automerge (MIT): full document CRDTs of 4.6 MB and 3.6 MB of wasm.
 
-   **Recommendation: (a).** Four needs point the same way:
-   - **Ingesting a GitHub edit at an older version (§7.3).** This needs the text at the
-     version GitHub last held, and needs a diff of it turned into ops against that version.
-     Zed's design does this directly, since each fragment's visibility can be asked "at
-     version V". yrs can reach an older state only through snapshots with garbage collection
-     off, with no clean way to author ops against them.
-   - **Per-user undo,** as Zed does it with an undo map of counts.
-   - **JSON operations under D82,** pinned in `wire.rs`.
-   - **Code we can read.** Documents are kilobytes, so a plain `Vec<Fragment>` is enough; the
-     core is about 1,500 lines.
+   Ingesting a GitHub edit at an older version (§7.3) needs "visible at version V", which
+   Zed's design gives directly. Per-user undo works through an undo map. Ops are JSON, and
+   documents are small enough for a flat `Vec<Fragment>`. A 10,000-case convergence proptest
+   gates step 2. Zed's crates are GPL-3.0-or-later, so only the ideas are borrowed. yrs
+   remains the fallback.
 
-   The cost is correctness risk. A 10,000-case convergence proptest gates step 2. Zed's crates
-   are GPL-3.0-or-later and Circular is MIT/Apache-2.0, so only the ideas are borrowed. (b) is
-   the fallback, since 1 MB of wasm is small beside today's 23.8 MB, but it costs JSON and the
-   version-relative ingest.
+5. **Wire format. D125, chosen by the user (2026-12-13): (a).**
+   - (a) JSON frames (D82), pinned in `wire.rs`.
+   - (b) Binary frames (postcard), which would amend D82.
 
-5. **Wire format for operations.**
-   - (a) JSON frames on the existing socket (D82), pinned in `wire.rs`.
-   - (b) Binary frames (postcard) beside the JSON ones, which amends D82.
-
-   **Recommendation: (a).** A keystroke batch is about 150 bytes before deflate, and one
-   encoding keeps tests and logs uniform. `Frame::Other` already ignores binary, so (b) stays
-   open.
-
-6. **Transport.**
-   - (a) **Multiplex the workspace socket.** New `ClientFrame`s (`DocJoin`, `DocOps`,
-     `DocPresence`, `DocLeave`) and `WatchFrame`s (`DocState`, `DocOps`, `DocAck`,
-     `DocPresence`, `DocClosed`) ride the socket `Watch` already keeps alive. A document is
-     joined much as an issue is opened (plan 04 §5.4).
+6. **Transport. D126, chosen by the user (2026-12-13): (a).**
+   - (a) **Multiplex the workspace socket** with `Doc*` frames beside `Open` and `Close`.
    - (b) A WebSocket per document.
-   - (c) Operations POSTed over HTTP and fanned out as `events` through the hub.
+   - (c) Ops POSTed and fanned out as `events` through the hub.
 
-   **Recommendation: (a).** The socket is already bidirectional (`ClientFrame::Open`/`Close`),
-   authorized, kept alive by heartbeats and reconnected with backoff
-   (`circular-client/src/watch.rs`). Zed also multiplexes everything over one connection
-   (`crates/rpc`'s `Peer`). Doc frames don't move the seq cursor, just as `Fill` doesn't. (b)
-   duplicates reconnect and auth. (c) is what decision 7 rules out for the edit log.
+   The socket is already bidirectional, authorized and reconnecting
+   (`circular-client/src/watch.rs`), as Zed's `Peer` is. (c) is ruled out by decision 7's
+   reasons.
 
-7. **Where documents live. Chosen by the user (2026-12-13).**
-   - **A `doc` object** (`doc_<ULID>`, plan 01 §2) per target, written only through `Tx` (§6.1).
-     It holds:
-     - the session state: the epoch, the version GitHub holds, the dirty time, and the save
-       lease and error
-     - who is editing: the replica assignments, each with its user and writer flag
-     - the save records: the contributors to each save
+7. **Where documents live. D127, chosen by the user (2026-12-13).**
+   - **A `doc` object** (`doc_<ULID>`, plan 01 §2) per target, written only through `Tx`
+     (§6.1). It holds:
+     - the session state: epoch, the version GitHub holds, dirty-since, unsaved contributors,
+       and the save lease and error
+     - who is editing: replica assignments, each with user and writer flag
+     - the save records
 
      Its events reach every client through the watch, so the replica knows which documents
-     are live, who is editing them, and whether changes are unsaved (§8).
+     have drafts, who is editing them and who wrote what is unsaved (§8).
    - **One side table, `doc_ops`.** It is the append-only edit log beside its object, as
-     `events` sits beside `objects`. It is relay state, deleted once GitHub holds the text.
+     `events` sits beside `objects`, plus one snapshot row per epoch (§6.2).
 
-   **Storage-rule amendment:** *"A live document's edits are kept in `doc_ops` until GitHub
-   holds the text."* This is a second bounded exception to "the store holds only what GitHub
-   holds", beside D111. It lasts one save window, or the length of a failed save.
+   **Storage-rule amendment:** *"A live document's unsaved edits are kept in `doc_ops` until
+   someone saves them to GitHub, or the idle autosave does."* Because saving is explicit
+   (decision 9), this is wider than D111's exception. A draft can live as long as people keep
+   working on it, plus 30 minutes once they stop. It is still bounded: every draft reaches
+   GitHub by a save or the autosave, and §8 shows every member that it exists.
 
    **Why the edit log can't be objects:**
    - **Cost per write.** Every `Tx` write takes `nextval` from the global sequence and appends
-     an `events` row. At typing rate, that means a global sequence tick and an event per
-     keystroke batch.
+     an `events` row. At typing rate, that means a sequence tick and an event per keystroke
+     batch.
    - **Latency.** Events reach streams only once the hub's horizon passes them. A write waits
-     up to `PENDING_TICK` (250 ms, `hub/listener.rs`) and more behind an open transaction,
-     which is far too slow to show a collaborator's typing.
+     up to `PENDING_TICK` (250 ms, `hub/listener.rs`), and longer behind an open transaction.
    - **Fan-out.** Events go to every stream whose replica holds the issue: every member of
-     every workspace holding it (D55), not just the two people in the editor. The hub then
-     routes and filters each one.
-   - **Shape.** An object is current state, replaced and versioned as a whole. An edit log is
-     an append-only sequence whose rows are never updated and whose order matters. Storing it
-     as objects would mean either one object per op, or a payload rewritten on every
-     keystroke.
-   - **Retention.** `events` keeps 7 days (D86), so every keystroke's event would sit in the
-     feed for a week after GitHub holds the text.
+     every workspace holding it (D55), not the two people typing.
+   - **Shape.** An object is current state, replaced whole. An edit log is append-only and
+     ordered.
+   - **Retention.** `events` keeps 7 days (D86). Keystrokes would sit in the feed for a week.
 
-   The `doc` object, by contrast, changes at human speed: a join, a leave, a save, the first
-   unsaved edit. That is what `objects` is for.
+   The `doc` object changes at human speed: joins, leaves, a contributor's first unsaved edit,
+   saves. That is what `objects` is for.
 
-8. **Fan-out across server instances.**
-   - (a) **Postgres.** Each batch is one `INSERT` into `doc_ops` (ordering in §6.2). The commit
-     sends `NOTIFY circular_docs '{doc}:{seq}'`. Every instance keeps one `LISTEN`, as the hub
-     does, and reads new rows for documents its clients have joined. Peers on the same
-     instance get the batch from memory once it commits.
-   - (b) **One owner per document.** An advisory-lock lease picks the owning instance, and the
-     others forward to it over HTTP.
-   - (c) Polling `doc_ops` every 100 ms.
+8. **Fan-out across instances. D128, chosen by the user (2026-12-13): (a).**
+   - (a) **Postgres.**
+     - Each batch is one `INSERT` into `doc_ops`, ordered by §6.2's advisory lock.
+     - The commit sends `NOTIFY circular_docs '{doc}:{seq}'`.
+     - Each instance keeps one `LISTEN`.
+     - Peers on the same instance get the batch from memory at commit.
+   - (b) One owner instance per document, with forwarding over HTTP.
+   - (c) Polling `doc_ops`.
 
-   **Recommendation: (a).** Five typists batched at 50 ms make at most about 100 inserts a
-   second. NOTIFY's commit-time lock only matters at thousands a second. Postgres is already
-   the queue for webhooks and jobs (D45, D68). (b) is the path if a workspace outgrows (a).
+   Five typists batched at 50 ms make at most about 100 inserts a second, well within reach of
+   NOTIFY. Postgres is already the queue for webhooks and jobs (D45, D68).
 
-9. **When to save to GitHub.** This is the issue-body policy; each target's sink has its own
-   (§7.1).
-   - (a) **When typing settles.** Save 10 s after the last op, at once when the last
-     participant leaves the editor, and at most every 2 minutes during continuous typing.
-   - (b) Only when the last participant leaves.
-   - (c) Every few seconds while dirty.
+9. **When text reaches GitHub. D129: the user chose explicit save with a safety net, for
+   issues and files alike.** This replaces the debounced flush recommended earlier, and the
+   former decision 15, the checkpoint interval for files.
+   - **Save.** ⌘S, or the Save button in the description's header row, writes the draft to
+     GitHub as the person who pressed it. A repo file's equivalent is Checkpoint (§11).
+   - **The safety net.** A document with unsaved edits and no participants for
+     `[server.live] autosave_idle` (30 minutes by default) autosaves under decision 10's
+     fallback chain. A draft that people are still in is never saved behind their backs.
+   - **Visible drafts.** "Unsaved changes by Ana and Ben" shows on rows and in the header for
+     every member, from the `doc` object (§8).
+   - **Considered and set aside:**
+     - a save 10 s after typing settles, plus on last leave
+     - a save only on last leave
+     - saving every few seconds
 
-   **Recommendation: (a).** Each body save is a revision in GitHub's edit history and an
-   `issues.edited` webhook, so (c) floods the history. With (b), an open tab keeps text off
-   GitHub all day. The timings are `[server.live]` config keys.
+     All three made GitHub's revisions accidental. With explicit saves, each revision in
+     GitHub's edit history is deliberate and named. The cost is that github.com shows the old
+     text until someone saves (§8), and that drafts live longer in Circular (decision 7).
 
-10. **Whose token saves, and attribution.**
-    - (a) **The latest contributor's.** A save uses the token of the participant with the
-      newest op in the saved range, falling back to the next. Every contributor is recorded in
-      the `doc` object's save records, and the activity shows "edited by Ana with Ben and Cy".
-      A commit sink (§11) can also credit them with `Co-authored-by:` trailers.
-    - (b) The session starter's token.
-    - (c) The installation token, as a system write.
+10. **Save identity and attribution. D130, chosen by the user (2026-12-13).**
+    - **A Save is authored by its presser.** For an issue it is a body update under the
+      presser's token. For a file, the presser is the committer, with `Co-authored-by:`
+      trailers for the other contributors since the last save.
+    - **An autosave** uses the latest contributor's token: the newest op in the unsaved range,
+      then the next newest, and so on. It is recorded as an autosave.
+    - **Every contributor** is recorded in the `doc` object's `saves`. The activity shows
+      "Ana saved Ben's and Cy's edits" or "autosaved edits by Ben".
+    - **Considered:** the session starter's token, and the installation token. The second
+      breaks D41 and, with decision 11, would let non-writers write through the App.
 
-    **Recommendation: (a).** GitHub shows a real person, the likeliest "editor", and Circular
-    keeps the full list. (c) breaks D41 and, with decision 11, would let non-writers write
-    through the App.
+11. **Who may type. D131, chosen by the user (2026-12-13): (a).**
+    - (a) **Only verified writers.**
+      - A member joins read-only.
+      - They become a writer once GitHub confirms, with their own token, that they can write
+        the target: `viewerCanUpdate` for an issue, push access for a file.
+      - The check is cached per (user, repo) for 10 minutes.
+    - (b) Any member types, and the save uses any token that works.
 
-11. **Who may type.**
-    - (a) **Only verified writers.** A member joins read-only and becomes a writer once the
-      server confirms with their own token that they may write the target. For an issue body
-      that is `viewerCanUpdate` on the issue; for a file it is push access to the repo
-      (`viewerPermission` ≥ `WRITE`). The result is cached per (user, repo) for 10 minutes.
-    - (b) Any member may type, and the save uses any token that works.
+    Under (b), a member who reads a private repo only through Circular (D29) could have text
+    written under a colleague's name. Saving needs the same check: only a writer can press
+    Save.
 
-    **Recommendation: (a).** Under (b), a member who can read a private repo only through
-    Circular (D29) could get text written to GitHub under a colleague's name, which defeats
-    D28.
+12. **Edits made on GitHub during a session. D132, chosen by the user (2026-12-13): (a). It
+    amends D89 for live documents.**
+    - (a) **Merge.** GitHub's new text is diffed against the text GitHub last held and
+      applied as replica-0 ops at that version (§7.3). An unsaved draft keeps its changes,
+      and GitHub's arrive beside them.
+    - (b) Keep D89: refuse on save, and merge by hand.
 
-12. **Edits made on GitHub during a session.**
-    - (a) **Merge.** GitHub's new text is diffed against the text GitHub last held for the
-      document and applied as replica-0 operations at that version (§7.3). Concurrent typing
-      on both sides survives, and a live document never sees `edit_conflict`. This amends D89
-      for live documents.
-    - (b) **Keep D89.** The save refuses, and the editors merge by hand in plan 07's conflict
-      UI.
+    Overlapping edits to one sentence can interleave, but they stay visible and undoable. D89
+    still covers non-live `PATCH` body edits.
 
-    **Recommendation: (a).** With several typists, "merge by hand" has no owner. The cost is
-    that overlapping edits to one sentence can interleave; they stay visible, attributed and
-    undoable. D89 still covers `PATCH` body edits from clients that aren't live.
+13. **The widget's home. D133, chosen by the user (2026-12-13): (a).**
+    - (a) **metor-gpui**: `editor::Editor` and `markdown::Highlighter`.
+    - (b) `circular-ui`.
 
-13. **Where the editor widget lives.**
-    - (a) **metor-gpui, on `sphw/circular-widgets`:** `editor::Editor` (multi-run,
-      multi-block layout, selection, IME, remote selections, an edit log) and
-      `markdown::Highlighter`. Circular keeps the CRDT and the session.
-    - (b) Everything in `circular-ui`.
-
-    **Recommendation: (a).** CLAUDE.md and D98 put generic widgets in metor-gpui. Neither part
-    knows about CRDTs.
-
-14. **Heading sizes.**
-    - (a) Add `H1 = 18` and `H2 = 16` to the type scale. `H3` is `HEADING` (14), and `H4`–`H6`
-      are `TEXT`, semibold. These match metor-gpui's `Markdown`.
-    - (b) Use only the existing scale: `H1` and `H2` are `HEADING`, and the rest `TEXT`
+14. **Heading sizes. D134, chosen by the user (2026-12-13): (a).**
+    - (a) Add `H1 = 18` and `H2 = 16`. `H3` uses `HEADING`, and `H4`–`H6` use `TEXT`,
       semibold.
+    - (b) Use the existing scale only.
 
-    **Recommendation: (a).** With the title at `TITLE` (20), (b) makes `#` and `##` look the
-    same.
-
-15. **The checkpoint interval for repo files (later, §11).**
-    - (a) **Commit often** (the issue-body timings), and squash on merge. Circular holds unsaved
-      text for seconds to minutes, and the branch history is noise that the squash erases.
-    - (b) **Long checkpoints** (every 15–30 minutes, plus an explicit Checkpoint action and on
-      last leave). Each commit is meaningful, but Circular holds unsaved text longer, which
-      widens the storage exception in decision 7.
-
-    **Recommendation: (a), decided in the later plan.** The exception was accepted because it
-    is short. Squash-merge makes frequent commits free in the history that matters. It is
-    listed here so the generic save policy (§7.1) leaves room for both.
+15. **The checkpoint interval for repo files.** Folded into decision 9 (D129): a Checkpoint is
+    explicit, as Save is. The idle autosave is the only automatic commit.
 
 ## 1. Shape
 
 ```
-circular-types   text (the CRDT), live (Target, GithubVersion, DocSpec, wire frames), codes
-circular-server  live (sessions, relay, doc_ops, sinks, ingest), migration, hooks in sync and the hub
-circular-client  live::LiveDoc (local replica, outbox, rejoin), frames on Watch, docs in the Replica
-circular-ui      views::description (the host: CRDT ↔ editor, presence, undo), issue.rs glue
-metor-gpui       editor::Editor, markdown::Highlighter (decision 13)
+circular-types   text (the CRDT), live (Target, GithubVersion, the Doc spec, wire frames), codes
+circular-server  live (sessions, relay, doc_ops, snapshots, sinks, ingest, autosave), the save route, hooks
+circular-client  live::LiveDoc (local replica, outbox, rejoin), frames on Watch, save(), docs in the Replica
+circular-ui      views::description (the host: CRDT ↔ editor, presence, undo, Save), marks on rows
+metor-gpui       editor::Editor, markdown::Highlighter (D133)
 ```
 
 ## 2. Zed: what we borrow and what we don't
 
-These come from Zed's source (`zed-industries/zed`, read at `7257a97`) and the post "How CRDTs
-make multiplayer text editing part of Zed's DNA" (Sobo, 2022). They are ideas, not code: the
-crates are GPL-3.0-or-later (decision 4).
+These come from Zed's source (`zed-industries/zed`, read at commit `7257a97`) and the post
+"How CRDTs make multiplayer text editing part of Zed's DNA" (Sobo, 2022). They are ideas, not
+code: the crates are GPL-3.0-or-later (D124).
 
 **Borrowed:**
 
 | Zed | Where | Here |
 | --- | --- | --- |
-| Inserted text is immutable. A position is (insertion id, offset), and an insertion id is (replica, Lamport). | `crates/text/src/text.rs` `Fragment`, `InsertionFragment`; the blog | `text::Fragment`, `text::Anchor` (§4) |
+| Inserted text is immutable. A position is (insertion id, offset), and an id is (replica, Lamport). | `crates/text/src/text.rs` `Fragment`, `InsertionFragment`; the blog | `text::Fragment`, `text::Anchor` (§4) |
 | Concurrent inserts at one spot are ordered by Lamport descending, with the replica breaking ties. | `apply_remote_edit` | the same rule |
-| Deletes carry a version vector, so they never tombstone text they didn't see. | `EditOperation.version` | `Op::Edit.version` |
-| Undo is a map from op id to count, where odd means undone. Concurrent undos agree, and each user undoes their own transactions. | `undo_map.rs`, `History`, `UndoOperation.counts` | `text::UndoMap`, `Op::Undo` |
+| Deletes carry a version vector. | `EditOperation.version` | `Op::Edit.version` |
+| Undo is a map from op id to count; odd means undone. Each user undoes their own transactions. | `undo_map.rs`, `History`, `UndoOperation.counts` | `text::UndoMap`, `Op::Undo` |
 | Ops wait until their version has been observed, and applying an op twice does nothing. | `deferred_ops`, `can_apply_op` | `Doc::apply` |
-| `Lamport { value, replica }`, a `Global` version vector, and replica ids handed out by the server. | `crates/clock/src/clock.rs` | `text::Version`, `text::Lamport` |
-| Persisted ops keyed `(buffer, epoch, lamport, replica)`, inserted `ON CONFLICT DO NOTHING`. Session metadata lives in rows beside them. | collab `buffer_operations`, `buffers`, `channel_buffer_collaborators`; `db/queries/buffers.rs` | `doc_ops`; the `doc` object (§6) |
-| Compaction when the last collaborator leaves: the epoch is replayed into text and bumped. | `leave_channel_buffer_internal` → `snapshot_channel_buffer` | At session end GitHub holds the text, the epoch's ops are deleted, and the next session starts a new epoch (§6.3) |
-| Rejoin sends `{epoch, version}`. The server returns what the client lacks, and the client re-sends its offline ops. | `rejoin_channel_buffers`, `channel_store.rs` | `DocJoin { since }` (§3.3) |
-| Stale collaborators of a dead server are cleared. | `clear_stale_channel_buffer_collaborators` | instance locks (§6.4) |
-| Selections are relayed, never persisted. Each replica's last set wins, and colors come from a participant index. | `UpdateSelections`, `SelectionSet`, `players().color_for_participant` | `DocPresence` (§8) |
+| Lamport clocks, a `Global` version vector, and replica ids handed out by the server. | `crates/clock/src/clock.rs` | `text::Version`, `text::Lamport` |
+| Ops keyed `(buffer, epoch, lamport, replica)`, inserted `ON CONFLICT DO NOTHING`, with metadata in rows beside them. | collab `buffer_operations`, `buffers`, `channel_buffer_collaborators` | `doc_ops`; the `doc` object |
+| **Snapshot plus epoch bump:** when the last collaborator leaves, the epoch is replayed into text and a new epoch starts from it. | `leave_channel_buffer_internal` → `snapshot_channel_buffer`, `buffer_snapshots` | §6.3: a snapshot row starts the new epoch |
+| Rejoin sends `{epoch, version}`. The server sends what the client lacks, and the client re-sends its offline ops. | `rejoin_channel_buffers`, `channel_store.rs` | `DocJoin { since }` (§3.3) |
+| A dead server's collaborators are cleared. | `clear_stale_channel_buffer_collaborators` | instance locks (§6.4) |
+| Selections are relayed, never persisted, and colors come from a participant index. | `UpdateSelections`, `players().color_for_participant` | `DocPresence` (§8) |
 
 **Not borrowed:**
 
-- **`SumTree` and the rope.** Our documents are kilobytes (GitHub caps a body at 65,536
-  characters), so a `Vec<Fragment>` and a `String` do. `gpui_sum_tree` is Apache-2.0 if
-  profiling disagrees.
-- **Ranges as `FullOffset` at the sender's version.** Ours are located by anchor, which is
-  simpler on a flat list and is what the blog describes.
-- **Tombstones kept forever.** Ours last one session (§6.3).
+- **SumTree and rope.** Our documents are kilobytes, so a `Vec<Fragment>` is enough, and
+  `gpui_sum_tree` (Apache-2.0) stays available if profiling disagrees.
+- **`FullOffset` ranges at a version.** Ours are located by anchors.
+- **Tombstones kept forever.** Ours last one epoch.
 - **Dropping a buffer whose epoch moved.** We rebase the client's offline work with a
   three-way merge (§3.3).
-- **Host authority and protobuf.** Here the server orders ops (`seq`), and the wire stays JSON
-  (D82).
-- **tree-sitter-markdown.** It is C and hard to build for wasm, and pulldown-cmark is already in
-  metor-gpui (§5.3).
+- **Host authority and protobuf.**
+- **tree-sitter-markdown.** It is C, and wasm makes that hard.
 
 ## 3. Wire (`circular_types::live`)
 
@@ -307,28 +258,28 @@ crates are GPL-3.0-or-later (decision 4).
 ```rust
 pub enum Target {
     IssueBody { issue: IssueId },
-    /// Later (§11); not accepted by this plan's server.
+    /// Later (§11); refused by this plan's server.
     RepoFile { repo: RepoId, branch: String, path: String },
 }
 /// What GitHub holds for a target, opaque to everything but its sink.
 pub enum GithubVersion {
-    /// SHA-256 of the prose. `updatedAt` moves on label and title changes too, so a hash is used.
+    /// SHA-256 of the prose. `updatedAt` also moves on label and title changes.
     IssueBody { prose_sha256: String },
-    /// The branch head the file was read or committed at, and the file's blob oid.
     RepoFile { commit: String, blob: String },
 }
 ```
 
-- **Documents.** A **document** is a `doc` object (`DocId`, `doc_<ULID>`) with one `Target`,
-  unique per target. Each session of it has an **epoch**, a `u32` bumped whenever a session
-  starts from GitHub's text.
-- **Replicas** are `u16`. `0` is GitHub: it supplies the base text and every ingested external
-  edit. Replicas `1…` are handed out per (document, epoch) at join, one per connection, and
-  recorded in the object.
-- **Clocks.** `Lamport { value: u32, replica: u16 }`; a `Version` is a vector of
+- **Documents.** A **document** is a `doc` object (`DocId`, `doc_<ULID>`), unique per target.
+  Its log is divided into **epochs** (`u32`). An epoch starts when a session starts from
+  GitHub's text, or at a snapshot (§6.3).
+- **Replicas** are `u16`.
+  - `0` is GitHub: the text GitHub holds, and ingested edits.
+  - `1` is the snapshot: a draft carried into a new epoch.
+  - `2…` are handed out per (document, epoch) at join and recorded in the object.
+- **Clocks.** `Lamport { value: u32, replica: u16 }`, and a `Version` vector of
   `(replica, value)`.
 
-### 3.2 Frames
+### 3.2 Frames and the save route
 
 ```rust
 // ClientFrame, beside Open and Close.
@@ -338,11 +289,11 @@ DocPresence { doc: DocId, epoch: u32, presence: Presence },
 DocLeave { doc: DocId },
 
 // WatchFrame. None of these move the seq cursor.
-DocState { doc, epoch, replica: u16, ops: Vec<Op>, seq: u64 },  // the answer to a join; op 0 is the base
-DocOps { doc, epoch, seq: u64, ops: Vec<Op> },                  // a batch from someone else
+DocState { doc, epoch, replica: u16, ops: Vec<Op>, seq: u64 },  // the epoch's ops, seq 0 first
+DocOps { doc, epoch, seq: u64, ops: Vec<Op> },
 DocAck { doc, epoch, seq: u64, through: Lamport, hash: Option<u64> },
-DocPresence { doc, replica: u16, presence: Presence },          // carets and focus, ephemeral
-DocClosed { doc, epoch, reason: CloseReason },                  // Ended | Forbidden | TooLarge | Diverged
+DocPresence { doc, replica: u16, presence: Presence },
+DocClosed { doc, epoch, reason: CloseReason },   // Ended | Snapshot | Forbidden | TooLarge | Diverged
 
 pub enum Op {
     Edit { id: Lamport, version: Version, deletes: Vec<Span>, after: Option<Anchor>, text: String },
@@ -352,13 +303,16 @@ pub struct Anchor { insertion: Lamport, offset: u32, bias: Bias }
 pub struct Span { insertion: Lamport, start: u32, end: u32 }
 ```
 
-- **Edits.** An edit deletes the spans it saw at `version` and inserts `text` after `after`.
-- **Offsets** are UTF-8 bytes within the insertion, always on char boundaries. `Editor`
-  converts them to UTF-16 only for IME.
-- **Who is editing, the save state and saves** are not frames. They are the `doc` object,
+- **Save** is a request, not a frame, because its presser needs the answer, as with inline
+  edits (D88): `POST /api/v1/workspaces/{ws}/docs/{doc}/save {epoch, through: u64}`.
+  - **Auth.** Operation `write`, and the caller must be a verified writer (D131).
+  - **What is saved.** The text at seq `through`, which is what the presser saw.
+  - **The answer.** `200 {save}` or the error. The client first sends its outbox and waits for
+    the `DocAck` that covers it, so its own typing is in `through`.
+- **Who is editing, the save state, unsaved contributors and saves** are the `doc` object,
   delivered by ordinary watch events (§8).
-- **Goldens.** `Op`, `Target`, `GithubVersion`, `Doc` and every frame get goldens in
-  `tests/wire.rs`.
+- **Goldens.** `Op`, `Target`, `GithubVersion`, the `Doc` object, every frame and the save
+  request get goldens in `tests/wire.rs`.
 - **Limits.** A batch is at most 64 KiB. A document is at most what its target allows: for a
   body, 65,536 characters less the metadata block. Going over gives `doc_too_large`.
 
@@ -366,28 +320,25 @@ pub struct Span { insertion: Lamport, start: u32, end: u32 }
 
 - **Join.**
   - **When.** `WorkspaceState` sends `DocJoin { target: IssueBody }` when a description is
-    shown, alongside `Open`. Joins count against `MAX_OPEN`.
-  - **The server.** It finds or creates the `doc` object, starts a session if none is live
-    (§6.3), records the replica in the object, and answers `DocState`.
-  - **The client** builds its `Doc` from the epoch's ops, the first of which is the base
-    insertion.
-- **Outbox.** Local ops apply at once (D103). They queue in `LiveDoc::outbox` and go out as one
-  `DocOps` per animation frame, or every 50 ms while typing. They stay there until `DocAck`
-  covers them.
-- **Reconnect.** `Watch` re-sends `DocJoin { since }` for each joined document, as it re-sends
-  its open set.
+    shown, beside `Open`. Joins count against `MAX_OPEN`.
+  - **The server.** It finds or creates the `doc` object and starts a session if there is none
+    (§6.3). It records the replica in the object and answers `DocState` with the current
+    epoch's ops from its snapshot row on.
+- **Outbox.** Local ops apply at once (D103). They queue in `LiveDoc::outbox` and go out once
+  per frame, or every 50 ms. They stay until `DocAck` covers them.
+- **Reconnect.** `Watch` re-sends `DocJoin { since }` for each joined document.
   - **Same epoch.** The server sends the ops after `seq` and keeps the replica. The client
-    re-sends its outbox, and ops that already landed are ignored by the primary key.
-  - **New epoch.** The session ended while the client was away. The client rebases with a
-    three-way merge on a scratch `Doc`:
-    1. Start from the old epoch's acknowledged text `B`.
+    re-sends its outbox, and duplicates are ignored by the primary key.
+  - **New epoch.** A snapshot happened, or the session ended and started again (§6.3). The
+    client rebases on a scratch `Doc`:
+    1. Start from its last acknowledged text `B`.
     2. Apply the outbox, giving `L`.
-    3. Apply `diff(B, S)` as replica 0, where `S` is the new base.
+    3. Apply `diff(B, S)` as replica 0, where `S` is the new epoch's current text.
     4. Read the merged text `M`, and send `diff(S, M)` as local edits.
 
-    Nothing typed is lost.
-- **Offline persistence.** The outbox is in memory until step 6 keeps it in browser storage
-  through `platform`.
+    A client that was current when the snapshot was taken has an empty outbox, so it simply
+    reloads. Its undo stack is cleared, because undo can't reach across epochs.
+- **Offline persistence.** The outbox is in memory until step 6 keeps it in browser storage.
 
 ## 4. The CRDT (`circular_types::text`)
 
@@ -408,148 +359,145 @@ struct Fragment { insertion: Lamport, start: u32, end: u32, deletions: SmallVec<
 - **Visible text** is every fragment whose insertion isn't undone and whose deletions are all
   undone. `Doc::text()` caches it.
 - **Visibility at a version.** `Doc::text_at(&Version)` counts only what the version has
-  observed. Ingest uses it to recover the text GitHub last held (§7.3) without storing a copy.
+  observed. Ingest uses it to recover the text GitHub last held (§7.3) without storing it.
 - **Local edits.** `Doc::edit(Vec<(Range<usize>, String)>) -> Vec<Op>` resolves offsets to
   anchors, splits fragments, ticks the clock and records the transaction.
 - **Remote ops.** An op whose version isn't yet observed is deferred, and a duplicate is
   skipped. An insert skips concurrent insertions at its spot that have a higher Lamport.
-- **Undo.** Edits group into a transaction when they are under 300 ms apart, and a transaction
-  breaks at whitespace after a word. Undo and redo emit `Op::Undo` with absolute counts.
-  Transactions record selection anchors, so the caret goes back with an undo.
-- **Anchors** resolve by finding their fragment. Remote selections bias starts left and ends
-  right.
-- **Size.** Linear seeks over a few thousand fragments take microseconds.
-- **Convergence** is the step 2 gate (§12). The proptest runs 2–5 replicas through 10,000
-  cases of random edits, undos, redos, delivery orders and duplicates. Every replica must end
-  with the same text, equal to a reference that applied the ops in causal order.
+- **Undo.**
+  - **Grouping.** Edits under 300 ms apart group into one transaction, which breaks at
+    whitespace after a word.
+  - **Undo and redo** emit `Op::Undo` with absolute counts.
+  - **Selections.** Transactions record selection anchors, so the caret goes back with them.
+- **Remote selections** bias starts left and ends right.
+- **Convergence** gates step 2 (§12). The proptest runs 2–5 replicas through 10,000 cases of
+  random edits, undos, redos, delivery orders and duplicates. Every replica must end with the
+  same text, equal to a causal-order reference.
 
 ## 5. The editor
 
 ### 5.1 `metor_gpui::editor::Editor`
 
-A multiline editor generalized from `TextField`. It lays out styled blocks, and it owns no
-undo history.
+A multiline editor generalized from `TextField`. It lays out styled blocks and owns no undo
+history.
 
 - **Data in, edits out.**
-  - **State.** It holds `text: String`, the selections, `Vec<Block>` (§5.2) and `Vec<Run>`
-    styles.
-  - **Local edits.** Keys, pastes and IME commits append `Edit { range, text }` to a log and
-    update `text`. The host drains the log with `take_edits()`.
+  - **State.** It holds `text: String`, the selections, `Vec<Block>` (§5.2) and `Vec<Run>`.
+  - **Local edits.** Keys, pastes and IME commits append `Edit { range, text }` to a log,
+    which the host drains with `take_edits()`.
   - **Remote edits.** `apply(edits)` takes them and moves the local selections as anchors
     move.
   - **No traits.** It uses a host callback in the style of `TextFieldHost`.
 - **Layout.**
-  - **Shaping.** Each block is shaped with its runs, at its own size and line height.
+  - **Shaping.** Each block is shaped with its runs at its own size and line height.
     `TextField::wrapped_element` shapes one run per paragraph.
-  - **Indents.** A block has an inset and a hanging indent, for list continuations and quote
-    bars.
+  - **Indents.** A block has an inset and a hanging indent.
   - **Decorations.** A code block's background, a quote's bar and a rule's line, at
     `CONTROL_RADIUS`.
-- **Selection and hit testing** work across blocks. `bounds_for_range` returns the range's
-  real rectangle, replacing today's caret stand-in (`text_field.rs`), so the IME candidate
-  window sits on the composed text.
-- **Remote selections** are `Vec<(Range<usize>, Hsla, SharedString)>`, painted under the text.
-  A 2 px caret shows a name flag, a rounded rectangle (D102), while that person has typed in
-  the last 3 s.
-- **`static_element()`** paints the same layout with no caret or input handler. It is the idle
-  view (decision 3).
+- **Selection and hit testing** work across blocks. `bounds_for_range` returns the real
+  rectangle, replacing the caret stand-in in `text_field.rs`.
+- **Remote selections** are `Vec<(Range<usize>, Hsla, SharedString)>`. A caret shows a name
+  flag, a rounded rectangle (D102), while that person has typed in the last 3 s.
+- **`static_element()`** paints the same layout with no caret or input handler (D123).
 - **Keys.**
   - `TextField`'s keys carry over.
-  - ⌘B, ⌘I and ⌘K wrap the selection in `**`, `_` or `[…](…)`, as ordinary edits.
+  - ⌘B, ⌘I and ⌘K wrap the selection in `**`, `_` or `[…](…)`.
   - In lists, Tab and ⇧Tab indent, and Enter continues the marker.
-  - ⌘Z and ⇧⌘Z go to the host.
+  - ⌘Z, ⇧⌘Z and ⌘S go to the host.
 
-### 5.2 `metor_gpui::markdown::Highlighter`: marker rules (decision 2)
+### 5.2 `metor_gpui::markdown::Highlighter`: marker rules (D122)
 
 `Highlighter::highlight(&str) -> (Vec<Block>, Vec<Run>)`:
 - **Parsing.** Each change re-parses the whole text with pulldown-cmark's `into_offset_iter`
-  and GitHub's options: tables, strikethrough and task lists, plus autolinks. 20 KB parses in
-  well under a millisecond natively, so there is no incremental parsing.
+  and GitHub's options (tables, strikethrough, task lists), plus autolinks. There is no
+  incremental parsing.
 - **Blocks** are cut at source lines.
 - **Markers** keep their width and are drawn in `text_tertiary`.
 
 | Construct | Markers | Content |
 | --- | --- | --- |
-| Heading `#`…`######` | `#`s and the space, dimmed, at the heading's size | `H1`/`H2`/`HEADING`/`TEXT` semibold (decision 14) |
+| Heading `#`…`######` | `#`s and the space, dimmed, at the heading's size | `H1` 18, `H2` 16, `HEADING`, `TEXT`, semibold (D134) |
 | Strong, emphasis, strikethrough | `**`, `_`, `~~`, dimmed | bold, italic, struck |
 | Inline code | backticks, dimmed | monospace on `bg_secondary`, `PILL_RADIUS` |
-| Link `[t](u)`, autolink | `[`, `](u)` dimmed, URL included | link color; ⌘-click opens it (http, https and mailto, as `Markdown` allows) |
-| Image `![alt](u)` | all dimmed | alt text; nothing is fetched |
+| Link `[t](u)`, autolink | `[`, `](u)` dimmed | link color; ⌘-click opens http, https and mailto |
+| Image `![alt](u)` | all dimmed | alt text; nothing fetched |
 | List `-`, `*`, `1.` | the marker, dimmed, in a gutter; wrapped lines hang | as a paragraph |
 | Task `- [ ]`, `- [x]` | dimmed | a click on `[ ]` toggles it, as an edit |
 | Quote `>` | dimmed, with a bar | `text_secondary` |
 | Fenced code | fence lines and the info string, dimmed | monospace block on `bg_secondary` |
-| Table | pipes and the delimiter row, dimmed | monospace, so aligned source lines up |
-| Rule `---` | dimmed, with a line through the row | — |
+| Table | pipes and the delimiter row, dimmed | monospace |
+| Rule `---` | dimmed, with a line drawn through | — |
 | Escapes, HTML, comments | the backslash dimmed; HTML and comments dimmed whole | — |
-| `#123`, `owner/repo#1`, `@login` | — | link color, in a pass after pulldown (not chips, which would change the width) |
+| `#123`, `owner/repo#1`, `@login` | — | link color, never chips (they'd change the width) |
 
 ### 5.3 Why pulldown-cmark
 
-- **pulldown-cmark 0.13** is already in metor-gpui. `into_offset_iter` gives each event's
-  source range, which is exactly what styling source needs.
+- **pulldown-cmark 0.13** is already in metor-gpui, and `into_offset_iter` gives each event's
+  source range.
 - **comrak** reports positions as line and column, and is heavier.
-- **tree-sitter-md** (Zed's choice) is C, and incremental parsing isn't needed at this size.
+- **tree-sitter-md** is C, and incremental parsing isn't needed at this size.
 
 ### 5.4 The host (`circular-ui::views::description`)
 
 - **The description view.** `DescriptionView` owns the `LiveDoc` and the `Editor`.
-  - **Typing.** Editor edits go through `Doc::edit` into the outbox.
-  - **Remote ops.** `Doc::apply` returns the visible changes, which go to `Editor::apply`.
+  - **Typing.** Edits go through `Doc::edit` into the outbox.
+  - **Remote ops.** `Doc::apply` returns visible changes for `Editor::apply`.
   - **Undo.** ⌘Z calls `Doc::undo`.
-- **Saving.** Blur sends empty presence. There is nothing else to "save": typing is already in
-  the outbox, and the save to GitHub is the server's job (§7).
-- **What goes.** For live documents, `BodyEditor`, its `base` and the 409 panel go
-  (decision 12). `IssuePatch.body` stays for clients that aren't live.
+- **Save** is ⌘S or the header row's button (§8). Leaving the editor never saves to GitHub,
+  but nothing typed is lost: the text stays in the shared draft (CLAUDE.md's "leaving keeps
+  what was typed").
+- **What goes.** For live documents, `BodyEditor`, its `base` and the 409 panel go (D132).
+  `IssuePatch.body` stays for clients that aren't live.
 - **The `Pending` overlay.** While joined, the view reads `LiveDoc::text`, not
-  `Pending::view(..).prose`. A replica prose update from our own save doesn't overwrite it.
+  `Pending::view(..).prose`.
 
-## 6. Storage (decision 7)
+## 6. Storage (D127)
 
-### 6.1 The `doc` object (`circular_types::live::DocSpec`)
+### 6.1 The `doc` object (`circular_types::live`)
 
 ```rust
 pub struct Doc {
     pub target: Target,
-    /// The current session, if one is live or unsaved.
+    /// The current session, if one has participants or unsaved edits.
     pub session: Option<Session>,
-    /// The latest saves, newest first, at most 50 (decision 10).
+    /// The latest saves, newest first, at most 50 (D130).
     pub saves: Vec<Save>,
 }
 pub struct Session {
     pub epoch: u32,
-    /// What GitHub holds, and the seq of the edit log whose text it equals.
+    /// What GitHub holds, and the version vector whose text equals it (§7.3).
     pub synced: GithubVersion,
-    pub synced_seq: u64,
-    /// Set by the first op after `synced_seq`; cleared by a save.
+    pub synced_at: Version,
+    /// Set by the first op after a save; cleared by a save.
     pub dirty_since: Option<DateTime<Utc>>,
-    pub participants: Vec<Participant>,  // { replica, user, writer, color, instance }
-    pub lease: Option<DateTime<Utc>>,    // one instance saves at a time
-    pub error: Option<ApiError>,         // the last failed save, shown to everyone
+    /// Who has unsaved edits, in order of their first; it names the draft (§8).
+    pub contributors: Vec<UserId>,
+    pub last_op_at: Option<DateTime<Utc>>,     // written with the dirty mark and on leave, not per op
+    pub participants: Vec<Participant>,        // { replica, user, writer, color, instance }
+    pub saving: Option<Saving>,                // { by: UserId, autosave: bool, since }: the lease
+    pub error: Option<ApiError>,               // the last failed save, shown to everyone
 }
 pub struct Save { pub epoch: u32, pub seq: u64, pub by: UserId, pub contributors: Vec<UserId>,
-                  pub at: DateTime<Utc>, pub version: GithubVersion }
+                  pub autosave: bool, pub at: DateTime<Utc>, pub version: GithubVersion }
 ```
 
-- **Kind.** `doc` is a new `object_type` value. It is unscoped, like `issue`, because an issue
-  is shared by every workspace that holds it (D55).
+- **Kind.** `doc` is a new `object_type` value. It is unscoped, as `issue` is (D55).
 - **Lookup.** A unique expression index on `payload->'target'` finds a target's document.
-- **Writes.** Only through `Tx`, and only at human speed: joins and leaves, the first unsaved
-  op after a save (`dirty_since`), the lease, and each save or error. Typing never touches
-  it.
-- **Lifetime.** The object outlives its sessions. Between sessions, `session` is `None` and
-  `saves` stays, so the activity can name contributors long after.
-- **No text in the payload.** The base and the synced text aren't stored in the object, so
-  every member's replica stays small.
-  - **The base** is the epoch's first op in `doc_ops` (seq 0, a replica-0 insertion).
-  - **The text GitHub holds** is `Doc::text_at(version at synced_seq)`, recomputed from the
-    log. For an issue body it also equals the stored `Issue.prose`, which the sync hook checks
-    against the hash in `synced` (§7.3).
-  - **Files.** A later `RepoFile` sink would read the blob at `synced.blob` if it ever needed
-    it.
-- **Routing.** In the hub, a `doc` event for an `IssueBody` routes like its issue: to every
-  stream whose replica holds the issue (plan 04 §5.3). The snapshot includes the `doc`
-  objects of the replica's issues, which are only the ones ever edited live.
+- **Writes.** Only through `Tx`, and at human speed:
+  - joins and leaves
+  - a user's first unsaved op (which adds them to `contributors` and sets `dirty_since`)
+  - the save lease, each save, and each error
+  - snapshots
+- **`last_op_at`** isn't written per op. The autosave check reads the newest op's time from
+  `doc_ops` instead (§7.1).
+- **Lifetime.** The object outlives its sessions, so `saves` keeps naming contributors after
+  the draft is gone.
+- **No text in the payload.** The text GitHub holds is `Doc::text_at(synced_at)`, recomputed
+  from the log (§6.2). For an issue body it is also checked against the stored `Issue.prose`
+  by hash.
+- **Routing.** An `IssueBody` document's events route like its issue, to every stream whose
+  replica holds the issue (plan 04 §5.3). The snapshot includes the replica's issues' `doc`
+  objects, which exist only for issues ever edited live.
 
 ### 6.2 The edit log: `doc_ops` (migration `m2026121x_000008_live`)
 
@@ -561,325 +509,372 @@ CREATE TABLE doc_ops (
   replica  integer NOT NULL,
   lamport  bigint NOT NULL,
   op       jsonb NOT NULL,            -- circular_types::text::Op, the wire form
-  PRIMARY KEY (doc, epoch, lamport, replica),   -- Zed's key; re-sends are ON CONFLICT DO NOTHING
+  at       timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (doc, epoch, lamport, replica),   -- re-sends are ON CONFLICT DO NOTHING
   UNIQUE (doc, epoch, seq)
 );
 ```
 
-**Ordering without a counter row.** A batch is one transaction:
-1. `SELECT pg_advisory_xact_lock(hashtextextended(doc, 0))`
-2. read `coalesce(max(seq), -1) + 1`, using the unique index
-3. insert the batch's new ops with that seq
-4. `NOTIFY circular_docs`, then commit
-
-- **Why this orders correctly.** The advisory lock serializes one document's writers until
-  commit. A seq can therefore never commit before a lower one, and readers need no horizon,
-  unlike the global sequence the hub tracks.
-- **The backstop.** `UNIQUE (doc, epoch, seq)` catches a bug in the locking.
-- **Why not a counter column.** The `doc` object can't hold the head: that would be a `Tx`
-  write per keystroke batch. A one-row-per-document counter table would work too, but the
-  advisory lock gives the same order with nothing to create or clean up.
+- **Snapshot rows.** An epoch begins with replica-0 and replica-1 inserts at seq 0 and 1
+  (§6.3). These rows are the snapshot: plain `Op::Edit`s whose `text` holds the document, in
+  the same table, read by the same code. No second table is needed, and the `doc` object never
+  carries text.
+- **Ordering without a counter row.** A batch is one transaction:
+  1. `pg_advisory_xact_lock(hashtextextended(doc, 0))`
+  2. `coalesce(max(seq), -1) + 1` for the epoch, using the unique index
+  3. insert the batch
+  4. `NOTIFY circular_docs`, then commit
+- **Why the order holds.** The lock serializes one document's writers until commit, so seq
+  order is commit order and readers need no horizon. `UNIQUE (doc, epoch, seq)` is the
+  backstop. A counter on the `doc` object would mean a `Tx` write per batch, and a counter
+  table gains nothing over the lock.
 - **Rules.**
   - `live` is the only writer of `doc_ops`, and `Tx` the only writer of `objects`, `events`
     and `field_events`.
-  - The only way a document's text reaches `objects` is a save followed by sync's refetch
-    (§7.2).
-  - `search_docs` changes on save, not per keystroke.
+  - A document's text reaches `objects` only through a save and sync's refetch (§7.2).
+  - `search_docs` indexes saved text only.
 
-### 6.3 Sessions and compaction
+### 6.3 Sessions, snapshots and epochs
 
-- **Start.** The first join with no live session writes `session` through `Tx`: `epoch + 1`,
-  `synced` and `synced_seq = 0`. It then inserts seq 0, the replica-0 insertion of GitHub's
-  text. For an issue that is the stored `Issue.prose`.
-- **End.** A session ends when it has no participants, `synced_seq` is the last seq, and it
-  has been quiet for 10 minutes (`[server.live] linger`). The epoch's `doc_ops` rows are
-  deleted, and `session` is set to `None` in the same transaction.
-  - **Why this is enough compaction.** GitHub holds the text, which acts as the snapshot.
-  - **Long sessions.** A session that passes 20,000 ops starts a new epoch at its next save,
-    and clients rejoin (§3.3).
-- **A dirty session never ends.** It keeps its ops and its error until a save succeeds (§9).
+Drafts can now outlive their editors (D129), so the log needs compaction. It follows Zed: a
+snapshot and an epoch bump.
+
+- **Start.** The first join with no session writes `session` with `epoch + 1` and
+  `synced_at` = the base op's version. It then inserts seq 0: replica 0 inserting GitHub's
+  text, `Issue.prose` for an issue.
+- **Snapshot.** A snapshot is taken in two cases: when the last participant leaves a document
+  with unsaved edits, and when a live epoch passes 5,000 ops. One `live` transaction, plus a
+  `Tx` on the object:
+  1. Compute `G = text_at(synced_at)` (GitHub's text) and `D = text()` (the draft).
+  2. In epoch `e + 1`, insert seq 0, replica 0 inserting `G`, and seq 1, replica 1 applying
+     `diff(G, D)`.
+  3. Set `epoch = e + 1` and `synced_at` = seq 0's version. Keep `contributors` and
+     `dirty_since`: the draft is still unsaved, and its authors are still named.
+  4. Delete epoch `e`'s rows, and send `DocClosed { Snapshot }` to anyone joined. They rejoin
+     (§3.3).
+
+  Ingest and saving work unchanged across a snapshot, because GitHub's text is still the
+  epoch's replica-0 base. What a snapshot loses is per-op attribution inside the draft (the
+  object's `contributors` keeps the names) and undo history (clients clear their stacks).
+- **End.** A session ends when it has no participants, nothing is unsaved, and it has been
+  quiet for 10 minutes (`[server.live] linger`). Its rows are deleted and `session` becomes
+  `None`.
+- **Size.** Without participants, a draft is two rows. While live, an epoch holds at most
+  about 5,000 ops before it is compacted.
 
 ### 6.4 Server structure (`circular-server/src/live`)
 
 - **`Live`** holds the sessions with clients on this instance: the server's `Doc`, the joined
-  streams and the ephemeral presence. The hub stream forwards doc frames between the socket
-  and `Live`, after checking that the target is in the stream's replica.
-- **One `LISTEN circular_docs`** reads new rows for the sessions held here. It drops this
-  instance's own echoes, and after a reconnect it reads everything past each session's last
-  seq, as `hub/listener.rs` does.
-- **Stale participants.** Each instance holds a session-level advisory lock on its own
-  instance id for its lifetime. A sweep removes participants whose instance's lock is no
-  longer held (`pg_locks`). This covers a crashed server, as Zed's
-  `clear_stale_channel_buffer_collaborators` does, with no heartbeat writes.
+  streams and presence. The hub stream forwards doc frames, after checking that the target is
+  in its replica.
+- **One `LISTEN circular_docs`.** After a reconnect it reads past each session's last seq, as
+  `hub/listener.rs` does.
+- **Stale participants.** Each instance holds a session advisory lock on its own instance id.
+  A sweep removes participants whose instance's lock is no longer held (`pg_locks`). This is
+  what Zed's `clear_stale_channel_buffer_collaborators` does, without heartbeat writes. A
+  participant swept this way counts as a leave, so it can start the snapshot and the
+  autosave clock.
 
 ## 7. GitHub
 
 ### 7.1 Sinks: one per target
 
-The save path is a `match` on `Target`. There is no trait (CLAUDE.md): a closed set is an enum.
+The save path is a `match` on `Target`. There is no trait (CLAUDE.md).
 
 | | `IssueBody` (this plan) | `RepoFile` (later, §11) |
 | --- | --- | --- |
-| Policy | decision 9: 10 s idle, last leave, at most every 2 min | decision 15 |
+| The action | **Save**: ⌘S or the button | **Checkpoint**, the same request |
+| The safety net | autosave after `autosave_idle` (30 min) with no participants | the same |
 | Write | `updateIssue { body: meta.join(text) }` | `createCommitOnBranch` with `expectedHeadOid` |
-| Compare-and-swap | none: a github.com edit inside the read-to-write window is lost (D15) | yes: a moved head is refused, the push is ingested, and the save is retried |
-| Batching | one body per mutation | one commit can carry several files |
-| Attribution | the latest contributor; the rest in `saves` | the latest contributor as author, every contributor as a `Co-authored-by:` trailer |
-| Edits made on GitHub | `issues.edited` webhook, polling and reconciliation | `push` webhook to the branch |
+| Author | the presser's token; autosave: latest contributor, then earlier ones | the presser as committer, `Co-authored-by:` for the rest |
+| Compare-and-swap | none: a github.com edit inside the read-to-write window is lost (D15) | yes: a moved head is refused, ingested and retried |
+| Batching | one body | one commit may carry several files |
+| Edits made on GitHub | `issues.edited`, polling, reconciliation | `push` to the branch |
 | `synced` | `IssueBody { prose_sha256 }` | `RepoFile { commit, blob }` |
-| Permission (decision 11) | `viewerCanUpdate` on the issue | push access to the repo |
+| Who may save | `viewerCanUpdate` (D131) | push access |
 | Metadata block | split and joined (§7.4) | none |
 
-A `live` worker on each instance scans for sessions due under their sink's policy. It takes the
-lease with a `Tx` CAS on the object's version, so only one instance saves at a time. It then
-picks the saving user per decision 10, from `participants` and the replicas of the ops after
-`synced_seq`, and reads that user's token as inline edits do (plan 05 §4).
+- **The autosave worker.** A `live` worker scans `doc` objects whose session has
+  `dirty_since`, no participants and no `saving`. For each, it reads the newest op's `at` from
+  `doc_ops`, and if that and the last leave are both older than `autosave_idle`, it saves.
+- **Autosave never runs with a participant present.** A participant joined read-only still
+  counts. A draft someone is looking at is theirs to save or leave.
 
 ### 7.2 A save (`IssueBody`)
 
-1. Let `S` be the text at the last seq `h`.
-2. **Read GitHub.** Re-read the issue (source `reconcile`, as plan 05 note 3) and
-   `MetaState::split` it.
-3. **External change.** If the hash of GitHub's prose isn't `synced`, someone edited it on
-   GitHub. Ingest the change (§7.3) and go back to step 1.
-4. **No change.** If `S` equals the synced text, only advance `synced_seq`.
-5. **Join.** Compute `meta.join(S)` with the fresh meta. Prose holding a `<!-- circular` line
-   fails here (`join_refuses_prose_holding_a_block_start`), and the failure becomes the
-   session's `error` (§9).
-6. **Write.** Send `updateIssue` with the user's token, through `circular_github::mutation`.
-7. **Refetch.** Refetch the issue through sync with `{source: circular, actor: user}`. This
-   writes `objects`, `events` and the `body` row in `field_events` (plan 05 §1).
-8. **Record.** In one `Tx` on the `doc`, set `synced`, `synced_seq = h` and
-   `dirty_since = None`, clear `lease` and `error`, and push a `Save`.
+1. **Take the lease.** A `Tx` CAS on the object sets `saving = {by, autosave, since}`. A
+   second Save while one is in flight gets `save_in_progress`.
+2. **The text.** Let `S` be the text at `through` (for a Save) or at the last seq (for an
+   autosave).
+3. **Read GitHub.** Re-read the issue (source `reconcile`) and `MetaState::split` it.
+4. **Edits made on GitHub.** If the prose's hash isn't `synced`, someone edited on GitHub.
+   Ingest it (§7.3), and:
+   - **Save:** answer `409 doc_changed` with the new seq. The presser's editor already shows
+     the merge, and they press Save again.
+   - **Autosave:** go back to step 2.
 
-The `issues.edited` webhook that follows refetches prose whose hash matches `synced`, so `live`
-does nothing.
+   Nobody's name goes on a merge they haven't seen.
+5. **No change.** If `S` equals GitHub's text, only record that.
+6. **Join.** Compute `meta.join(S)` with the fresh meta. A `<!-- circular` line fails here
+   (`join_refuses_prose_holding_a_block_start`).
+7. **Write.** Send `updateIssue` with the token D130 names, through `circular_github::mutation`.
+8. **Refetch.** Refetch through sync with `{source: circular, actor}`. This writes `objects`,
+   `events` and the `body` row in `field_events` (plan 05 §1).
+9. **Record.** In one `Tx`:
+   - set `synced` and `synced_at`
+   - clear `saving` and `error`
+   - push a `Save` with the contributors of the saved range
+   - if no ops arrived after `through`, clear `dirty_since` and `contributors`; otherwise
+     keep the contributors of the later ops
+10. **On failure,** steps 6–8 set `error` and clear `saving`, and the presser's request
+    answers with the error.
 
-### 7.3 Ingesting an edit made on GitHub (decision 12)
+The `issues.edited` webhook that follows matches `synced`, so `live` ignores it.
+
+### 7.3 Ingesting an edit made on GitHub (D132)
 
 This is generic over the target. After sync stores a changed body (from a webhook, a poll or
-reconciliation), it calls `Live::observed(target, text, version)`. A later plan would call it
-for a `push` to a file's branch. It does nothing unless a session is live and `version`
-differs from `synced`. Otherwise:
+reconciliation), it calls `Live::observed(target, text, version)`. A later plan would do the
+same for a `push`. It does nothing unless a session exists and `version` differs from
+`synced`. Otherwise:
 
-1. Let `V` be the version at `synced_seq`. `Doc::text_at(V)` is the text GitHub held last.
-2. Diff it against `text`, character by character, over grapheme clusters, using `similar`
-   (MIT/Apache-2.0, server-only).
-3. Turn each hunk into an `Op::Edit` from **replica 0**, anchored at `V`, with `version = V`.
-   These ops are concurrent with everything typed since, so the CRDT merges both, as if GitHub
-   were a collaborator typing at `V`.
-4. Append them as a normal batch. Then, in a `Tx`, set `synced` to `version` and `synced_seq`
-   to the batch's seq.
+1. `Doc::text_at(synced_at)` is the text GitHub last held.
+2. Diff it against `text` with `similar`, by character over graphemes. `similar` is
+   MIT/Apache-2.0 and server-only.
+3. Each hunk becomes an `Op::Edit` from **replica 0**, anchored at `synced_at`, with
+   `version = synced_at`. The ops are concurrent with the draft, so an unsaved draft keeps
+   its changes and GitHub's arrive beside them.
+4. Append them as a batch, then set `synced` and `synced_at` in a `Tx`.
+5. **The dirty mark.** If the draft had no unsaved edits, the document is now still clean:
+   the text equals GitHub's.
 
-A `PATCH` body edit that arrives while a session is live is applied the same way, so a CLI edit
-merges too. D89's refusal stays only for documents that aren't live.
+This works with or without participants: an unsaved draft nobody has open still takes in
+GitHub's edits. A `PATCH` body edit that arrives while a session exists is applied the same
+way. D89's refusal covers only documents without a session.
 
 ### 7.4 The metadata block (`IssueBody` only)
 
-- **Outside the CRDT.** The block never enters it. Each save joins `S` with the block GitHub
-  holds at step 2, so predecessor edits (plans 05 and 10) and live prose don't overwrite each
-  other beyond D15's window.
-- **Invalid blocks.** `Invalid` and `Unsupported` blocks pass through untouched (D40).
-- **The codec invariant holds,** because the CRDT's text is exactly `p`.
-- **Files** have no block, so their sink writes the text as it is.
+- **Outside the CRDT.** Each save joins `S` with the block GitHub holds at that moment, so
+  predecessor edits and drafts don't overwrite each other beyond D15's window.
+- **Invalid blocks** pass through untouched (D40).
+- **The codec invariant holds,** because the CRDT's text is `p`.
+- **Files** have no block.
 
 ## 8. Presence and what the replica shows
 
-**Durable state, on the `doc` object.** Every member's replica sees it through ordinary watch
-events (§6.1). The GUI can show, without joining:
+**From the `doc` object, for every member, without joining:**
 
-- **Live documents.** List and board rows of issues with a live session show a presence mark,
-  with the participants' avatars on hover.
-- **Who is editing.** The issue header shows the participants' avatars (rounded rectangles,
-  D102) in their colors, marked *editing* (`writer`, focused) or *viewing*.
-- **Unsaved changes.** `dirty_since` shows as "Saving…" in the description's corner, and as
-  "Not yet on GitHub" after a minute. `error` shows its reason, such as "Ana's GitHub access
-  was refused" or "This line would hide the rest of the description", to every member, not
-  just the editors.
-- **Saves.** The activity shows "edited by Ana with Ben and Cy" from `saves`, matched to the
-  `body` field event's seq.
+- **Drafts.** A row whose issue has unsaved edits shows a mark: a small dot in the draft color
+  and "Unsaved changes by Ana and Ben" on hover, from `contributors`. A live session with
+  nothing unsaved shows the participants' avatars instead.
+- **The header.** The issue header shows participant avatars (rounded rectangles, D102) in
+  their colors, marked *editing* or *viewing*.
+- **The description's header row.** It is always present, so nothing moves when it fills.
+  - **Clean:** nothing.
+  - **Dirty:** "Unsaved changes by Ana and Ben, not on GitHub yet", with **Save**
+    (`CONTROL_HEIGHT`, ⌘S), for writers only.
+  - **In flight** (`saving`): "Saving as Ana…" for everyone, with Save disabled.
+  - **Failed** (`error`): the reason for everyone, such as "Ana's GitHub access was refused"
+    or "A line would hide the rest of the description on GitHub", with Save offered again.
+    The presser also gets a toast. A `doc_changed` answer shows "Merged changes from GitHub:
+    check and save again".
+- **GitHub shows the old text until a save.** The "Open on GitHub" link in the header warns
+  while a draft is unsaved. Notifications, GitHub search and anyone reading on github.com see
+  the saved text only. Circular's own search does too (§6.2).
+- **The activity.** It shows each `Save`: "Ana saved edits by Ana and Ben", or "Autosaved
+  edits by Ben".
 
-**Ephemeral state, on `DocPresence` frames.**
-- **What it carries.** `Presence { focused, selections: Vec<(Anchor, Anchor)>, lamport }`,
-  for carets, selections and focus. It is relayed in memory, and between instances inline in
-  `NOTIFY circular_docs` (far below 8,000 bytes). It is never stored, and each replica's
-  newest set wins.
-- **Joining and leaving.** Only joins and leaves write the object; caret movement never does.
-- **Colors.** A participant's color is an index into the theme's categorical palette,
-  assigned at join as the lowest one free, like Zed's participant index. One user in two tabs
-  is two replicas with one color.
-- **Leaving.** A participant leaves on `DocLeave`, a socket close, or 45 s of silence
-  (`CLIENT_SILENCE_SECS`). Their replica stays assigned for the epoch.
+**Ephemeral, on `DocPresence` frames:**
+- **What they carry.** `Presence { focused, selections: Vec<(Anchor, Anchor)>, lamport }`,
+  relayed in memory and inline in `NOTIFY`. It is never stored, and each replica's newest set
+  wins.
+- **Colors.** A participant's color is the lowest free index in the theme's categorical
+  palette. One user in two tabs is two replicas with one color.
+- **Leaving.** A participant leaves on `DocLeave`, a socket close, or 45 s of silence. Leaves
+  are written after a 5 s debounce, so a flapping connection doesn't churn the object.
 
 ## 9. Failure modes
 
 | Failure | Behavior |
 | --- | --- |
-| GitHub 5xx, timeout, rate limit | The save backs off `2^n` s (at most 5 min), as jobs do. `error` is set after the first failure and shown (§8). Typing continues, and nothing is lost while `doc_ops` holds it. |
-| The saving user's token is missing or refused | Try the next contributor (decision 10). If none can write, `error = github_forbidden`, and the session waits for a writer to join. |
-| A `<!-- circular` line in the prose | `join` refuses, `error` names the line, and the editor underlines it. Typing continues. |
-| Over the target's size | `doc_too_large` refuses the batch, and the editor shows the count near the limit. |
-| An edit made on GitHub mid-session | Merged (§7.3). |
-| Server restart | Sessions reload from the `doc` object and `doc_ops` on the first join, and the stale-participant sweep tidies up (§6.4). Clients rejoin at `{epoch, seq}` with their outbox. |
-| Two instances | Ops cross by NOTIFY. Seq order comes from the advisory lock, and saving from the object's lease. Replica ids are assigned in the join's `Tx` with the version CAS. |
-| A lost NOTIFY | Reconnecting reads past each session's last seq, and a 5 s safety tick does the same. |
-| Diverged replicas (a bug) | Every 100 ops, `DocAck.hash` carries the server's text hash. On a mismatch, the client rebases its outbox as for a new epoch (§3.3) and reloads. |
-| A member removed mid-session | The hub's re-authorization closes the stream (plan 04 §5.3), which leaves the session. |
-| Write access lost on GitHub | The 10-minute check, or a 403 on save, clears `writer` in the object. |
+| GitHub 5xx, timeout, rate limit | A Save answers the error and sets `error`, and the presser can retry. An autosave backs off `2^n` s (at most 5 min). Nothing is lost: the draft is in `doc_ops`. |
+| The token is missing or refused | Save: `user_token_missing` or `github_forbidden` to the presser, and `error` for all. Autosave: the next contributor, then `error` and a wait for a writer to join and save. |
+| A `<!-- circular` line | `join` refuses, `error` names the line, and the editor underlines it. |
+| Over the size limit | `doc_too_large` refuses the batch. |
+| GitHub changed during a Save | `409 doc_changed` once the change is merged in; Save again (§7.2). |
+| Unsaved draft, nobody back for days | It autosaves after 30 min. If that fails, it stays a two-row snapshot with its `error` shown on the row. |
+| Server restart | Sessions reload from the object and `doc_ops`. Clients rejoin with their outbox. A lease past 2 minutes is treated as free. |
+| Two instances | Ops cross by NOTIFY. Seq order comes from the advisory lock, and saves are serialized by the lease. Replicas are assigned with the join's `Tx` CAS. |
+| A lost NOTIFY | Reconnecting reads past each session's last seq, and a 5 s tick does the same. |
+| Diverged replicas | `DocAck.hash` every 100 ops. On a mismatch, the client rebases its outbox as for a new epoch. |
+| A member removed mid-session | The hub closes the stream (plan 04 §5.3), which leaves the session. Their unsaved contributions stay, and remain attributed. |
+| Write access lost | The 10-minute check or a 403 clears `writer`. |
 
 ## 10. Steps
 
-Each step ships.
+Each step ships on its own.
 
 1. **The single-user editor.**
-   - metor-gpui's `editor::Editor` and `markdown::Highlighter`.
-   - The description uses them with today's `IssuePatch.body` save and D89's panel. The idle
-     view becomes the static element (decision 3). Comments get the editor too.
-2. **The CRDT.** `circular_types::text` with the proptests and goldens.
-3. **Relay and storage.** The `doc` kind and `doc_ops`, `live`, the frames, `LiveDoc`, and the
-   host's undo. Saving happens on last leave only, on one instance.
-4. **GitHub reconciliation.** The full save policy, attribution in `saves`, ingest from sync,
-   and §9's failure handling.
-5. **Presence.** Carets, selections and name flags; avatars in the header and on rows from the
-   `doc` object; writer checks.
-6. **Hardening.** Cross-instance NOTIFY, stale-participant sweeps, divergence hashes,
-   long-session epochs, and the offline outbox in browser storage.
+   - metor-gpui's `Editor` and `Highlighter`.
+   - The description uses them with today's `IssuePatch.body` save, triggered by ⌘S and the
+     header row's button, and D89's panel.
+   - The idle view becomes the static element, and comments get the editor too.
+2. **The CRDT,** with the proptests and goldens.
+3. **Relay and storage.**
+   - The `doc` kind and `doc_ops`, `live`, the frames, `LiveDoc`, and undo.
+   - The save route and the dirty mark.
+   - One instance.
+4. **GitHub reconciliation.** Ingest from sync, `doc_changed`, the autosave, snapshots and
+   §9's failures.
+5. **Presence.** Carets, flags and avatars; row marks; writer checks.
+6. **Hardening.** Cross-instance NOTIFY, stale-participant sweeps, divergence hashes, and the
+   offline outbox in browser storage.
 
 ## 11. Repo files through PRs (later)
 
-A later plan adds `Target::RepoFile { repo, branch, path }` for Markdown files edited through
-pull requests, with commits as checkpoints. This plan only keeps the way open:
+A later plan adds `Target::RepoFile { repo, branch, path }`. This plan keeps the way open:
 - documents are keyed by `Target`
 - `synced` is an opaque `GithubVersion`
-- ingest takes any target's new text and version
-- the save is a `match` on the target, with its own policy, write and permission (§7.1)
-- the metadata block lives only in the `IssueBody` arm
+- ingest takes any target's text and version
+- saving is a `match` on the target (§7.1), with one explicit action, one autosave and one
+  permission check per arm
+- the metadata block lives in the `IssueBody` arm only
 
-**What a file sink does better.** `createCommitOnBranch` takes `expectedHeadOid`, which is a
-compare-and-swap that issue bodies lack. A push that moved the head is refused, ingested
-through the `push` webhook or a read of the branch, and the commit retried, so no edit is lost
-in the read-to-write window. One commit can save several files edited in one session, and it
-can credit every contributor with `Co-authored-by:` trailers rather than only the `saves` list.
+**What a file sink does better.**
+- **No lost edits.** `createCommitOnBranch` with `expectedHeadOid` is a compare-and-swap. A
+  push that moved the head is refused, ingested and retried, so the read-to-write window that
+  issue bodies have is closed.
+- **One commit, several files.** A commit can carry several files edited in one sitting.
+- **Credit for everyone.** It names the presser as committer and every other contributor
+  since the last checkpoint in `Co-authored-by:` trailers.
 
-**What that plan would add:**
-- **Branch and PR.** Starting an edit creates the branch and a draft PR, opened in
-  Circular's PR view.
-- **Checkpoints.** The cadence (decision 15), an explicit **Checkpoint** action that commits
-  now with a message, and a commit on last leave.
-- **Merge.** A squash-merge, so checkpoint commits don't reach the base branch.
-- **Its own questions.** Which files are editable, how they appear in a workspace, how
-  routing works for streams without an issue, and how branch protection and required reviews
-  show.
+**What that plan adds:**
+- creating the branch and a draft PR when editing starts
+- **Checkpoint** as the file's Save (D129), with an optional commit message, and the 30-minute
+  autosave as a commit by the latest contributor
+- a squash-merge, so checkpoints don't reach the base branch
+- which files are editable, how they show in a workspace, and routing for streams without an
+  issue
 
-**The decision it brings (15).** Longer checkpoint intervals make each commit meaningful, but
-Circular then holds unsaved text longer, which stretches decision 7's storage exception from
-seconds to the better part of an hour. The alternative is to commit as often as issue bodies
-save and let squash-merge tidy the history.
+**The trade it inherits.** Under D129, a file's draft lives in Circular until someone presses
+Checkpoint, which can be hours. The alternative recorded in decision 9 was frequent automatic
+commits squashed on merge, which keeps less text in Circular at the cost of noisy branch
+history. The user chose one explicit model for both targets. If file drafts prove too long-
+lived, a shorter `autosave_idle` for files is the lever, not a change of model.
 
 ## 12. Tests
 
 **Unit (`circular-types`):**
 - **`text`.**
-  - The convergence proptest (§4), at 10,000 cases.
+  - The convergence proptest, at 10,000 cases.
   - Undo and redo after a concurrent edit.
-  - Anchors across splits and deletes.
-  - `text_at` for old versions.
-  - Deferral and duplicate delivery.
-- **Ingest at a version (proptest).** With nothing typed after `V`, `diff(text_at(V), X)`
-  applied at `V` gives `X`. Otherwise it keeps every later insertion.
+  - Anchors across splits.
+  - `text_at` at old versions.
+  - Deferral and duplicates.
+- **Ingest at a version (proptest).** With nothing typed after `V`, the diff applied at `V`
+  reproduces the new text. Otherwise it keeps every later insertion.
+- **Snapshot (proptest).** For random histories, the new epoch's text equals the old draft,
+  and `text_at(synced_at)` equals GitHub's text. Ingest after a snapshot gives the same text
+  as ingest before it.
 - **Rebase.** The three-way rebase keeps offline text across an epoch change.
-- **Goldens** in `tests/wire.rs` for `Op`, `Target`, `GithubVersion`, the `Doc` object and
-  every frame.
+- **Goldens.** `Op`, `Target`, `GithubVersion`, `Doc`, every frame and the save request.
 
 **metor-gpui:**
-- **`Highlighter`.** A table test with one case per row of §5.2.
-- **`Editor`.** `TextField`'s input tests carried over (IME, UTF-16, mouse), plus the edit
-  log, `apply` moving selections, hit testing across block sizes, and `bounds_for_range`.
+- **`Highlighter`.** A table test, one case per row of §5.2.
+- **`Editor`.** `TextField`'s input tests carried over, plus the edit log, `apply` moving
+  selections, hit tests across block sizes, and `bounds_for_range`.
 
 **Server (`db_live_*`; `db_api_live_*` for the API, against `FakeGitHub`):**
-- **Ordering.** Concurrent batches for one document get gap-free seqs in commit order, and a
-  re-sent batch is ignored.
+- **Ordering.** Concurrent batches get gap-free seqs in commit order, and re-sends are
+  ignored.
 - **The `doc` object.**
-  - Its events reach a second member's stream as it changes: join, first unsaved op, save
-    and leave.
-  - A member of another workspace that holds the issue also sees them.
-  - Its payload never carries text.
-- **Relay and rejoin.**
-  - One member types, and another receives `DocOps`.
-  - A rejoin in the same epoch gets only the missing ops.
-  - A rejoin after the session ended rebases.
-- **Saving.**
-  - The idle, last-leave and cap timings (shortened through `[server.live]`).
-  - The fake's body equals `join(text, meta)`.
-  - The field log names the latest contributor, and `saves` lists them all.
-- **An edit made on GitHub** mid-session, arriving by webhook, is merged into the next save
-  with no `edit_conflict`. A predecessor edit during a session keeps both the block and the
-  prose.
-- **Failures.** A 403 falls back to the next contributor. A `<!-- circular` line sets `error`.
-  A rate limit backs off and recovers.
-- **Restart and instances.** A new `Live` resumes from storage. Two `AppState`s on one
-  database relay to each other, and a dead instance's participants are swept.
-- **Permissions.** A non-writer (the fake's `deny_writes`) joins with `writer: false`, and
-  their `DocOps` are refused.
+  - Its events reach another member's stream (in another workspace holding the issue too)
+    on join, the first unsaved op of each contributor, save and leave.
+  - It never carries text.
+  - It is not written per op.
+- **An explicit save.**
+  - It writes `join(text, meta)` to the fake under the presser's token.
+  - The field log names the presser, and `saves` lists every contributor.
+  - Ops after `through` stay unsaved, with their contributors.
+  - A second Save in flight gets `save_in_progress`.
+  - A non-writer's Save is refused.
+- **A Save racing a GitHub edit** gets `doc_changed`, the merge shows in the draft, and the
+  second Save succeeds.
+- **The autosave.**
+  - It doesn't fire while any participant, read-only included, is joined, even past
+    `autosave_idle`.
+  - It fires once the last one has been gone that long, under the latest contributor's
+    token, falling back on a 403, and records `autosave: true`.
+- **Ingest.** A github.com edit by webhook with nobody joined merges into an unsaved draft. A
+  clean document stays clean.
+- **Snapshot and rejoin.**
+  - The last leave with unsaved edits leaves two rows in the new epoch.
+  - A 5,000-op epoch compacts mid-session.
+  - A client rejoining with an old epoch and a non-empty outbox keeps its text.
+  - A save after a snapshot writes the right text.
+- **Failures.** A `<!-- circular` line sets `error`. A rate limit on autosave backs off.
+- **Restart and instances.** A new `Live` resumes. Two `AppState`s relay to each other. A
+  dead instance's participants are swept and start the autosave clock.
 
 **GUI (`db_ui_live_*`, one at a time):**
-- **Styling.** `## Plan` is a heading with a dimmed `##`. Focusing the description moves
-  nothing, checked by measuring bounds before and after.
+- **Styling.** `## Plan` styles as a heading with `##` dimmed, and focusing moves nothing
+  (bounds measured).
 - **Two `Ui`s.**
-  - A's text and caret show in B's view.
-  - B undoes only its own edit.
-  - The list row shows the live mark.
-  - The header shows both avatars, and "Saving…" clears after a save.
-- **A third-party edit** on the fake GitHub is merged into both views.
+  - A's typing and caret show in B's view.
+  - B undoes only B's edit.
+  - B's list row shows "Unsaved changes by A".
+  - A presses ⌘S: "Saving as A…", then clean in both views, and the fake GitHub holds the
+    text.
+- **Failure.** A refused save shows the error in both views and a toast for the presser.
 
-**Manual browser pass:** IME (Japanese, emoji), a 50 KB paste, two browsers on a throttled
-link, and alignment measured from screenshots.
+**Manual browser pass:** IME, a 50 KB paste, two browsers on a throttled link, and alignment
+measured from screenshots.
 
 ## 13. Acceptance criteria
 
-- **Convergence.** Two people typing converge and see each other's caret within 100 ms on a
+- **Convergence.** Two people typing converge and see each other's carets within 100 ms on a
   LAN, and each undoes only their own work.
 - **Layout.** The idle and focused description lay out identically.
-- **Saving.** GitHub holds `join(live text, meta)` within the save window, attributed to
-  someone who typed.
-- **Visibility.** Every member's replica shows who is editing and whether changes are
-  unsaved, without joining.
-- **Edits made on GitHub** are merged, never lost or refused.
+- **Saving.** Save puts `join(draft, meta)` on GitHub under the presser's name, and every
+  contributor is recorded.
+- **Visibility.** Every member sees which issues have unsaved drafts, and by whom, without
+  joining.
+- **The safety net.** No draft stays unsaved more than `autosave_idle` after its last
+  participant leaves, unless its save fails visibly.
+- **Edits made on GitHub** merge into drafts and are never lost or refused.
 - **Restarts.** A restart loses no acknowledged keystroke.
-- **Checks.** `just check` (with wasm32) and `just test` pass, and the bundle grows by under
+- **Checks.** `just check` (with wasm32) and `just test` pass. The bundle grows by under
   300 KB.
 
 ## Gap-fills (flag any you disagree with)
 
-1. **One `doc` object per target,** created on first join and kept after its sessions end,
-   with its `saves` capped at 50.
-2. **Ops are batched once per frame, or every 50 ms.** The server doesn't batch further.
-3. **Replica 0 is GitHub,** and undo never targets it.
-4. **Sessions linger for 10 minutes,** and end only once saved.
-5. **The writer check is cached for 10 minutes** per (user, repo).
-6. **Colors take the lowest free index** in the theme's categorical palette.
-7. **A session starts a new epoch after 20,000 ops,** at its next save.
-8. **The `body` field event's actor is the saving user.** The `doc`'s `saves` list holds the
-   rest.
-9. **Seq order uses a transaction advisory lock per document** rather than a counter row
-   (§6.2).
-10. **A crashed instance is detected by its session advisory lock** (§6.4).
+1. **One `doc` object per target,** kept after its sessions, with `saves` capped at 50.
+2. **Ops are batched once per frame, or every 50 ms.**
+3. **Replica 0 is GitHub and replica 1 the snapshot;** users start at 2, and undo targets
+   neither of the reserved replicas.
+4. **`autosave_idle` is 30 minutes and `linger` 10 minutes,** both `[server.live]` keys.
+5. **A snapshot happens on the last leave with unsaved edits, and at 5,000 ops in an epoch.**
+6. **A Save that finds GitHub changed answers `doc_changed`** rather than saving a merge the
+   presser hasn't seen. An autosave saves the merge.
+7. **A read-only participant blocks the autosave too.**
+8. **The writer check is cached for 10 minutes** per (user, repo).
+9. **Seq order uses a transaction advisory lock per document.** Instance liveness uses a
+   session advisory lock.
+10. **The `body` field event's actor is the presser,** or the autosave's user.
+11. **New codes:** `doc_too_large`, `doc_changed` (409) and `save_in_progress` (409), in the
+    3xxx range, plus `doc_not_live`.
 
 ## Risks and open questions
 
-1. **The roadmap row.** `00-overview.md`'s plan index needs a row for plan 13 (depends on 05
-   and 07). The decisions here become D121 onward once chosen.
-2. **CRDT correctness.** The damage is limited by the proptests and the divergence hash, by
-   GitHub's edit history, and by sessions lasting minutes. yrs is the fallback.
-3. **GitHub's edit history.** Each body save adds a revision under one name. Decision 9's
-   timings should be checked against what github.com shows.
-4. **Interleaving.** Overlapping concurrent edits, and GitHub ingestion, can jumble words. A
-   word-level diff for ingestion would reduce it; whether to use one is open.
-5. **Webhook lag.** An edit made on GitHub arrives seconds late, or at the next poll in token
-   mode (D112). A save's pre-read catches it before writing.
-6. **gpui text APIs.** Whether `WrappedLine` on the metor-io/gpui rev (D97) supports hanging
-   indents and per-block line heights needs checking.
-7. **Object churn.** `doc` events go to every member of every workspace holding the issue. At
-   human speed that is fine, but a flapping connection could rejoin repeatedly. Leaves are
-   debounced by 5 s before they are written.
-8. **The bundle** is 23.8 MB today. `similar` is server-only.
+1. **CRDT correctness.** The proptests and divergence hash guard it, and GitHub keeps every
+   saved revision. yrs is the fallback.
+2. **Long-lived drafts.** With explicit saves, text can stay off GitHub for hours. The row
+   marks and the autosave are the mitigation. Watch whether people forget to save, and
+   whether 30 minutes is right.
+3. **Interleaving.** Overlapping edits, and GitHub ingestion into a draft, can jumble a
+   sentence. A word-level diff for ingestion is an open option.
+4. **Webhook lag.** An edit made on GitHub can arrive late, notably in token mode (D112).
+   Save's pre-read catches it.
+5. **gpui text APIs.** Hanging indents and per-block line heights still need checking on the
+   pinned rev (D97).
+6. **The bundle** is 23.8 MB today. `similar` is server-only.
