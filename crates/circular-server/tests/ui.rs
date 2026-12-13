@@ -322,6 +322,14 @@ async fn db_ui_list_edits_filters_and_searches(pool: PgPool) {
         let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
         ui.wait_rows(w, &["# No status 2", &i1, &i2]);
 
+        // Display opens its menu from inside the list's own update, as the button does.
+        w.update(&mut ui.cx, |root, window, cx| {
+            let list = root.list().unwrap().clone();
+            list.update(cx, |l, cx| l.open_display(None, window, cx));
+        })
+        .unwrap();
+        ui.keys(w, "escape");
+
         // S on the focused row: the row moves at once, then the replica confirms.
         ui.keys(w, "s");
         ui.keys(w, "enter");

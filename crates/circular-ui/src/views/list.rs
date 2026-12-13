@@ -381,10 +381,12 @@ impl IssueList {
     /// Opens the display options (§5.3).
     pub fn open_display(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         // A pick can change others (one grouping at a time), so the choices follow the display.
-        let list = cx.weak_entity();
+        // Read from the settings, not this list: the menu reads it at once, while the list is
+        // still being updated, and reading an entity mid-update panics.
+        let key = self.view_key();
         let mut shown: Option<Display> = None;
         let live: menu::Live = Box::new(move |cx| {
-            let display = list.upgrade()?.read(cx).display(cx);
+            let display = Settings::get(cx).displays.get(&key).cloned().unwrap_or_default();
             if shown.as_ref() == Some(&display) {
                 return None;
             }
