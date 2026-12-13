@@ -30,7 +30,8 @@ pub(super) async fn watch(
             });
         }
     }
-    let stream = s.hub.subscribe(ws, caller.0, p.since).await?;
+    let access = crate::live::Access { auth: s.auth.clone(), github: s.sync.github().clone() };
+    let stream = s.hub.subscribe(ws, caller.0, p.since, access).await?;
     Ok(upgrade
         .protocols([SUBPROTOCOL])
         .on_upgrade(move |socket| pump(socket, stream)))

@@ -988,3 +988,29 @@ Built together, since the save route needs ingest to answer `doc_changed`.
   - Refusing a `<!-- circular` line.
   - The activity's Save entries.
   - The "Open on GitHub" warning.
+
+### Step 5: presence (2026-12-13)
+
+- **Editor.** metor-gpui's `Editor` has `remote: Vec<Remote>` (metor bdac1be9). It draws
+  each one as a tinted range under the text and a 2px caret. While `flag` is set, it adds a
+  name flag: a rounded rectangle in the collaborator's color (D102). The host sets `flag` for
+  three seconds after that collaborator's ops arrive, and a timer repaints when it lapses.
+- **Colors.** A participant's color is `theme.line_colors[color % 8]`.
+- **Presence.** A presence is one selection, `(tail, head)`, as anchors leaning left. Each
+  client counts its own updates in `lamport`, so the newest set wins. The server's leave
+  notice has a zero lamport and clears the entry. The issue view shares a selection when it
+  changes and says when it leaves the editor.
+- **Writers (D131).** On a join, the server asks GitHub `viewerCanUpdate` with the user's
+  token (`CanUpdateIssue`) and trusts the answer for ten minutes.
+  - A user with no token is a reader.
+  - A GitHub failure lets them type, since a save checks again.
+  - A reader's ops are dropped.
+  - The view won't open the editor for a reader. It shows "You can't edit this description
+    on GitHub" instead.
+  - The fake answers from `deny_writes`.
+- **What shows.**
+  - The issue header has an avatar per participant, outlined in their color while they are
+    in the editor ("alice, editing" or "viewing").
+  - "Open on GitHub" warns while a draft is unsaved.
+  - A list row with an unsaved draft gets a 7px square in the queued color, naming the
+    contributors on hover.

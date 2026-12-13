@@ -187,8 +187,9 @@ impl Hub {
         ws: WorkspaceId,
         caller: Principal,
         since: Option<i64>,
+        access: crate::live::Access,
     ) -> Result<Stream> {
-        stream::start(self.inner.clone(), self.live.clone(), self.heartbeat, ws, caller, since).await
+        stream::start(self.inner.clone(), (self.live.clone(), access), self.heartbeat, ws, caller, since).await
     }
 }
 

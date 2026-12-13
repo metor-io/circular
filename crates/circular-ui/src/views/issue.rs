@@ -73,6 +73,10 @@ pub struct IssueView {
     reader: Editor,
     /// Whether this view holds the live description (plan 13).
     joined: bool,
+    /// The selection last shared with collaborators: focused, tail and caret.
+    shared: Option<(bool, usize, usize)>,
+    /// Repaints when a collaborator's name flag is due to go.
+    flag_timer: Option<Task<()>>,
     edit_focus: FocusHandle,
     /// Saves the edit when the editor loses focus, while one is open.
     blur: Option<Subscription>,
@@ -131,6 +135,8 @@ impl IssueView {
             editing: None,
             reader: Editor::new("Add description…", cx).with_scale(PROSE),
             joined: false,
+            shared: None,
+            flag_timer: None,
             edit_focus: cx.focus_handle(),
             blur: None,
             composer: None,
@@ -316,6 +322,10 @@ impl IssueView {
         let Some(text) = self.description(cx) else {
             return;
         };
+        if !self.can_type(cx) {
+            Toasts::push(StateTone::Failure, "You can't edit this description on GitHub", cx);
+            return;
+        }
         self.join(&text, cx);
         let mut editor = Editor::new("Add description…", cx).with_scale(PROSE);
         editor.field.set_text(&text);
@@ -323,6 +333,20 @@ impl IssueView {
         editor.field.press(at, 1, false);
         editor.field.release();
         self.start(Editing::Body(editor), window, cx);
+    }
+
+    /// Whether this client may type in the description: the server says so on its participant
+    /// once joined (D131). Before that it may, and the server ignores a reader's edits.
+    fn can_type(&self, cx: &gpui::App) -> bool {
+        let w = self.workspace.read(cx);
+        let Some(replica) = w.live_doc(&self.issue).and_then(|d| d.replica()) else {
+            return true;
+        };
+        w.replica
+            .doc_of(&self.issue)
+            .and_then(|d| d.spec.session.as_ref())
+            .and_then(|s| s.participants.iter().find(|p| p.replica == replica))
+            .is_none_or(|p| p.writer)
     }
 
     /// Joins the live description, starting from `text`, if this view hasn't.
@@ -369,6 +393,78 @@ impl IssueView {
         cx.notify();
     }
 
+    /// Collaborators in the description, one per person: login, avatar, color and whether they
+    /// are in the editor.
+    fn participants(&self, cx: &gpui::App) -> Vec<(String, String, gpui::Hsla, bool)> {
+        let w = self.workspace.read(cx);
+        let theme = theme(cx);
+        let Some(session) = w.replica.doc_of(&self.issue).and_then(|d| d.spec.session.as_ref()) else {
+            return Vec::new();
+        };
+        let doc = w.live_doc(&self.issue);
+        let mut out: Vec<(String, String, gpui::Hsla, bool)> = Vec::new();
+        for p in &session.participants {
+            let Some(user) = w.replica.users.get(&p.user) else { continue };
+            let mine = doc.and_then(|d| d.replica()) == Some(p.replica);
+            let editing = match mine {
+                true => matches!(self.editing, Some(Editing::Body(_))),
+                false => doc.is_some_and(|d| d.presence.get(&p.replica).is_some_and(|pr| pr.focused)),
+            };
+            match out.iter_mut().find(|(login, ..)| *login == user.spec.login) {
+                Some(entry) => entry.3 |= editing,
+                None => out.push((
+                    user.spec.login.clone(),
+                    user.spec.avatar_url.clone(),
+                    theme.line_colors[p.color as usize % theme.line_colors.len()],
+                    editing,
+                )),
+            }
+        }
+        out
+    }
+
+    /// Collaborators' selections in the description, for the editor to draw. A name shows for
+    /// three seconds after its owner types.
+    fn remotes(&self, cx: &gpui::App) -> Vec<metor_gpui::Remote> {
+        let w = self.workspace.read(cx);
+        let theme = theme(cx);
+        let Some(doc) = w.live_doc(&self.issue) else {
+            return Vec::new();
+        };
+        let participants = w.replica.doc_of(&self.issue).and_then(|d| d.spec.session.as_ref()).map(|s| s.participants.clone()).unwrap_or_default();
+        let now = platform::now();
+        doc.remote()
+            .into_iter()
+            .filter(|(replica, ..)| Some(*replica) != doc.replica())
+            .map(|(replica, range, caret)| {
+                let p = participants.iter().find(|p| p.replica == replica);
+                let color = theme.line_colors[p.map_or(0, |p| p.color as usize) % theme.line_colors.len()];
+                let name = p
+                    .and_then(|p| w.replica.users.get(&p.user))
+                    .map_or_else(|| "someone".to_owned(), |u| u.spec.login.clone());
+                let flag = w.typed_at(&self.issue, replica).is_some_and(|t| now - t < chrono::Duration::seconds(3));
+                metor_gpui::Remote { range, caret, color, name: name.into(), flag }
+            })
+            .collect()
+    }
+
+    /// Shares this client's selection when it changed, or that it left the editor.
+    fn share_presence(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.read(cx).live_doc(&self.issue).is_some_and(|d| d.joined()) {
+            return;
+        }
+        let now = match &self.editing {
+            Some(Editing::Body(e)) => (true, e.field.mark, e.field.cursor),
+            _ => (false, 0, 0),
+        };
+        if self.shared == Some(now) || (self.shared.is_none() && !now.0) {
+            return;
+        }
+        self.shared = Some(now);
+        let issue = self.issue.clone();
+        self.workspace.update(cx, |w, _| w.live_presence(&issue, now.0, now.1, now.2));
+    }
+
     /// Saves the description to GitHub (D129): what the header row's button and ⌘S do.
     pub fn save_description(&mut self, cx: &mut Context<Self>) {
         self.send_edits(cx);
@@ -384,6 +480,9 @@ impl IssueView {
             self.edit_body_at(Some(offset), window, cx);
             return;
         };
+        if !self.can_type(cx) {
+            return;
+        }
         let text = self.reader.field.text.clone();
         self.join(&text, cx);
         let (range, with) = task.toggle();
@@ -540,6 +639,8 @@ impl IssueView {
     ) -> impl IntoElement + use<> {
         let theme = theme(cx);
         let collapsed = Settings::get(cx).properties_collapsed;
+        let participants = self.participants(cx);
+        let dirty = self.workspace.read(cx).replica.doc_of(&self.issue).is_some_and(|d| d.spec.dirty());
         let key = path.as_ref().map(|p| format!("{}#{}", p.repo, p.number));
         let place = match self.mode {
             Mode::Page => {
@@ -587,9 +688,25 @@ impl IssueView {
             .border_b_1()
             .border_color(theme.border_primary)
             .child(place.flex_1().min_w_0().text_size(px(TEXT)))
+            .child(div().flex_none().flex().flex_row().gap(px(4.0)).children(participants.into_iter().enumerate().map(
+                |(ix, (login, url, color, editing))| {
+                    let tip = SharedString::from(format!("{login}, {}", if editing { "editing" } else { "viewing" }));
+                    div()
+                        .id(("participant", ix))
+                        .p(px(1.0))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(if editing { color } else { gpui::transparent_black() })
+                        .tooltip(move |_, cx| TooltipText::build(tip.clone(), cx))
+                        .child(Avatar::new(login).url(url).size(18.0))
+                },
+            )))
             .child(
                 div()
                     .id("open-github")
+                    .when(dirty, |link| {
+                        link.tooltip(|_, cx| TooltipText::build("Unsaved changes aren't on GitHub yet".into(), cx))
+                    })
                     .flex_none()
                     .px(px(8.0))
                     .h(px(22.0))
@@ -1147,6 +1264,23 @@ impl Render for IssueView {
             && self.reader.field.text != p
         {
             self.reader.field.set_text(p);
+        }
+        // Collaborators' selections, and this client's, follow the text.
+        let remote = self.remotes(cx);
+        let flagged = remote.iter().any(|r| r.flag);
+        self.reader.remote = remote.clone();
+        if let Some(Editing::Body(e)) = &mut self.editing {
+            e.remote = remote;
+        }
+        self.share_presence(cx);
+        if flagged && self.flag_timer.is_none() {
+            self.flag_timer = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(3100)).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.flag_timer = None;
+                    cx.notify();
+                });
+            }));
         }
         let description = self.render_description(prose.as_deref(), cx);
         let sub_issues = self.render_sub_issues(cx);

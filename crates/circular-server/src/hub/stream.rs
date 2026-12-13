@@ -41,7 +41,7 @@ static STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 pub(super) async fn start(
     inner: Arc<Inner>,
-    live: crate::live::Live,
+    (live, access): (crate::live::Live, crate::live::Access),
     heartbeat: Duration,
     ws: WorkspaceId,
     caller: Principal,
@@ -76,6 +76,7 @@ pub(super) async fn start(
     let issues = items.values().cloned().collect();
     let w = Watcher {
         live,
+        access,
         stream: STREAMS.fetch_add(1, Ordering::Relaxed),
         last: since.unwrap_or(head),
         inner,
@@ -131,6 +132,8 @@ impl From<ConvertError> for Stop {
 
 struct Watcher {
     inner: Arc<Inner>,
+    /// What checking a writer needs.
+    access: crate::live::Access,
     live: crate::live::Live,
     /// This stream's number, which live documents know it by.
     stream: u64,
@@ -327,11 +330,13 @@ impl Watcher {
                     tracing::debug!(ws = %self.ws, "ignoring a join for a target outside the replica");
                     return Ok(());
                 }
+                let issue = target.issue().cloned().expect("checked above");
+                let writer = self.live.can_write(&self.access, &self.caller.user, &issue).await;
                 let member = crate::live::Member {
                     stream: self.stream,
                     tx: self.tx.clone(),
                     user: self.caller.user.clone(),
-                    writer: true,
+                    writer,
                 };
                 if let Err(e) = self.live.join(&member, target, since).await {
                     tracing::warn!(error = %e, ws = %self.ws, "joining a document failed");

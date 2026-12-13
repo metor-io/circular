@@ -691,6 +691,7 @@ impl IssueList {
                             .child(issue.title.clone()),
                     )
                     .children(parent.map(muted))
+                    .children(draft_mark(replica, id, &theme))
                     .when(display.shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
                         r.child(progress_pill(done_subs, issue.sub_issues.len(), cx))
                     })
@@ -1114,4 +1115,30 @@ pub fn find_issue(replica: &circular_client::Replica, path: &IssuePath) -> Optio
                 })
         })
         .map(|i| i.id.clone())
+}
+
+/// The mark on a row whose description has unsaved changes (plan 13 §8): a small square in the
+/// draft color, naming who made them on hover.
+fn draft_mark(replica: &circular_client::Replica, id: &IssueId, theme: &metor_gpui::Theme) -> Option<AnyElement> {
+    let session = replica.doc_of(id)?.spec.session.as_ref().filter(|s| s.dirty_since.is_some())?;
+    let names: Vec<String> = session
+        .contributors
+        .iter()
+        .map(|u| replica.users.get(u).map_or_else(|| "someone".to_owned(), |u| u.spec.login.clone()))
+        .collect();
+    let tip = gpui::SharedString::from(match names.as_slice() {
+        [] => "Unsaved changes".to_owned(),
+        [one] => format!("Unsaved changes by {one}"),
+        [rest @ .., last] => format!("Unsaved changes by {} and {last}", rest.join(", ")),
+    });
+    Some(
+        div()
+            .id(gpui::SharedString::from(format!("draft-{id}")))
+            .flex_none()
+            .size(px(7.0))
+            .rounded(px(2.0))
+            .bg(theme.state_color(StateTone::Queued))
+            .tooltip(move |_, cx| metor_gpui::TooltipText::build(tip.clone(), cx))
+            .into_any_element(),
+    )
 }

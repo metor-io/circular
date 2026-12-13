@@ -271,3 +271,41 @@ async fn db_api_live_refuses_targets_outside_the_replica(pool: PgPool) -> R {
     assert_eq!(env.count("doc").await, 0);
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn db_api_live_presence_and_readers(pool: PgPool) -> R {
+    let env = Env::new(pool).await;
+    let i1 = env.i1.0.clone();
+    // GitHub won't let alice edit, so she joins as a reader.
+    env.gh.deny_writes(&env.alice_id);
+    let mut a = Peer::join(&env, &env.alice, &i1, "Body").await;
+    let mut b = Peer::join(&env, &env.root, &i1, "Body").await;
+    let session = doc_of(&env, &i1).await.spec.session.unwrap();
+    let writer = |user: &str| session.participants.iter().find(|p| p.user.as_str() == user).map(|p| p.writer);
+    assert_eq!(writer(&env.alice_id), Some(false));
+    assert_eq!(writer(env.root.me().await?.user.as_str()), Some(true));
+
+    // A reader's edits go nowhere.
+    let mut ghost = a.doc.clone();
+    ghost.edit(&[(0..0, "ignored ")], 0);
+    while let Some(f) = ghost.outgoing() {
+        a.outbox.send(f);
+    }
+    frames_until(&mut a.watch, heartbeat).await;
+    b.edit(4..4, "!");
+    b.settle().await;
+    assert_eq!(b.doc.text(), "Body!");
+
+    // Selections cross, as anchors that follow the text.
+    let f = b.doc.presence_frame(true, 0, 4).unwrap();
+    b.outbox.send(f);
+    frames_until(&mut b.watch, heartbeat).await;
+    a.until(|d, _| !d.remote().is_empty()).await;
+    let replica = b.doc.replica().unwrap();
+    assert_eq!(a.doc.remote(), vec![(replica, 0..4, 4)]);
+    // Leaving takes the selection away.
+    b.outbox.send(b.doc.leave().unwrap());
+    frames_until(&mut b.watch, heartbeat).await;
+    a.until(|d, _| d.remote().is_empty()).await;
+    Ok(())
+}

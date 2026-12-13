@@ -64,6 +64,16 @@ impl LiveConfig {
     }
 }
 
+/// What checking a writer needs: the user's token and GitHub.
+#[derive(Clone)]
+pub struct Access {
+    pub auth: Arc<crate::auth::Auth>,
+    pub github: circular_github::GitHub,
+}
+
+/// How long GitHub's answer to whether someone may edit an issue is trusted.
+const WRITER_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// A stream's handle for its documents' frames.
 #[derive(Clone, Debug)]
 pub struct Member {
@@ -87,6 +97,8 @@ struct Inner {
     instance: String,
     config: LiveConfig,
     rooms: std::sync::Mutex<HashMap<DocId, Arc<Mutex<Room>>>>,
+    /// Whether each user may edit each issue, and when GitHub said so.
+    writers: std::sync::Mutex<HashMap<(UserId, circular_types::IssueId), (bool, std::time::Instant)>>,
 }
 
 /// A session with streams joined on this instance.
@@ -131,6 +143,7 @@ impl Live {
                 instance: ulid::Ulid::new().to_string(),
                 config,
                 rooms: Default::default(),
+                writers: Default::default(),
             }),
         }
     }
@@ -141,6 +154,42 @@ impl Live {
 
     fn pool(&self) -> &PgPool {
         &self.inner.pool
+    }
+
+    /// Whether `user` may type in `issue`'s description: whether GitHub lets them edit it
+    /// (D131), asked with their token and trusted for ten minutes. Without a token they can't
+    /// save, so they can't type; a GitHub failure lets them, since a save checks again.
+    pub async fn can_write(&self, access: &Access, user: &UserId, issue: &circular_types::IssueId) -> bool {
+        let key = (user.clone(), issue.clone());
+        if let Some((writer, at)) = self.inner.writers.lock().expect("writers").get(&key)
+            && at.elapsed() < WRITER_TTL
+        {
+            return *writer;
+        }
+        let writer = match access.auth.user_token(user).await {
+            Err(e) => {
+                tracing::debug!(error = %e, %user, "no token, so not a writer");
+                false
+            }
+            Ok(token) => {
+                let vars = circular_github::queries::ById { id: issue.to_string(), after: None };
+                let answer = access
+                    .github
+                    .graphql_as_user::<circular_github::queries::CanUpdateIssueQuery>(&token, &vars)
+                    .await
+                    .map_err(ServerError::from)
+                    .and_then(|d| Ok(d.into_node("Issue")?));
+                match answer {
+                    Ok(node) => node.is_some_and(|n| n.viewer_can_update),
+                    Err(e) => {
+                        tracing::warn!(error = %e, %issue, "couldn't ask GitHub who may edit; allowing");
+                        true
+                    }
+                }
+            }
+        };
+        self.inner.writers.lock().expect("writers").insert(key, (writer, std::time::Instant::now()));
+        writer
     }
 
     /// The room for `doc`, loaded from the log if this instance has none.

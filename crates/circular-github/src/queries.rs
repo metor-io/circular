@@ -1115,3 +1115,21 @@ mod tests {
         assert!(!c.is_complete());
     }
 }
+
+/// Whether the token's user may edit an issue: who may type in its live description (plan 13,
+/// D131).
+pub struct CanUpdateIssueQuery;
+impl Query for CanUpdateIssueQuery {
+    const NAME: &'static str = "CanUpdateIssue";
+    const TEXT: &'static str =
+        "query CanUpdateIssue($id: ID!) { node(id: $id) { __typename ... on Issue { viewerCanUpdate } } }";
+    type Vars = ById;
+    type Data = NodeData<GhCanUpdate>;
+}
+
+/// [`CanUpdateIssueQuery`]'s issue.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhCanUpdate {
+    pub viewer_can_update: bool,
+}

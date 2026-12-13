@@ -1153,6 +1153,16 @@ impl Respond for GraphQl {
         if self.0.lock().expect("fake lock").rejects(token) {
             return bad_credentials();
         }
+        if op == "CanUpdateIssue" {
+            // As the user: only those `deny_writes` names can't.
+            let s = self.0.lock().expect("fake lock");
+            let id = body["variables"]["id"].as_str().unwrap_or_default();
+            let node = s.issues.contains_key(id).then(|| {
+                let user = s.oauth.access.get(token);
+                json!({"__typename": "Issue", "viewerCanUpdate": !user.is_some_and(|u| s.denied.contains(u))})
+            });
+            return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
+        }
         if op == "Batch" {
             let mut s = self.0.lock().expect("fake lock");
             let actor = match s.oauth.access.get(token) {

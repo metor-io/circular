@@ -52,6 +52,8 @@ pub struct WorkspaceState {
     live: HashMap<IssueId, (LiveDoc, usize)>,
     /// Descriptions to save once everything typed has reached the server.
     saves: Vec<IssueId>,
+    /// When each collaborator last typed in each description, which shows their name flag.
+    typed: HashMap<(IssueId, u16), chrono::DateTime<chrono::Utc>>,
     _feed: Task<()>,
 }
 
@@ -74,6 +76,7 @@ impl WorkspaceState {
             outbox: None,
             live: HashMap::new(),
             saves: Vec::new(),
+            typed: HashMap::new(),
             _feed: feed,
         }
     }
@@ -568,6 +571,12 @@ impl WorkspaceState {
             return true;
         };
         let issue = issue.clone();
+        if let WatchFrame::DocOps { ops, .. } = frame {
+            let now = crate::platform::now();
+            for op in ops {
+                self.typed.insert((issue.clone(), op.id().replica), now);
+            }
+        }
         let applied = doc.apply(frame);
         if applied.diverged {
             doc.diverged();
@@ -668,6 +677,22 @@ impl WorkspaceState {
         }
         cx.notify();
         true
+    }
+
+    /// When `replica` last typed in `issue`'s description, as this client heard it.
+    pub fn typed_at(&self, issue: &IssueId, replica: u16) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.typed.get(&(issue.clone(), replica)).copied()
+    }
+
+    /// Shares this client's selection in `issue`'s description, from `tail` to the caret at
+    /// `head`, or that it left the editor.
+    pub fn live_presence(&mut self, issue: &IssueId, focused: bool, tail: usize, head: usize) {
+        let Some((doc, _)) = self.live.get_mut(issue) else {
+            return;
+        };
+        if let (Some(outbox), Some(f)) = (&self.outbox, doc.presence_frame(focused, tail, head)) {
+            outbox.send(f);
+        }
     }
 
     /// Ends the current undo step in `issue`'s description.

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use circular_types::api::{ClientFrame, WatchFrame};
 use circular_types::live::{DocClose, DocCursor, MAX_BATCH_BYTES, Presence, SaveRequest, Target};
-use circular_types::text::{Change, Doc as Text, Op, Version};
+use circular_types::text::{Bias, Change, Doc as Text, Lamport, Op, Version};
 use circular_types::DocId;
 
 /// A live document.
@@ -35,6 +35,8 @@ pub struct LiveDoc {
     pub presence: BTreeMap<u16, Presence>,
     /// Why the server stopped the session for this client, if it did and won't take it back.
     pub closed: Option<DocClose>,
+    /// Counts this client's presence updates, so the newest wins.
+    shared: u32,
 }
 
 impl LiveDoc {
@@ -54,6 +56,7 @@ impl LiveDoc {
             unsent: Vec::new(),
             presence: BTreeMap::new(),
             closed: None,
+            shared: 0,
         }
     }
 
@@ -150,13 +153,38 @@ impl LiveDoc {
         Some(ClientFrame::DocOps { doc, epoch: self.epoch, ops })
     }
 
-    /// The frame that shares this client's caret and selections.
-    pub fn presence_frame(&self, presence: Presence) -> Option<ClientFrame> {
+    /// The frame that shares this client's selection, from `tail` to the caret at `head`, or
+    /// that it left the editor.
+    pub fn presence_frame(&mut self, focused: bool, tail: usize, head: usize) -> Option<ClientFrame> {
+        let doc = self.doc.clone().filter(|_| self.joined)?;
+        self.shared += 1;
+        let selections = match focused {
+            true => vec![(self.text.anchor(tail, Bias::Left), self.text.anchor(head, Bias::Left))],
+            false => Vec::new(),
+        };
         Some(ClientFrame::DocPresence {
-            doc: self.doc.clone().filter(|_| self.joined)?,
+            doc,
             epoch: self.epoch,
-            presence,
+            presence: Presence {
+                focused,
+                selections,
+                lamport: Lamport { value: self.shared, replica: self.text.replica() },
+            },
         })
+    }
+
+    /// Collaborators' selections in the current text: replica, range and caret.
+    pub fn remote(&self) -> Vec<(u16, Range<usize>, usize)> {
+        self.presence
+            .iter()
+            .filter(|(_, p)| p.focused)
+            .flat_map(|(replica, p)| {
+                p.selections.iter().map(move |(tail, head)| {
+                    let (tail, head) = (self.text.resolve_anchor(tail), self.text.resolve_anchor(head));
+                    (*replica, tail.min(head)..tail.max(head), head)
+                })
+            })
+            .collect()
     }
 
     /// What a save asks for: everything this client has, once the server has it all.
@@ -247,9 +275,11 @@ impl LiveDoc {
                 }
             }
             WatchFrame::DocPresence { replica, presence, .. } => {
-                if presence.lamport == Default::default() && presence.selections.is_empty() && !presence.focused {
+                // The server's leave notice has no lamport; otherwise the newest set wins.
+                let newer = self.presence.get(replica).is_none_or(|p| p.lamport.value < presence.lamport.value);
+                if presence.lamport == Lamport::default() {
                     self.presence.remove(replica);
-                } else {
+                } else if newer {
                     self.presence.insert(*replica, presence.clone());
                 }
                 out.presence = true;
