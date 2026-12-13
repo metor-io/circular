@@ -544,7 +544,7 @@ impl IssueView {
     }
 
     fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
+        crate::views::common::hold_key(event, cx);
         let ks = &event.keystroke;
         let primary = primary_modifier(&ks.modifiers);
         match (&mut self.editing, ks.key.as_str()) {
@@ -857,7 +857,7 @@ impl IssueView {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
         let session = w.replica.doc_of(&self.issue)?.spec.session.as_ref()?;
-        let key = if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" };
+        let key = if metor_gpui::is_mac() { "⌘S" } else { "Ctrl+S" };
         let (text, color, save) = if let Some(saving) = &session.saving {
             let by = w.replica.users.get(&saving.by).map_or("someone".to_owned(), |u| u.spec.login.clone());
             (format!("Saving as {by}…"), theme.text_tertiary, false)

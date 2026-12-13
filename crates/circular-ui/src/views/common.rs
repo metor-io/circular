@@ -423,3 +423,13 @@ impl Ease {
         fade.opacity(window, cx)
     }
 }
+
+/// Keeps a key a text field took from reaching the root's shortcuts, except paste: a browser
+/// fires its paste event, which is the only way to read the clipboard there, only if the key
+/// goes on unhandled.
+pub fn hold_key(event: &gpui::KeyDownEvent, cx: &mut gpui::App) {
+    let ks = &event.keystroke;
+    if !(ks.key == "v" && metor_gpui::primary_modifier(&ks.modifiers)) {
+        cx.stop_propagation();
+    }
+}

@@ -126,7 +126,7 @@ impl Binding {
 
     /// The keys as the sheet shows them, such as `⇧C` or `⌘K`.
     pub fn display(&self) -> String {
-        let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        let primary = if metor_gpui::is_mac() { "⌘" } else { "Ctrl+" };
         let key = |k: &str| match k {
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
@@ -142,7 +142,7 @@ impl Binding {
             Mod::None => "",
             Mod::Shift => "⇧",
             Mod::Primary => primary,
-            Mod::Alt => if cfg!(target_os = "macos") { "⌥" } else { "Alt+" },
+            Mod::Alt => if metor_gpui::is_mac() { "⌥" } else { "Alt+" },
         };
         keys.iter().map(|k| format!("{prefix}{k}")).collect::<Vec<_>>().join(" / ")
     }

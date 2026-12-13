@@ -4704,7 +4704,7 @@ dependencies = [
 [[package]]
 name = "metor-gpui"
 version = "0.14.2"
-source = "git+https://github.com/metor-io/metor?rev=bdac1be9040e700c16e391f526df2f93635c7eb5#bdac1be9040e700c16e391f526df2f93635c7eb5"
+source = "git+https://github.com/metor-io/metor?rev=56dea18b940acc743f154200aacb7f3ff6fed4ca#56dea18b940acc743f154200aacb7f3ff6fed4ca"
 dependencies = [
  "gpui",
  "jiff",
@@ -4714,6 +4714,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tracing",
+ "web-sys",
  "web-time",
 ]
 

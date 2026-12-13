@@ -431,7 +431,7 @@ impl WorkspaceSettingsPage {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
+        crate::views::common::hold_key(event, cx);
         if event.keystroke.key == "escape" {
             return;
         }

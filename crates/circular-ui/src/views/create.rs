@@ -225,7 +225,7 @@ impl CreateModal {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
+        crate::views::common::hold_key(event, cx);
         let ks = &event.keystroke;
         match ks.key.as_str() {
             "enter" if self.compact && primary_modifier(&ks.modifiers) => {

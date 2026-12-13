@@ -993,7 +993,7 @@ impl TimelineView {
     }
 
     fn on_name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
+        crate::views::common::hold_key(event, cx);
         match event.keystroke.key.as_str() {
             "enter" | "escape" => self.commit_name(window, cx),
             _ => {
