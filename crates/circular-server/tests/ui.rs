@@ -1126,6 +1126,8 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
         // ⇧→ on `i1`, focused first, would push `i2` a day: it waits for Apply.
         ui.keys(w, "shift-right");
         assert_eq!(ui.preview(w), Some(vec![format!("{i2} 12-07..12-09")]));
+        let gliding = w.read_with(&ui.cx, |root, cx| root.shown_timeline().unwrap().read(cx).plan().read(cx).in_motion()).unwrap();
+        assert!(gliding, "the pushed bar glides to where it would go");
         ui.wait_timeline(w, &rows("12-01..12-05", "12-06..12-08"));
         // A drag leaves focus in the plot; Enter still applies from there.
         w.update(&mut ui.cx, |root, window, cx| {

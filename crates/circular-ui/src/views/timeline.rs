@@ -4,7 +4,7 @@
 //! Dragging a bar previews every issue its links would push as ghosts (D115). Letting go writes
 //! at once when nothing else moves; otherwise a confirm bar at the foot of the page asks first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{Datelike, NaiveDate};
 use circular_types::schedule::{Change, Outcome, Skip};
@@ -329,6 +329,8 @@ pub struct TimelineView {
     relayout_due: bool,
     /// Whether the next relayout comes from a fold, which slides however many rows it moves.
     folding: bool,
+    /// The dates the ghosts show, by issue, which the rows sort by while a drag or push waits.
+    proposed: HashMap<IssueId, (NaiveDate, NaiveDate)>,
     /// Whether to start editing the name once shown, as a new chart does.
     pub rename_on_open: bool,
     /// The chart's name, while it is edited in place.
@@ -409,6 +411,7 @@ impl TimelineView {
             rename_on_open: false,
             relayout_due: false,
             folding: false,
+            proposed: HashMap::new(),
             name: None,
             name_focus: cx.focus_handle(),
             name_blur: None,
@@ -522,6 +525,7 @@ impl TimelineView {
                 folded: &folded,
                 now: platform::now(),
                 chart: chart.as_ref(),
+                proposed: Some(&self.proposed),
             })
         };
         let shown: BTreeSet<IssueId> = laid.rows.iter().map(|r| r.issue.clone()).collect();
@@ -582,6 +586,27 @@ impl TimelineView {
         }
         let note = (off > 0).then(|| SharedString::from(format!("{off} more not on {}", self.place())));
         self.plan.update(cx, |p, cx| p.set_ghosts(ghosts, note, cx));
+        let mut proposed: HashMap<IssueId, (NaiveDate, NaiveDate)> =
+            preview.outcome.shifts.iter().map(|s| (s.issue.clone(), (s.to.start, s.to.target))).collect();
+        if let Change::Dates { issue, start, target } = &preview.change {
+            proposed.insert(issue.clone(), (*start, *target));
+        }
+        self.propose_order(proposed, cx);
+    }
+
+    /// Clears the ghosts, so every bar shows, and sorts, where it is.
+    fn clear_ghosts(&mut self, cx: &mut Context<Self>) {
+        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+        self.propose_order(HashMap::new(), cx);
+    }
+
+    /// Sorts the rows by `proposed` dates where they have them, sliding them to their places
+    /// as a dragged bar passes others.
+    fn propose_order(&mut self, proposed: HashMap<IssueId, (NaiveDate, NaiveDate)>, cx: &mut Context<Self>) {
+        if proposed != self.proposed {
+            self.proposed = proposed;
+            self.relayout(cx);
+        }
     }
 
     /// Runs `change` through the scheduler: the outcome, or a toast when it's refused.
@@ -616,7 +641,7 @@ impl TimelineView {
             }
             PlanEvent::Canceled => {
                 if self.preview.is_none() {
-                    self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+                    self.clear_ghosts(cx);
                 }
             }
             PlanEvent::Click { row, modifiers } => {
@@ -661,7 +686,7 @@ impl TimelineView {
         kind: circular_types::meta::LinkKind,
         cx: &mut Context<Self>,
     ) {
-        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+        self.clear_ghosts(cx);
         let change = Change::Link { successor, predecessor, kind, lag_days: 0 };
         if let Some(outcome) = self.push(&change, cx) {
             self.propose(Preview { change, outcome }, cx);
@@ -675,7 +700,7 @@ impl TimelineView {
             // New dates alone are an ordinary inline edit; a link still goes through the job,
             // which knows how to write each kind.
             if let Change::Dates { issue, start, target } = &preview.change {
-                self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+                self.clear_ghosts(cx);
                 let patch = IssuePatch { start: Some(Some(*start)), target: Some(Some(*target)), ..IssuePatch::default() };
                 self.workspace.update(cx, |w, cx| w.edit(issue, patch, cx));
                 return;
@@ -695,9 +720,10 @@ impl TimelineView {
         let Some(preview) = self.preview.take() else {
             return;
         };
-        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
         let (change, moves) = (preview.change.clone(), preview.outcome.shifts.clone());
         let task = self.workspace.update(cx, |w, cx| w.schedule(change, moves, cx));
+        // After the write shows, so the rows sort by the new dates without stepping back first.
+        self.clear_ghosts(cx);
         cx.spawn(async move |view, cx| {
             let Some(outcome) = task.await else {
                 return;
@@ -716,7 +742,7 @@ impl TimelineView {
     /// Drops the waiting push, so every bar shows where it is.
     pub fn cancel_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview.take().is_some() {
-            self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+            self.clear_ghosts(cx);
             cx.notify();
         }
     }
@@ -839,7 +865,7 @@ impl TimelineView {
         if l.kind == kind && l.lag_days == lag_days {
             return;
         }
-        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+        self.clear_ghosts(cx);
         let change = Change::Link { successor: l.successor, predecessor: l.predecessor, kind, lag_days };
         if let Some(outcome) = self.push(&change, cx) {
             self.propose(Preview { change, outcome }, cx);

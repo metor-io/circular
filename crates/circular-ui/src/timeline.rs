@@ -31,6 +31,9 @@ pub struct Inputs<'a> {
     pub now: DateTime<Utc>,
     /// The chart shown, whose members and order replace the query's (plan 10 §3).
     pub chart: Option<&'a Chart>,
+    /// Dates a drag or a waiting push would give, by issue. Rows sort and brackets span by
+    /// them, so the order follows a bar as it is dragged; the rows' own dates stay as they are.
+    pub proposed: Option<&'a HashMap<IssueId, (NaiveDate, NaiveDate)>>,
 }
 
 /// One row: an issue, at its depth in the tree.
@@ -219,20 +222,21 @@ fn extent<'a>(
     by_id: &HashMap<&'a IssueId, &Entry<'a>>,
     children: &Children<'a>,
     memo: &mut HashMap<&'a IssueId, Option<(NaiveDate, NaiveDate)>>,
+    proposed: Option<&HashMap<IssueId, (NaiveDate, NaiveDate)>>,
 ) -> Option<(NaiveDate, NaiveDate)> {
     if let Some(done) = memo.get(id) {
         return *done;
     }
     // Marked first, so a loop in the data ends rather than recursing forever.
     memo.insert(id, None);
-    let own = by_id.get(id).and_then(|e| match (e.item.start, e.item.target) {
+    let own = proposed.and_then(|p| p.get(id).copied()).or_else(|| by_id.get(id).and_then(|e| match (e.item.start, e.item.target) {
         (Some(s), Some(t)) => Some((s, t.max(s))),
         (Some(d), None) | (None, Some(d)) => Some((d, d)),
         (None, None) => None,
-    });
+    }));
     let mut span = own;
     for c in children.get(&Some(id)).into_iter().flatten() {
-        if let Some((s, t)) = extent(c, by_id, children, memo) {
+        if let Some((s, t)) = extent(c, by_id, children, memo, proposed) {
             span = Some(span.map_or((s, t), |(a, b)| (a.min(s), b.max(t))));
         }
     }
@@ -305,7 +309,7 @@ fn chart_rows<'a>(
     }
     let mut memo = HashMap::new();
     for &id in &members {
-        extent(id, by_id, &children, &mut memo);
+        extent(id, by_id, &children, &mut memo, i.proposed);
     }
     let roots = children.get(&None).cloned().unwrap_or_default();
     let (dated, undated): (Vec<&IssueId>, Vec<&IssueId>) =
@@ -393,7 +397,7 @@ fn workspace_rows<'a>(
     }
     let mut memo = HashMap::new();
     for &id in &shown {
-        extent(id, by_id, &children, &mut memo);
+        extent(id, by_id, &children, &mut memo, i.proposed);
     }
     let number = |id: &IssueId| i.replica.issues.get(id).map_or(0, |h| h.spec.number);
     for list in children.values_mut() {
@@ -418,11 +422,12 @@ mod tests {
         display: Display,
         folded: BTreeSet<String>,
         chart: Option<Chart>,
+        proposed: HashMap<IssueId, (NaiveDate, NaiveDate)>,
     }
 
     impl Fixture {
         fn new(issues: Vec<Issue_>) -> Self {
-            Self { replica: replica(&issues), pending: Pending::default(), display: Display::timeline(), folded: BTreeSet::new(), chart: None }
+            Self { replica: replica(&issues), pending: Pending::default(), display: Display::timeline(), folded: BTreeSet::new(), chart: None, proposed: HashMap::new() }
         }
 
         fn timeline(&self) -> Timeline {
@@ -435,6 +440,7 @@ mod tests {
                 folded: &self.folded,
                 now: t(23),
                 chart: self.chart.as_ref(),
+                proposed: Some(&self.proposed),
             })
         }
 
@@ -466,6 +472,21 @@ mod tests {
             Issue_ { parent: Some("p"), ..dated("c1", "2026-12-10", "2026-12-18") },
         ]);
         assert_eq!(f.show(), ["early", "p [10..18]", ">c1", ">c2", "late"]);
+    }
+
+    #[test]
+    fn rows_sort_by_proposed_dates_but_keep_their_own() {
+        let mut f = Fixture::new(vec![
+            dated("a", "2026-12-02", "2026-12-04"),
+            dated("b", "2026-12-06", "2026-12-08"),
+            issue("p", Some("todo"), "a1"),
+            Issue_ { parent: Some("p"), ..dated("c", "2026-12-03", "2026-12-05") },
+        ]);
+        assert_eq!(f.show(), ["a", "p [03..05]", ">c", "b"]);
+        let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        f.proposed.insert(IssueId::from("a".to_owned()), (day("2026-12-10"), day("2026-12-12")));
+        f.proposed.insert(IssueId::from("c".to_owned()), (day("2026-12-09"), day("2026-12-09")));
+        assert_eq!(f.show(), ["b", "p [09..09]", ">c", "a"]);
     }
 
     #[test]

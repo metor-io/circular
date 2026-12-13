@@ -437,3 +437,8 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     than 20 rows starts 20 away. Bars whose days change outside a drag glide there from
     where they were drawn (`Glide`): an Apply, a preview pushing successors, a Cancel, or
     another user's edit. A bar held by a gesture follows the pointer without easing.
+31. **Live order.** While a drag or a push waits, the workspace timeline sorts its rows by
+    the dates the ghosts show (`Inputs::proposed`), so a dragged bar's row slides past the
+    rows it passes, and parent brackets span the proposed dates. The rows' own dates and the
+    scheduling graph stay as they are. Apply writes before it clears the ghosts, so the
+    rows don't step back first. A chart keeps its own order.
