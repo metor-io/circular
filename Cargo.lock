@@ -4704,7 +4704,7 @@ dependencies = [
 [[package]]
 name = "metor-gpui"
 version = "0.14.2"
-source = "git+https://github.com/metor-io/metor?rev=56dea18b940acc743f154200aacb7f3ff6fed4ca#56dea18b940acc743f154200aacb7f3ff6fed4ca"
+source = "git+https://github.com/metor-io/metor?rev=33897220d8a7238bd496d686b41021e32d6b3ee2#33897220d8a7238bd496d686b41021e32d6b3ee2"
 dependencies = [
  "gpui",
  "jiff",

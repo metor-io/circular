@@ -335,3 +335,54 @@ proptest! {
         prop_assert_eq!(text, after);
     }
 }
+
+/// A long session's cost per edit (plan 14 §5, fix 4): a 100 KB document typed into until it
+/// holds `n` fragments, then one more local edit and one remote op.
+///
+/// Run with `cargo test -p circular-types --release --lib long_session -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn long_session() {
+    use std::time::Instant;
+
+    let base: String = "Some words of a document, typed in a long session.\n".repeat(2000);
+    // Plan 13's snapshot every `snapshot_ops` (5,000) ops bounds a session near 15,000.
+    for n in [1_000usize, 5_000, 15_000] {
+        let mut doc = Doc::new(2);
+        doc.edit(&[(0..0, base.as_str())], 0);
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let start = Instant::now();
+        // Typing at scattered places: each keystroke splits a fragment and adds one.
+        while doc.fragments.len() < n {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut at = (seed as usize) % doc.text().len();
+            while !doc.text().is_char_boundary(at) {
+                at -= 1;
+            }
+            doc.edit(&[(at..at, "x")], 0);
+        }
+        let build = start.elapsed();
+        let at = doc.text().len() / 2;
+        let start = Instant::now();
+        doc.edit(&[(at..at, "y")], 0);
+        let local = start.elapsed();
+        // A remote replica that has the same history applies one op.
+        let mut remote = doc.clone();
+        let theirs = {
+            let mut from = doc.clone();
+            from.edit(&[(at..at, "z")], 0)
+        };
+        let start = Instant::now();
+        remote.apply_all(theirs);
+        let apply = start.elapsed();
+        eprintln!(
+            "{n:>7} fragments: build {:>7.1}ms  local edit {:>7.3}ms  remote op {:>7.3}ms",
+            build.as_secs_f64() * 1000.0,
+            local.as_secs_f64() * 1000.0,
+            apply.as_secs_f64() * 1000.0,
+        );
+    }
+}

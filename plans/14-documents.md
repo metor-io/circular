@@ -680,3 +680,69 @@ Each step ships on its own.
 - **Large monorepos.** Recursive tree reads are capped at 100,000 entries. Pinned folders are
   read one by one, and the browser one level at a time, so the cap only bounds a single huge
   folder.
+
+## Implementation notes
+
+### Step 1: the editor at scale (2026-12-13)
+
+**Measuring.**
+- **Where.** The benchmark is `editor::tests::editor_scale` in metor-gpui, an ignored test run
+  with `--release -- --ignored --nocapture`, over `METOR_EDITOR_CORPUS`. It isn't criterion:
+  it needs the editor's private `Layout`, and an ignored test reaches it without exporting
+  anything.
+- **Real shaping, natively.** It shapes text with `gpui_platform::bench_text_system()`
+  (cosmic-text, no display). To make that possible, `Layout` now takes a `WindowTextSystem`
+  rather than a `Window`.
+- **No wasm numbers.** Nothing here runs wasm with a text system, so those are an estimate of
+  2–3× native, to be checked in the browser once step 4 opens long documents.
+- **Corpus.** The numbers below are from Circular's own plans and `DESIGN.md`, concatenated
+  and cut to size.
+
+**Per-keystroke cost, native, ms:**
+
+| KB | Before: key | After: key | After: Enter | Parse (full) | First layout |
+| --- | --- | --- | --- | --- | --- |
+| 10 | 0.37 | 0.10 | 0.03 | 0.08 | 4.4 |
+| 100 | 2.96 | 0.32 | 0.15 | 0.75 | 42 |
+| 200 | 6.65 | 0.68 | 0.34 | 1.6 | 84 |
+| 500 | 28.2 | 1.72 | 0.88 | 4.1 | 181 |
+
+At 100 KB, 0.32 ms natively is within the 4 ms budget even at several times slower in wasm.
+
+**What was built.** §5's fixes 1–3 were all needed to clear the estimate for wasm:
+
+1. **The shaped-line cache.**
+   - Rows hold their shapes in an `Rc<Shape>` keyed by the line's text, kind, quote, gutter
+     and run styles. A new layout reuses the previous one's shapes when the font, colors,
+     width and scale match.
+   - Lines are matched first with the row at the same index and the row as far from the end,
+     with no allocation. Only misses build a key and look it up.
+   - Measure and prepaint share one layout through `Layout::cached`.
+   - gpui's own line cache already avoided reshaping, so the gain was in the per-line work
+     around it.
+2. **Paint only what shows.** Text, quote bars, code backgrounds and inline code are painted
+   for the rows inside the content mask. `rects` starts at the first row it touches.
+3. **Re-parse only what changed: `Highlight::edited`.**
+   - **The span.** It re-parses from the blank line before the change to the blank line
+     after it.
+   - **Where a span may end.** A boundary must be a blank line that isn't code, followed by
+     a line starting a block afresh: not indented, and not a list marker, since a list
+     continues across blank lines. The property test found the list case.
+   - **When it parses whole.** A change to a line with a fence, `<` or `]:`, or a document
+     holding an HTML block or a link reference definition, is parsed whole.
+   - **The check.** The property test `edits_match_a_full_parse` applies 6,000 random edits
+     and asserts each equals a full parse. A 40,000-edit run passed, with 36,120 taking the
+     incremental path.
+
+**Fix 4 wasn't needed.** `circular-types`' `text::tests::long_session` (ignored) times the
+CRDT. At 100,000 fragments, a local edit costs 2.2 ms and a remote op 5.2 ms, which would
+miss the budget. But plan 13 snapshots an epoch every `snapshot_ops` (5,000) ops, so a
+session stays under about 15,000 fragments. At 10,000 the costs are 0.16 ms and 0.24 ms. The
+B-tree waits until sessions outgrow snapshots.
+
+**What's left of the first-open cost.** A first layout shapes every line: 42 ms at 100 KB
+natively. That's paid once when a page opens. Shaping only visible lines would need row
+heights without shaping, which wrapping prevents.
+
+**Not in CI.** Both benchmarks are ignored tests, run by hand. §10's "kept in CI" waits for a
+CI runner that can afford them.
