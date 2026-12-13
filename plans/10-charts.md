@@ -408,3 +408,7 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
 24. **Bars draw as list pills** (metor 5eb09e92): a dim fill in the status color inside a
     brighter border; ghosts are faint filled bars, not dashed outlines; today is a faint line
     with a small "Today" tag in the ruler, and drop and link markers use the drop blue.
+25. **Close links drop onto the successor** (metor 5dcaf65f): when a single vertical can't fit
+    between the ends, as with back-to-back bars, the link runs down or up onto the successor's
+    bar a stub inside its end, arrowhead pointing at the edge, instead of doubling back. Bends
+    are rounded (4 px). Today's tag sits in the ruler's upper row, the line under its centre.
