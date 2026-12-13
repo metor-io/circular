@@ -130,7 +130,8 @@ The user settled all nine on 2026-12-13, as D135–D143. The options are kept fo
 
 9. **Search. D143: (a).**
    - (a) **Index pinned documents' saved text beside issues (plan 06),** as the default
-     branch holds it. Results get a "Doc" kind, and the palette finds documents by title.
+     branch holds it, both full text and vectors. The user asked that documents get vector
+     search too: each is embedded in sections split at headings (§7). Results get a "Doc" kind, and the palette finds documents by title.
      Drafts and open PRs aren't indexed.
    - (b) Leave documents out of search.
 
@@ -449,13 +450,107 @@ Each command shows at once through the pending overlay, and rolls back on failur
 
 ## 7. Search (D143)
 
-- **What's indexed.** The indexer (plan 06) indexes each pinned `Document`'s text as the
-  default branch holds it, split into chunks at headings for the vectors. Drafts and review
-  branches aren't indexed, so search shows what's published.
-- **Results.** They carry a `Document` kind and open the page at the matching heading. The
-  palette finds documents by title.
-- **Links.** The index stores each document's issue references and relative links. Those
-  feed §6.3's lists without a separate table.
+Documents are searched both ways issues are (plan 06): by full text and by meaning, fused
+into one ranking. An issue fits one embedding, since plan 06 cuts its text at bge-small's 512
+tokens. A document is often far longer than that, so it is embedded in sections, and a
+document ranks by its best section.
+
+### 7.1 What's indexed
+
+- **Pinned documents only,** as the default branch holds them. Drafts and review branches
+  aren't indexed, so search shows what's published (D143).
+- **Sections.** A document splits at its headings into sections. Each carries its heading
+  path (`Sync › Webhooks › Retries`) and its byte range.
+  - A section over 400 tokens splits again at paragraph boundaries, with a 50-token overlap.
+  - Sections under 40 tokens merge into the next one.
+  - Code fences are never split.
+- **Embedding text.** Each section embeds as the document's title, its heading path, a blank
+  line, then its text. A section deep in a document still carries what it's about.
+- **Full text.** It covers the title (weight A), headings (B) and body (C), per section, so a
+  text match also lands on a section.
+
+### 7.2 Schema
+
+The document text isn't in `objects` (§1), so the index keeps the section text it embedded.
+It needs that text for snippets anyway.
+
+```sql
+CREATE TABLE search_sections (
+  document   text NOT NULL,           -- the Document's id
+  ordinal    int  NOT NULL,
+  heading    text NOT NULL,           -- the heading path, for display and the jump
+  range_lo   int  NOT NULL,           -- byte range in the file, LF-normalized
+  range_hi   int  NOT NULL,
+  body       text NOT NULL,
+  tsv        tsvector NOT NULL,
+  embedding  vector(384),             -- NULL until embedded, or with no model
+  text_hash  bytea,
+  model      text,
+  blob       text NOT NULL,           -- the blob the sections came from
+  PRIMARY KEY (document, ordinal));
+CREATE INDEX search_sections_tsv ON search_sections USING gin (tsv);
+CREATE INDEX search_sections_embedding ON search_sections USING hnsw (embedding vector_ip_ops);
+```
+
+- **Dirty marks.** `search_dirty` gains a `document` column beside `issue`, and exactly one is
+  set. `Tx` marks a document dirty when it writes the `Document` object with a new blob, and
+  deleting one deletes its sections.
+- **Still derived.** The table can be rebuilt at will, like `search_docs`. A rebuild of
+  documents rereads their blobs from GitHub with the installation token, since the mirror
+  holds no text.
+
+### 7.3 The indexer
+
+The indexer takes dirty documents in the same loop as issues (plan 06 §3.3):
+
+1. **Read the text.** Read the blob at `Document.blob`, skipping documents that are
+   read-only (§3: binary or too large).
+2. **Split and hash.** Split it into sections and hash each section's embedding text.
+3. **Embed the changed sections.** A section whose hash and model match a stored row keeps
+   its vector, matched by hash rather than ordinal, so inserting a section doesn't re-embed
+   the rest. The others are embedded in plan 06's batches of 16.
+4. **Replace the rows.** Replace the document's rows and delete its dirty mark in one
+   transaction.
+
+**Changing the model** reindexes documents with everything else (D34).
+
+**Cost.** A 100 KB document is roughly 60 sections, under a second of CPU with bge-small.
+Since unchanged sections keep their vectors, an ordinary save re-embeds one or two.
+
+### 7.4 Searching
+
+The search route (plan 06 §4) runs two more candidate queries when documents are on:
+
+- **Full text:** sections by `ts_rank_cd`, top 200.
+- **Vector:** sections nearest the query's embedding, top 200, at the same cosine floor of
+  0.35.
+
+**Ranking.**
+- **Collapse.** Each list collapses to documents, keeping a document's best-ranked section.
+  A document then appears in each list at most once, beside issues.
+- **Fuse.** Fusion is plan 06's `Σ 1 / (60 + rank)` over all lists, so issues and documents
+  rank against each other in one list.
+- **Filters.** Query filters that only issues have, such as `status:`, `assignee:` and
+  `label:`, exclude documents. A new `is:doc` filter keeps only documents, and `is:issue`
+  only issues.
+
+**The hit.** Wire changes:
+- `SearchHit.issue` becomes `SearchHit.target: HitTarget`, with `HitTarget::Issue(IssueId)` or
+  `HitTarget::Document { id, section }`.
+- `SnippetSource` gains `Section { heading }`.
+- The wire golden changes with them.
+
+**Opening a result** opens the document's page scrolled to the section, with the matching
+words highlighted as for issues.
+
+**The palette** finds documents by title as it finds issues, and its "Search" row includes
+document hits.
+
+### 7.5 Links
+
+The indexer also extracts each document's issue references and relative links into
+`search_links (document, kind, target)`. That feeds §6.3's "Mentioned in" and "Linked
+issues" without reading any text at view time.
 
 ## 8. Failure modes
 
@@ -493,7 +588,8 @@ Each step ships on its own.
    - The writer check, size limits and line-ending style.
 4. **The Docs section.** The pinned tree and the browser, the page and its outline, the
    review header, commands, links and draft marks.
-5. **Search and links.** Indexing, results, "Mentioned in" and "Linked issues".
+5. **Search and links.** Sections, their full text and vectors, fused results that open at a
+   section, `is:doc`, "Mentioned in" and "Linked issues".
 
 ## 10. Tests
 
@@ -520,6 +616,15 @@ Each step ships on its own.
   - closing it leaves the closed PR's changes as the draft;
   - autosave commits as the latest contributor;
   - a reader can't type.
+- **`db_api_search_docs_`** (the hash embedder, D95; one case on bge, as `db_api_search_bge`):
+  - a document splits into sections at headings, with long ones split again and code fences
+    kept whole;
+  - a query that matches only a section's meaning finds it, ranked beside issues;
+  - editing one section re-embeds only that section;
+  - a document ranks once, by its best section;
+  - `is:doc` and `is:issue` filter, and issue-only filters exclude documents;
+  - unpinning a folder removes its sections;
+  - a model change reindexes documents.
 - **`db_ui_docs_`:**
   - the pinned tree and the browser;
   - a new document opens at its heading, with "Draft PR" in the header;
@@ -537,7 +642,8 @@ Each step ships on its own.
   anyone's text.
 - Merging the PR on GitHub shows "Merged in #N", and the next save opens a new PR.
 - Typing in a 100 KB document stays within the §5 budget in the browser.
-- Search finds a pinned document by a phrase in its published text, and an issue lists the
+- Search finds a pinned document by a phrase in its published text, and by a question that
+  shares no words with it, opening at the section that answers it; and an issue lists the
   pinned documents that mention it.
 
 ## Gap-fills (flag any you disagree with)
@@ -554,6 +660,12 @@ Each step ships on its own.
    Browsing and editing are for every member who is a writer on GitHub.
 6. **The browser shows the default branch,** plus each document's review branch when it has
    one open. Other branches aren't browsable.
+
+7. **The search index keeps document text.** `search_sections.body` stores what was embedded,
+   since `objects` holds no document text. It stays derived: a rebuild rereads blobs from
+   GitHub. This is the one place outside a live session that holds a file's text.
+8. **Search hits change shape.** `SearchHit.issue` becomes `target: HitTarget`, which changes
+   the wire golden and the CLI's search output (plan 12).
 
 ## Risks and open questions
 

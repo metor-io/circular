@@ -229,7 +229,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D140 | Document structure changes | **Create, rename, move and delete go through the document's PR,** as commits by the actor. Creating opens the document's branch and PR with the new file (plan 14 decision 6). |
 | D141 | Documents and issues | **Linked through the text only:** Markdown links and issue references. A document lists the issues it links to, and an issue lists the documents that mention it, from the search index (plan 14 decision 7). |
 | D142 | Documents' app permissions | **Added to the main GitHub App:** Contents and Pull requests read and write, and the `push` and `pull_request` events. Documents stay off for an installation until an org owner approves the upgrade (plan 14 decision 8). |
-| D143 | Document search | **Pinned documents' saved text is indexed beside issues,** as the default branch holds it. Drafts and open PRs aren't indexed (plan 14 decision 9). |
+| D143 | Document search | **Pinned documents' published text is indexed beside issues, by full text and by meaning.** Documents are embedded in sections split at headings, a document ranks by its best section, and hits open at that section. Drafts and open PRs aren't indexed (plan 14 decision 9, §7). |
 
 ## Plan index and ordering (D51)
 
