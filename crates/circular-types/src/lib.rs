@@ -26,6 +26,7 @@ pub mod query;
 pub mod reserved;
 pub mod schedule;
 pub mod slug;
+pub mod text;
 pub mod workspace;
 pub mod write;
 

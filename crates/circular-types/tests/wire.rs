@@ -518,3 +518,39 @@ fn slugs() {
     assert!(serde_json::from_value::<Slug>(json!("Bad Slug")).is_err());
     assert!(Slug::default().is_empty());
 }
+
+#[test]
+fn text_ops() {
+    use circular_types::text::{Anchor, Bias, Lamport, Op, Span, Version};
+    let id = |value, replica| Lamport { value, replica };
+    let mut version = Version::default();
+    version.observe(id(4, 0));
+    version.observe(id(9, 2));
+    let edit = Op::Edit {
+        id: id(10, 2),
+        version: version.clone(),
+        deletes: vec![Span { insertion: id(4, 0), start: 2, end: 5 }],
+        after: Some(Anchor { insertion: id(4, 0), offset: 2, bias: Bias::Left }),
+        text: "hi".into(),
+    };
+    let undo = Op::Undo { id: id(11, 2), version, counts: vec![(id(10, 2), 1)] };
+    let want = json!([
+        {
+            "kind": "edit",
+            "id": {"value": 10, "replica": 2},
+            "version": [[0, 4], [2, 9]],
+            "deletes": [{"insertion": {"value": 4, "replica": 0}, "start": 2, "end": 5}],
+            "after": {"insertion": {"value": 4, "replica": 0}, "offset": 2, "bias": "left"},
+            "text": "hi"
+        },
+        {
+            "kind": "undo",
+            "id": {"value": 11, "replica": 2},
+            "version": [[0, 4], [2, 9]],
+            "counts": [[{"value": 10, "replica": 2}, 1]]
+        }
+    ]);
+    let ops = vec![edit, undo];
+    assert_eq!(serde_json::to_value(&ops).unwrap(), want);
+    assert_eq!(serde_json::from_value::<Vec<Op>>(want).unwrap(), ops);
+}

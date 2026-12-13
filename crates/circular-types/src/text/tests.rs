@@ -1,0 +1,307 @@
+use proptest::prelude::*;
+
+use super::*;
+
+fn seeded(text: &str, replicas: &[u16]) -> Vec<Doc> {
+    let mut github = Doc::new(GITHUB);
+    let base = github.edit_as(GITHUB, &Version::default(), &[(0..0, text)]);
+    replicas
+        .iter()
+        .map(|r| {
+            let mut doc = Doc::new(*r);
+            doc.apply_all(base.clone());
+            doc
+        })
+        .collect()
+}
+
+#[test]
+fn concurrent_inserts_converge_and_keep_runs_together() {
+    let mut docs = seeded("ac", &[2, 3]);
+    let a = docs[0].edit(&[(1..1, "XX")], 0);
+    let b = docs[1].edit(&[(1..1, "yy")], 0);
+    docs[0].apply_all(b.clone());
+    docs[1].apply_all(a.clone());
+    assert_eq!(docs[0].text(), docs[1].text());
+    let text = docs[0].text().to_string();
+    assert!(text == "aXXyyc" || text == "ayyXXc", "{text}");
+}
+
+#[test]
+fn deletes_and_inserts_inside_a_deleted_range_both_survive() {
+    let mut docs = seeded("hello world", &[2, 3]);
+    let a = docs[0].edit(&[(0..5, "")], 0);
+    let b = docs[1].edit(&[(2..2, "!")], 0);
+    docs[0].apply_all(b);
+    docs[1].apply_all(a);
+    assert_eq!(docs[0].text(), "! world", "the insert's anchor was deleted, not the insert");
+    assert_eq!(docs[1].text(), "! world");
+    let _ = docs[0].edit(&[(0..0, "x")], 0);
+}
+
+#[test]
+fn undo_reverts_only_your_own_edit() {
+    let mut docs = seeded("one", &[2, 3]);
+    let a = docs[0].edit(&[(3..3, " two")], 0);
+    docs[1].apply_all(a);
+    let b = docs[1].edit(&[(7..7, " three")], 0);
+    docs[0].apply_all(b);
+    assert_eq!(docs[0].text(), "one two three");
+    let (undo, changes) = docs[0].undo().unwrap();
+    assert_eq!(docs[0].text(), "one three");
+    let mut shown = "one two three".to_string();
+    for c in &changes {
+        shown.replace_range(c.range.clone(), &c.text);
+    }
+    assert_eq!(shown, "one three", "the change takes the editor to the new text");
+    docs[1].apply(undo);
+    assert_eq!(docs[1].text(), "one three");
+    let (redo, _) = docs[0].redo().unwrap();
+    docs[1].apply(redo);
+    assert_eq!(docs[0].text(), "one two three");
+    assert_eq!(docs[1].text(), "one two three");
+}
+
+#[test]
+fn typing_close_together_undoes_as_one() {
+    let mut doc = seeded("", &[2]).remove(0);
+    doc.edit(&[(0..0, "a")], 0);
+    doc.edit(&[(1..1, "b")], 100);
+    doc.edit(&[(2..2, "c")], 1000);
+    doc.undo();
+    assert_eq!(doc.text(), "ab");
+    doc.undo();
+    assert_eq!(doc.text(), "");
+    assert!(doc.undo().is_none());
+}
+
+#[test]
+fn ops_wait_for_what_they_depend_on_and_duplicates_are_skipped() {
+    let mut docs = seeded("", &[2, 3]);
+    let first = docs[0].edit(&[(0..0, "a")], 0);
+    let second = docs[0].edit(&[(1..1, "b")], 0);
+    assert!(docs[1].apply_all(second.clone()).is_empty());
+    assert!(docs[1].has_deferred());
+    let changes = docs[1].apply_all(first.clone());
+    assert_eq!(docs[1].text(), "ab");
+    assert_eq!(changes, vec![Change { range: 0..0, text: "ab".into() }]);
+    assert!(docs[1].apply_all(first).is_empty());
+    assert!(!docs[1].has_deferred());
+}
+
+#[test]
+fn anchors_hold_across_splits_and_lean_their_way() {
+    let mut docs = seeded("abcd", &[2, 3]);
+    let left = docs[0].anchor(2, Bias::Left);
+    let right = docs[0].anchor(2, Bias::Right);
+    let ops = docs[1].edit(&[(2..2, "XY"), (0..1, "")], 0);
+    docs[0].apply_all(ops);
+    assert_eq!(docs[0].text(), "bXYcd");
+    assert_eq!(docs[0].resolve_anchor(&left), 1, "before the insert");
+    assert_eq!(docs[0].resolve_anchor(&right), 3, "after it");
+    assert_eq!(docs[0].resolve_anchor(&Anchor::START), 0);
+    assert_eq!(docs[0].resolve_anchor(&Anchor::END), 5);
+}
+
+#[test]
+fn an_edit_on_github_joins_a_draft_without_losing_it() {
+    let mut docs = seeded("The plan is short.", &[2]);
+    let synced = docs[0].version().clone();
+    let github_text = docs[0].text_at(&synced);
+    docs[0].edit(&[(12..17, "long")], 0);
+    assert_eq!(docs[0].text(), "The plan is long.");
+    // GitHub's text changed to "The big plan is short." meanwhile.
+    let mut server = docs[0].clone();
+    let ops = server.edit_as(GITHUB, &synced, &[(4..4, "big ")]);
+    let synced = Doc::version_after(&synced, &ops);
+    assert_eq!(server.text(), "The big plan is long.");
+    assert_eq!(server.text_at(&synced), "The big plan is short.");
+    assert_ne!(server.text_at(&synced), github_text);
+    docs[0].apply_all(ops);
+    assert_eq!(docs[0].text(), server.text());
+}
+
+#[test]
+fn text_at_an_old_version_ignores_what_came_after() {
+    let mut doc = seeded("abc", &[2]).remove(0);
+    let v1 = doc.version().clone();
+    doc.edit(&[(1..2, "")], 0);
+    let v2 = doc.version().clone();
+    doc.undo();
+    assert_eq!(doc.text(), "abc");
+    assert_eq!(doc.text_at(&v1), "abc");
+    assert_eq!(doc.text_at(&v2), "ac");
+}
+
+#[test]
+fn diffs_stay_on_character_boundaries() {
+    assert_eq!(Change::between("aé", "aè"), vec![Change { range: 1..3, text: "è".into() }]);
+    assert_eq!(Change::between("abab", "ab"), vec![Change { range: 2..4, text: String::new() }]);
+    assert!(Change::between("same", "same").is_empty());
+}
+
+#[test]
+fn ops_round_trip_as_json() {
+    let mut doc = seeded("x", &[2]).remove(0);
+    let ops = doc.edit(&[(0..1, "yz")], 0);
+    let json = serde_json::to_string(&ops).unwrap();
+    let back: Vec<Op> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, ops);
+}
+
+/// One step of a simulated session.
+#[derive(Clone, Debug)]
+enum Step {
+    Edit { replica: usize, at: f64, len: usize, text: String, wait: u64 },
+    Undo(usize),
+    Redo(usize),
+    /// Delivers a pending op, chosen by position, to a replica.
+    Deliver { replica: usize, pick: f64 },
+    /// Delivers an op the replica already has, again.
+    Duplicate { replica: usize, pick: f64 },
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => (0..5usize, 0.0..1.0f64, 0..4usize, "[a-cé ]{0,3}", 0..600u64)
+            .prop_map(|(replica, at, len, text, wait)| Step::Edit { replica, at, len, text, wait }),
+        1 => (0..5usize).prop_map(Step::Undo),
+        1 => (0..5usize).prop_map(Step::Redo),
+        4 => (0..5usize, 0.0..1.0f64).prop_map(|(replica, pick)| Step::Deliver { replica, pick }),
+        1 => (0..5usize, 0.0..1.0f64).prop_map(|(replica, pick)| Step::Duplicate { replica, pick }),
+    ]
+}
+
+/// The char boundary at fraction `at` of `text`.
+fn boundary(text: &str, at: f64) -> usize {
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    bounds[((bounds.len() - 1) as f64 * at).round() as usize]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+    /// Every replica ends with the same text, whatever order ops arrive in, duplicates and
+    /// undos included, and it equals applying every op in the order they were made.
+    #[test]
+    fn replicas_converge(count in 2..=5usize, base in "[a-c ]{0,6}", steps in prop::collection::vec(step(), 0..40)) {
+        let ids: Vec<u16> = (0..count as u16).map(|i| FIRST_USER + i).collect();
+        let mut docs = seeded(&base, &ids);
+        let mut log: Vec<(usize, Op)> = Vec::new();
+        let mut delivered: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut now = 0u64;
+        for step in steps {
+            let made = match step {
+                Step::Edit { replica, at, len, text, wait } => {
+                    let r = replica % count;
+                    now += wait;
+                    let doc = &mut docs[r];
+                    let start = boundary(doc.text(), at);
+                    let end = doc.text()[start..].char_indices().map(|(i, _)| start + i).chain([doc.text().len()]).nth(len).unwrap_or(doc.text().len());
+                    let ops = doc.edit(&[(start..end, text.as_str())], now);
+                    ops.into_iter().map(|op| (r, op)).collect()
+                }
+                Step::Undo(replica) => {
+                    let r = replica % count;
+                    docs[r].undo().map(|(op, _)| (r, op)).into_iter().collect()
+                }
+                Step::Redo(replica) => {
+                    let r = replica % count;
+                    docs[r].redo().map(|(op, _)| (r, op)).into_iter().collect()
+                }
+                Step::Deliver { replica, pick } => {
+                    let r = replica % count;
+                    let pending: Vec<usize> = (0..log.len()).filter(|i| log[*i].0 != r && !delivered[r].contains(i)).collect();
+                    if let Some(i) = pending.get(((pending.len() as f64 - 1.0) * pick).round().max(0.0) as usize) {
+                        docs[r].apply(log[*i].1.clone());
+                        delivered[r].push(*i);
+                    }
+                    Vec::new()
+                }
+                Step::Duplicate { replica, pick } => {
+                    let r = replica % count;
+                    let had = &delivered[r];
+                    if let Some(i) = had.get(((had.len() as f64 - 1.0) * pick).round().max(0.0) as usize) {
+                        docs[r].apply(log[*i].1.clone());
+                    }
+                    Vec::new()
+                }
+            };
+            log.extend(made);
+        }
+        // Everything else arrives, newest first, to exercise deferral.
+        for (r, doc) in docs.iter_mut().enumerate() {
+            for (i, (from, op)) in log.iter().enumerate().rev() {
+                if *from != r && !delivered[r].contains(&i) {
+                    doc.apply(op.clone());
+                }
+            }
+            prop_assert!(!doc.has_deferred());
+        }
+        let mut reference = seeded(&base, &[99]).remove(0);
+        reference.apply_all(log.iter().map(|(_, op)| op.clone()));
+        for doc in &docs {
+            prop_assert_eq!(doc.text(), reference.text());
+        }
+    }
+
+    /// Ingesting GitHub's new text at the synced version reproduces it there, and keeps every
+    /// draft edit made after.
+    #[test]
+    fn ingest_reproduces_githubs_text(base in "[a-c ]{0,8}", draft in "[a-c ]{0,8}", github in "[a-c ]{0,8}") {
+        let mut doc = seeded(&base, &[2]).remove(0);
+        let synced = doc.version().clone();
+        doc.edit(&[(0..doc.text().len(), draft.as_str())], 0);
+        let hunks = Change::between(&base, &github);
+        let edits: Vec<(Range<usize>, &str)> = hunks.iter().map(|c| (c.range.clone(), c.text.as_str())).collect();
+        let ops = doc.edit_as(GITHUB, &synced, &edits);
+        let synced = Doc::version_after(&synced, &ops);
+        prop_assert_eq!(doc.text_at(&synced), github);
+        if draft.is_empty() || base.is_empty() {
+            return Ok(());
+        }
+        // Text typed in the draft survives the merge: it was inserted concurrently.
+        let draft_insertion = &draft;
+        prop_assert!(doc.text().contains(draft_insertion.as_str()) || draft == base);
+    }
+}
+
+#[test]
+fn merge_keeps_offline_text_across_an_epoch() {
+    assert_eq!(Doc::merge("one two", "one big two", "one two three"), "one big two three");
+    assert_eq!(Doc::merge("a", "a", "b"), "b");
+    assert_eq!(Doc::merge("", "mine", ""), "mine");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    /// A snapshot's epoch reads as the old draft, its synced version as GitHub's text, and a
+    /// later edit on GitHub ingests the same way before and after it.
+    #[test]
+    fn snapshots_keep_the_draft_and_githubs_text(
+        base in "[a-c ]{0,8}",
+        draft in "[a-c ]{0,8}",
+        github in "[a-c ]{0,8}",
+    ) {
+        let mut before = seeded(&base, &[2]).remove(0);
+        let synced_before = before.version().clone();
+        let edits = Change::between(&base, &draft);
+        for c in &edits {
+            before.edit(&[(c.range.clone(), c.text.as_str())], 0);
+        }
+        let (ops, synced_after) = Doc::snapshot(&base, before.text());
+        let mut after = Doc::new(FIRST_USER);
+        after.apply_all(ops);
+        prop_assert_eq!(after.text(), before.text());
+        prop_assert_eq!(after.text_at(&synced_after), base.clone());
+
+        let hunks = Change::between(&base, &github);
+        let hunks: Vec<(Range<usize>, &str)> = hunks.iter().map(|c| (c.range.clone(), c.text.as_str())).collect();
+        let a = before.edit_as(GITHUB, &synced_before, &hunks);
+        let b = after.edit_as(GITHUB, &synced_after, &hunks);
+        prop_assert_eq!(before.text_at(&Doc::version_after(&synced_before, &a)), github.clone());
+        prop_assert_eq!(after.text_at(&Doc::version_after(&synced_after, &b)), github);
+        prop_assert_eq!(after.text(), before.text());
+    }
+}

@@ -915,3 +915,25 @@ measured from screenshots.
 8. **Not yet.** Undo waits for the CRDT (step 2), since the editor keeps no history.
    Comments are not shown in the GUI yet, so they get the editor with plan 11. Remote
    selections belong to presence (step 5).
+
+### Step 2: the CRDT (2026-12-13)
+
+1. **RGA over Zed's fragments.** An insertion goes after a left-leaning anchor, past
+   concurrent insertions there with higher Lamports. Zed resolves full offsets at the op's
+   version instead. Anchors and spans name bytes of an insertion directly, so applying an op
+   never looks at versions, and only `text_at` and `edit_as` do.
+2. **Undo counts are kept per undo op,** so `text_at(v)` also sees the undos `v` had seen.
+   Only an edit's author undoes it, so the highest count wins.
+3. **One replica's ops chain.** Each op's version includes its replica's previous op, which
+   is how in-order delivery is enforced and how a duplicate is recognized. `edit_as` adds
+   the replica's latest op to `at` for that reason: ingest and snapshot ops from replicas 0
+   and 1 are concurrent with the draft but ordered among themselves.
+4. **`Change::between` is one range,** from the common prefix and suffix. A remote op or an
+   undo that touches two places far apart moves a caret between them to the far end. That is
+   rare, and the text is always right.
+5. **`Doc::snapshot` and `Doc::merge`** live with the CRDT. The server uses the first for
+   §6.3. Clients use the second for §3.3's three-way rebase, done on a scratch `Doc` exactly
+   as the plan describes.
+6. **Tests.** Convergence runs at 10,000 cases (2–5 replicas, 40 steps, random delivery,
+   duplicates, undo and redo, against a causal-order reference), and the snapshot property
+   at 2,000. The suite takes about 4 s.
