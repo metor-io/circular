@@ -8,11 +8,11 @@ use gpui::{
     Focusable, IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render, Stateful, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, StateTone, TextField, TextFieldHost, Theme, Toasts, TooltipText,
+    Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Editor, Icon, StateTone, TextField, TextFieldHost, Theme, Toasts, TooltipText,
     primary_modifier, theme,
 };
 
-use crate::views::common::{HEADING, SMALL, TEXT};
+use crate::views::common::{HEADING, PROSE, SMALL, TEXT};
 use crate::layout::ordered_statuses;
 use crate::settings::Settings;
 use crate::views::common::{option_color, priority_icon, status_icon};
@@ -37,7 +37,8 @@ enum Part {
 pub struct CreateModal {
     workspace: Entity<WorkspaceState>,
     title: TextField,
-    body: TextField,
+    /// The description, in the Markdown editor the issue view uses.
+    body: Editor,
     part: Part,
     focus: FocusHandle,
     /// The repo, the properties and the parent. `values.repo` is the repo.
@@ -83,7 +84,7 @@ impl CreateModal {
         Self {
             workspace,
             title: TextField::new("Issue title", cx).font_size(px(HEADING)),
-            body: TextField::new("Add a description…", cx).multiline(),
+            body: Editor::new("Add a description…", cx).with_scale(PROSE),
             part: Part::Title,
             focus,
             values,
@@ -190,7 +191,7 @@ impl CreateModal {
         let create = CreateIssue {
             repo: repo.clone(),
             title: title.clone(),
-            prose: self.body.text.clone(),
+            prose: self.body.field.text.clone(),
             patch,
         };
         Settings::update(cx, |s| s.last_repo = Some(repo));
@@ -216,7 +217,7 @@ impl CreateModal {
         self.creating = false;
         if self.more {
             self.title.clear();
-            self.body.clear();
+            self.body.field.clear();
             self.part = Part::Title;
         } else {
             cx.emit(Closed);
@@ -237,6 +238,8 @@ impl CreateModal {
             "enter" if primary_modifier(&ks.modifiers) => self.create(cx),
             "enter" if self.part == Part::Title => self.part = Part::Body,
             "escape" => cx.emit(Closed),
+            // In a list, Tab indents; elsewhere it moves between the title and description.
+            "tab" if self.part == Part::Body && self.body.handle_key_down(event, cx) => {}
             "tab" => {
                 self.part = match self.part {
                     Part::Title => Part::Body,
@@ -244,13 +247,14 @@ impl CreateModal {
                 };
             }
             _ => {
-                let field = match self.part {
-                    Part::Title => &mut self.title,
-                    Part::Body => &mut self.body,
+                match self.part {
+                    Part::Title => self.title.handle_key_down(event, cx),
+                    Part::Body => self.body.handle_key_down(event, cx),
                 };
-                field.handle_key_down(event, cx);
             }
         }
+        // A draft isn't shared, so its edits aren't needed.
+        self.body.field.take_edits();
         cx.notify();
     }
 
@@ -444,14 +448,13 @@ impl CreateModal {
     /// The title or the description, edited in place: borderless, at the size it will show
     /// at, with a caret only while it has the keys.
     fn text(&self, part: Part, cx: &mut Context<Self>) -> Stateful<Div> {
-        let field = match part {
-            Part::Title => &self.title,
-            Part::Body => &self.body,
-        };
-        let el = if self.part == part {
-            field.input_element(&self.focus, cx.entity().downgrade()).into_any_element()
-        } else {
-            field.static_element().into_any_element()
+        let active = self.part == part;
+        let host = cx.entity().downgrade();
+        let el = match (part, active) {
+            (Part::Title, true) => self.title.input_element(&self.focus, host).into_any_element(),
+            (Part::Title, false) => self.title.static_element().into_any_element(),
+            (Part::Body, true) => self.body.input_element(&self.focus, host).into_any_element(),
+            (Part::Body, false) => self.body.static_element().into_any_element(),
         };
         div()
             .id(match part {
@@ -659,11 +662,12 @@ impl TextFieldHost for CreateModal {
     fn text_field(&mut self) -> Option<&mut TextField> {
         Some(match self.part {
             Part::Title => &mut self.title,
-            Part::Body => &mut self.body,
+            Part::Body => &mut self.body.field,
         })
     }
 
     fn text_field_changed(&mut self, cx: &mut Context<Self>) {
+        self.body.field.take_edits();
         cx.notify();
     }
 }
