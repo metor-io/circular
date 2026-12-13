@@ -239,6 +239,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 11 | Comments, cycles and burndown | 07 |
 | 12 | CLI | 04 |
 | 13 | [Live editing: Markdown live preview, CRDT documents, saving to GitHub](13-live-editing.md) | 05, 07 |
+| 14 | [Documents: Markdown files in repos, edited live](14-documents.md) | 02, 06, 07, 13 |
 
 ## Open questions
 
