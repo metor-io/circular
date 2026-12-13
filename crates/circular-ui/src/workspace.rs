@@ -594,7 +594,8 @@ impl WorkspaceState {
         {
             Toasts::push(StateTone::Failure, why, cx);
         }
-        if self.saves.contains(&issue) && doc.settled() {
+        self.keep_offline(&issue);
+        if self.saves.contains(&issue) && doc_settled(&self.live, &issue) {
             self.saves.retain(|i| *i != issue);
             self.save_doc(&issue, cx);
         }
@@ -613,7 +614,13 @@ impl WorkspaceState {
             *n += 1;
             return;
         }
-        let doc = LiveDoc::new(circular_types::live::Target::IssueBody { issue: issue.clone() }, prose);
+        let target = circular_types::live::Target::IssueBody { issue: issue.clone() };
+        let kept = crate::platform::load(crate::platform::Store::Local, &self.offline_key(issue))
+            .and_then(|json| serde_json::from_str::<(String, String)>(&json).ok());
+        let doc = match kept {
+            Some((base, text)) => LiveDoc::restore(target, &base, &text),
+            None => LiveDoc::new(target, prose),
+        };
         if let Some(outbox) = &self.outbox {
             outbox.send(doc.join());
         }
@@ -654,6 +661,7 @@ impl WorkspaceState {
                 outbox.send(f);
             }
         }
+        self.keep_offline(issue);
         cx.notify();
     }
 
@@ -675,8 +683,35 @@ impl WorkspaceState {
                 outbox.send(f);
             }
         }
+        self.keep_offline(issue);
         cx.notify();
         true
+    }
+
+    /// Where this browser keeps `issue`'s unsent text (plan 13 §9).
+    fn offline_key(&self, issue: &IssueId) -> String {
+        format!("circular.draft.{}.{issue}", self.id)
+    }
+
+    /// Keeps what the server doesn't have of `issue`'s description in the browser's storage, so
+    /// closing the tab while offline loses nothing, and forgets it once the server has it all.
+    fn keep_offline(&self, issue: &IssueId) {
+        let Some((doc, _)) = self.live.get(issue) else {
+            return;
+        };
+        let key = self.offline_key(issue);
+        match doc.unsent() {
+            Some(kept) => {
+                let json = serde_json::to_string(&kept).unwrap_or_default();
+                crate::platform::save(crate::platform::Store::Local, &key, &json);
+            }
+            None => crate::platform::remove(crate::platform::Store::Local, &key),
+        }
+    }
+
+    /// Whether this browser kept text for `issue`'s description that never reached the server.
+    pub fn has_offline_draft(&self, issue: &IssueId) -> bool {
+        crate::platform::load(crate::platform::Store::Local, &self.offline_key(issue)).is_some()
     }
 
     /// When `replica` last typed in `issue`'s description, as this client heard it.
@@ -740,4 +775,9 @@ fn closed_reason(reason: circular_types::live::DocClose) -> Option<&'static str>
         DocClose::Forbidden => Some("You can't edit this description on GitHub"),
         DocClose::Ended | DocClose::Snapshot | DocClose::Diverged => None,
     }
+}
+
+/// Whether `issue`'s description has reached the server whole.
+fn doc_settled(live: &HashMap<IssueId, (LiveDoc, usize)>, issue: &IssueId) -> bool {
+    live.get(issue).is_some_and(|(d, _)| d.settled())
 }

@@ -200,7 +200,7 @@ impl IssueView {
     fn workspace_changed(&mut self, cx: &mut Context<Self>) {
         if !self.joined {
             let w = self.workspace.read(cx);
-            let live = w.replica.doc_of(&self.issue).is_some_and(|d| d.spec.session.is_some());
+            let live = w.replica.doc_of(&self.issue).is_some_and(|d| d.spec.session.is_some()) || w.has_offline_draft(&self.issue);
             let prose = w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose);
             if live && let Some(prose) = prose {
                 self.join(&prose, cx);

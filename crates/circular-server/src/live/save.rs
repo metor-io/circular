@@ -191,6 +191,7 @@ impl Live {
                 })
                 .await?;
                 self.refresh(&doc).await;
+                self.tell_refresh(&doc.id).await;
                 Ok(Saved { doc, unchanged })
             }
             Err(ServerError::Api { code: Code::EditConflict, details, .. }) => {

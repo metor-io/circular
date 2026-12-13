@@ -116,12 +116,7 @@ pub async fn append(conn: &mut PgConnection, doc: &DocId, epoch: u32, ops: &[Op]
         }
     }
     if added > 0 {
-        let note = serde_json::json!({"doc": doc, "epoch": epoch, "seq": seq}).to_string();
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(DOCS_CHANNEL)
-            .bind(note)
-            .execute(&mut *conn)
-            .await?;
+        super::relay::Note::Ops { doc: doc.clone(), epoch, seq }.send(conn).await?;
     }
     Ok((seq, added))
 }

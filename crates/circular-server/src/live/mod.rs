@@ -5,6 +5,7 @@
 //! per-document advisory lock gives, so the log is the truth and every in-memory room can be
 //! rebuilt from it. A room is this instance's view of a session with streams joined here.
 
+mod relay;
 mod save;
 pub mod store;
 
@@ -99,6 +100,8 @@ struct Inner {
     rooms: std::sync::Mutex<HashMap<DocId, Arc<Mutex<Room>>>>,
     /// Whether each user may edit each issue, and when GitHub said so.
     writers: std::sync::Mutex<HashMap<(UserId, circular_types::IssueId), (bool, std::time::Instant)>>,
+    /// The connection holding this instance's advisory lock, once a stream has joined.
+    instance_lock: Mutex<Option<sqlx::PgConnection>>,
 }
 
 /// A session with streams joined on this instance.
@@ -144,6 +147,7 @@ impl Live {
                 config,
                 rooms: Default::default(),
                 writers: Default::default(),
+                instance_lock: Mutex::new(None),
             }),
         }
     }
@@ -281,6 +285,7 @@ impl Live {
         if target.issue().is_none() {
             return Err(ServerError::api(circular_types::codes::Code::Forbidden, "only issue descriptions are live"));
         }
+        self.hold_instance_lock().await?;
         let doc = store::find_or_create(self.pool(), &target).await?;
         let doc = self.ensure_session(doc).await?;
         let room = self.room(&doc).await?;
@@ -446,8 +451,10 @@ impl Live {
             return;
         }
         room.presence.insert(replica, presence.clone());
-        let f = frame(&WatchFrame::DocPresence { doc: doc.clone(), replica, presence });
+        let f = frame(&WatchFrame::DocPresence { doc: doc.clone(), replica, presence: presence.clone() });
         room.broadcast(Some(stream), f).await;
+        drop(room);
+        self.tell_presence(doc, epoch, replica, presence).await;
     }
 
     /// Takes `stream` out of `doc`. The last one out of a draft with unsaved edits snapshots
@@ -459,6 +466,7 @@ impl Live {
         room.presence.remove(&joined.replica);
         let gone = WatchFrame::DocPresence { doc: doc.clone(), replica: joined.replica, presence: Presence::default() };
         room.broadcast(None, frame(&gone)).await;
+        self.tell_presence(doc, room.epoch, joined.replica, Presence::default()).await;
         let empty = room.members.is_empty();
         let instance = self.inner.instance.clone();
         let replica = joined.replica;
@@ -485,6 +493,29 @@ impl Live {
 
     /// Brings this instance's room up to `doc`'s contributors after a save or an ingest, so
     /// the next edit marks the draft dirty again.
+    /// Tells other instances about a participant's presence.
+    async fn tell_presence(&self, doc: &DocId, epoch: u32, replica: u16, presence: Presence) {
+        let note = relay::Note::Presence { doc: doc.clone(), epoch, replica, presence, instance: self.inner.instance.clone() };
+        let sent = match self.pool().acquire().await {
+            Ok(mut conn) => note.send(&mut conn).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, %doc, "couldn't relay presence to other instances");
+        }
+    }
+
+    /// Tells every instance, this one included, to refresh the room's cached contributors.
+    pub(crate) async fn tell_refresh(&self, doc: &DocId) {
+        let sent = match self.pool().acquire().await {
+            Ok(mut conn) => relay::Note::Refresh { doc: doc.clone() }.send(&mut conn).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, %doc, "couldn't tell other instances about a save");
+        }
+    }
+
     pub(crate) async fn refresh(&self, doc: &Object<live::Doc>) {
         if let Some(room) = self.joined_room(&doc.id) {
             room.lock().await.contributors = doc.spec.session.as_ref().map(|s| s.contributors.clone()).unwrap_or_default();
@@ -603,6 +634,7 @@ impl Live {
         })
         .await?;
         let Some((epoch, seq, ops, after)) = ingested else { return Ok(false) };
+        self.tell_refresh(doc).await;
         if let Some(room) = guard.as_mut()
             && room.epoch == epoch
         {
@@ -619,6 +651,7 @@ impl Live {
     /// Starts the workers: ingest of edits made on GitHub, the autosave and ending idle
     /// sessions.
     pub fn spawn(&self, sync: crate::sync::SyncEngine, auth: Arc<crate::auth::Auth>, shutdown: CancellationToken, tracker: &TaskTracker) {
+        self.listen(shutdown.clone(), tracker);
         let live = self.clone();
         tracker.spawn(async move {
             let mut every = tokio::time::interval(Duration::from_millis(live.inner.config.tick_ms));
@@ -637,9 +670,13 @@ impl Live {
 
     /// One pass of the workers.
     pub async fn tick(&self, sync: &crate::sync::SyncEngine, auth: &crate::auth::Auth) -> Result<()> {
+        self.catch_up_all().await;
         let docs = store::with_sessions(&mut *self.pool().acquire().await?).await?;
         let now = chrono::Utc::now();
         for doc in docs {
+            if let Err(e) = self.sweep(&doc.spec, &doc.id).await {
+                tracing::warn!(error = %e, doc = %doc.id, "sweeping participants failed");
+            }
             let Some(session) = doc.spec.session.clone() else { continue };
             if session.saving.as_ref().is_some_and(|s| now - s.since < chrono::Duration::minutes(2)) {
                 continue;

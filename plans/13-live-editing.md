@@ -1014,3 +1014,27 @@ Built together, since the save route needs ingest to answer `doc_changed`.
   - "Open on GitHub" warns while a draft is unsaved.
   - A list row with an unsaved draft gets a 7px square in the queued color, naming the
     contributors on hover.
+
+### Step 6: hardening (2026-12-13)
+
+- **Across instances** (`live::relay`). Every append notifies `circular_docs` with
+  `Note::Ops`. An instance with a room for that document reads the log past its seq and
+  relays the new ops. Notes from the same instance find nothing new.
+  - If the session's epoch moved on, the room closes its streams with `snapshot`, and they
+    rejoin.
+  - Presence travels inline as `Note::Presence`, which the sending instance ignores.
+  - Saves and ingests send `Note::Refresh`, so every room reloads its cached contributors.
+  - The listener catches every room up after connecting and after a reconnect. Each tick
+    does the same, in case a notification was lost.
+- **Stale participants.** An instance takes a session-level advisory lock on its id at its
+  first join, on a connection detached from the pool for its lifetime. Each tick tries the
+  lock of every other instance its sessions name. If the lock is free, that instance has
+  stopped: its participants go, and `left_at` starts the clocks. Plan 13 §8's 45 s silence
+  and 5 s leave debounce aren't built. A socket close leaves at once.
+- **Divergence.** The hashes on `DocAck` came with step 3. On a mismatch the client rejoins
+  from nothing and merges, as for a new epoch.
+- **Offline outbox.** `LiveDoc::unsent` is the text the server has and the text here, until
+  the server has everything. The workspace keeps it in `localStorage` under
+  `circular.draft.{ws}.{issue}`. Opening the issue again joins with `LiveDoc::restore`, which
+  merges it like text typed before a join. It is stored as text, not ops: a new epoch or
+  replica would make old ops meaningless, and the merge is the same either way.

@@ -309,3 +309,89 @@ async fn db_api_live_presence_and_readers(pool: PgPool) -> R {
     a.until(|d, _| d.remote().is_empty()).await;
     Ok(())
 }
+
+/// A stream joined to a [`Live`] directly, as the hub joins one.
+struct Direct {
+    member: circular_server::live::Member,
+    rx: tokio::sync::mpsc::Receiver<circular_server::hub::Out>,
+}
+
+impl Direct {
+    fn new(stream: u64, user: &str) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let member = circular_server::live::Member { stream, tx, user: id(user), writer: true };
+        Self { member, rx }
+    }
+
+    /// The next frame `pick` takes.
+    async fn until<T>(&mut self, mut pick: impl FnMut(WatchFrame) -> Option<T>) -> T {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let Some(circular_server::hub::Out::Text(text)) = self.rx.recv().await else {
+                    panic!("the stream closed");
+                };
+                if let Some(t) = pick(serde_json::from_str(&text).unwrap()) {
+                    return t;
+                }
+            }
+        })
+        .await
+        .expect("timed out")
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_live_instances_relay_and_sweep(pool: PgPool) -> R {
+    let env = Env::new(pool).await;
+    let i1 = env.i1.0.clone();
+    let target = Target::IssueBody { issue: id(&i1) };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let tracker = tokio_util::task::TaskTracker::new();
+    let (one, two) = (Live::new(env.pool.clone(), LiveConfig::default()), Live::new(env.pool.clone(), LiveConfig::default()));
+    two.spawn(env.sync.clone(), env.auth.clone(), stop.clone(), &tracker);
+
+    let mut a = Direct::new(1, &env.alice_id);
+    let mut b = Direct::new(2, &env.alice_id);
+    one.join(&a.member, target.clone(), None).await?;
+    let (doc, epoch, replica) = a
+        .until(|f| match f {
+            WatchFrame::DocState { doc, epoch, replica, .. } => Some((doc, epoch, replica)),
+            _ => None,
+        })
+        .await;
+    two.join(&b.member, target.clone(), None).await?;
+    b.until(|f| matches!(f, WatchFrame::DocState { .. }).then_some(())).await;
+    // Give the listener a moment to be up before the note goes out.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Ops stored through one instance reach a stream on the other.
+    let mut text = circular_types::text::Doc::new(replica);
+    let mut conn = env.pool.acquire().await?;
+    let log = circular_server::live::store::ops(&mut conn, &doc, epoch, -1).await?;
+    drop(conn);
+    text.apply_all(log.into_iter().map(|(_, op)| op));
+    let ops = text.edit(&[(4..4, "!")], 0);
+    one.ops(1, &doc, epoch, ops).await?;
+    let got = b
+        .until(|f| match f {
+            WatchFrame::DocOps { ops, .. } => Some(ops),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got.len(), 1);
+
+    // An instance that stops leaves its participants; the sweep takes them out.
+    let three = Live::new(env.pool.clone(), LiveConfig::default());
+    let c = Direct::new(3, &env.alice_id);
+    three.join(&c.member, target, None).await?;
+    let count = async || doc_of(&env, &i1).await.spec.session.unwrap().participants.len();
+    assert_eq!(count().await, 3);
+    drop(three);
+    env.wait_for(async |e| {
+        two.tick(&e.sync, &e.auth).await.unwrap();
+        doc_of(e, &i1).await.spec.session.unwrap().participants.len() == 2
+    })
+    .await;
+    stop.cancel();
+    Ok(())
+}

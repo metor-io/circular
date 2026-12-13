@@ -60,6 +60,27 @@ impl LiveDoc {
         }
     }
 
+    /// A document opened from `base` with `text` typed over it that never reached the server,
+    /// as a tab kept it while offline. Joining merges it like any text typed before the join.
+    pub fn restore(target: Target, base: &str, text: &str) -> Self {
+        let mut doc = Self::new(target, base);
+        let changes: Vec<(Range<usize>, String)> =
+            Change::between(base, text).into_iter().map(|c| (c.range, c.text)).collect();
+        let edits: Vec<(Range<usize>, &str)> = changes.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+        doc.edit(&edits, 0);
+        doc
+    }
+
+    /// What the server doesn't have yet, as the text it has and the text here: what a client
+    /// keeps in storage so closing it offline loses nothing. `None` once everything has
+    /// arrived.
+    pub fn unsent(&self) -> Option<(&str, &str)> {
+        match self.settled() || (!self.joined && self.base == self.text()) {
+            true => None,
+            false => Some((&self.base, self.text())),
+        }
+    }
+
     /// The text to show.
     pub fn text(&self) -> &str {
         self.text.text()
@@ -382,6 +403,17 @@ mod tests {
         let Some(ClientFrame::DocOps { ops, .. }) = live.outgoing() else { panic!("no ops") };
         assert_eq!(ops.len(), 1);
         assert!(!live.settled());
+    }
+
+    #[test]
+    fn text_kept_offline_is_merged_on_the_next_join() {
+        let live = LiveDoc::new(target(), "draft");
+        assert!(live.unsent().is_none());
+        let mut restored = LiveDoc::restore(target(), "draft", "draft, offline");
+        assert_eq!(restored.unsent(), Some(("draft", "draft, offline")));
+        let (ops, _) = Text::snapshot("draft", "a draft");
+        restored.apply(&state("doc_1", 1, 2, ops));
+        assert_eq!(restored.text(), "a draft, offline");
     }
 
     #[test]
