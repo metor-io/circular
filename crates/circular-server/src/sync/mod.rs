@@ -4,6 +4,8 @@
 //! Sync only reads GitHub. A webhook delivery is a signal (D67): it names things to refetch,
 //! and the refetch, not the payload, decides what is stored.
 
+mod docs;
+pub(crate) use docs::by_path as docs_by_path;
 mod map;
 mod reconcile;
 mod edit;
@@ -237,6 +239,9 @@ struct Inner {
     wake: Notify,
     /// Woken when a write job is queued.
     job_wake: Notify,
+    /// Live documents, which a docs refetch brings up to GitHub. Set once the live workers
+    /// start.
+    live: std::sync::OnceLock<crate::live::Live>,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -273,6 +278,7 @@ impl SyncEngine {
                 config,
                 wake: Notify::new(),
                 job_wake: Notify::new(),
+                live: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -293,6 +299,15 @@ impl SyncEngine {
 
     pub fn pool(&self) -> &PgPool {
         &self.inner.pool
+    }
+
+    /// Hands sync the live documents, whose file drafts a docs refetch refreshes.
+    pub fn attach_live(&self, live: crate::live::Live) {
+        let _ = self.inner.live.set(live);
+    }
+
+    fn live(&self) -> Option<&crate::live::Live> {
+        self.inner.live.get()
     }
 
     /// The GitHub client sync reads with.
@@ -569,6 +584,7 @@ impl SyncEngine {
                     }
                 }
                 Signal::AuthorizationRevoked(user) => targets.push(target(Kind::Revoked, &user)),
+                Signal::Docs(repo) => targets.push(target(Kind::Docs, &repo)),
                 Signal::Milestone(id) => {
                     const SQL: &str = "SELECT id FROM objects WHERE type = 'issue' AND payload->>'milestone' = $1";
                     for issue in sqlx::query_scalar::<_, String>(SQL)

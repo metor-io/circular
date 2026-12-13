@@ -1,9 +1,11 @@
-//! Search (plan 06): the index of issue text and vectors, and hybrid queries over it.
+//! Search (plan 06): the index of issue and document text and vectors, and hybrid queries
+//! over it.
 //!
 //! `Tx` marks issues dirty when an issue or comment changes. The indexer rebuilds their
 //! documents a moment later. Queries rank full text and vectors, fuse them with reciprocal rank
 //! fusion, and apply the query language's filters, the same code the GUI runs (D94).
 
+mod docs;
 mod embed;
 
 use std::collections::{BTreeMap, HashMap};
@@ -13,12 +15,13 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use circular_types::api::{
-    IssueHead, MatchedBy, SearchHit, SearchResults, SnapshotLine, Snippet, SnippetSource,
+    HitTarget, IssueHead, MatchedBy, SearchHit, SearchResults, Section, SnapshotLine, Snippet,
+    SnippetSource,
 };
 use circular_types::codes::Code;
 use circular_types::query::{Context, Map, Query, Resolved};
 use circular_types::{
-    CommentId, IssueId, Label, Milestone, Object, ProjectItem, Repo, User, UserId, Workspace,
+    CommentId, Document, DocumentId, IssueId, Label, Milestone, Object, ProjectItem, Repo, User, UserId, Workspace,
     WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
@@ -108,7 +111,16 @@ impl Search {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(n)
+        let docs = sqlx::query(
+            "INSERT INTO search_dirty_docs (document)
+             SELECT DISTINCT document FROM search_sections WHERE model IS DISTINCT FROM $1
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(e.name())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n + docs)
     }
 
     /// Indexes dirty issues until `cancel` fires.
@@ -119,10 +131,12 @@ impl Search {
             Err(e) => tracing::warn!(error = %e, "checking the index's model failed"),
         }
         loop {
-            match self.index_round(DEBOUNCE_SECS).await {
-                Ok(0) => {}
-                Ok(_) => continue,
-                Err(e) => tracing::warn!(error = %e, "indexing failed"),
+            let issues = self.index_round(DEBOUNCE_SECS).await;
+            let docs = self.index_docs_round(DEBOUNCE_SECS).await;
+            match (issues, docs) {
+                (Ok(0), Ok(0)) => {}
+                (Ok(_), Ok(_)) => continue,
+                (Err(e), _) | (_, Err(e)) => tracing::warn!(error = %e, "indexing failed"),
             }
             tokio::select! {
                 () = cancel.cancelled() => return,
@@ -134,7 +148,7 @@ impl Search {
     /// Indexes every dirty issue now, ignoring the debounce. Tests use it in place of the
     /// indexer.
     pub async fn index_now(&self) -> Result<()> {
-        while self.index_round(0.0).await? > 0 {}
+        while self.index_round(0.0).await? + self.index_docs_round(0.0).await? > 0 {}
         Ok(())
     }
 
@@ -310,6 +324,37 @@ impl Search {
             resolved.matches(id, &issue.spec, &item.spec)
         };
 
+        // Documents the Docs section covers that pass the filters (plan 14 §7.4).
+        let docs_pass = |id: &DocumentId| {
+            tables
+                .documents
+                .get(id)
+                .is_some_and(|d| resolved.matches_document(&d.spec.repo))
+        };
+        let passes_key = |k: &Key| match k {
+            Key::Issue(id) => passes(id),
+            Key::Document(id) => docs_pass(id),
+        };
+
+        if !query.has_text() && resolved.documents_only() {
+            let mut docs: Vec<&Object<Document>> =
+                tables.documents.values().filter(|d| docs_pass(&d.id)).collect();
+            docs.sort_by_key(|d| d.spec.title.to_lowercase());
+            let hits = docs
+                .into_iter()
+                .take(limit)
+                .map(|d| SearchHit {
+                    target: HitTarget::Document {
+                        document: d.id.clone(),
+                        section: Section { headings: Vec::new(), offset: 0 },
+                    },
+                    score: 0.0,
+                    matched: MatchedBy::Filter,
+                    snippet: None,
+                })
+                .collect();
+            return Ok(SearchResults { hits, semantic });
+        }
         if !query.has_text() {
             let mut items: Vec<&Object<ProjectItem>> = tables
                 .items
@@ -322,7 +367,7 @@ impl Search {
                 .into_iter()
                 .take(limit)
                 .map(|i| SearchHit {
-                    issue: i.spec.issue.clone(),
+                    target: HitTarget::Issue { issue: i.spec.issue.clone() },
                     score: 0.0,
                     matched: MatchedBy::Filter,
                     snippet: None,
@@ -331,19 +376,59 @@ impl Search {
             return Ok(SearchResults { hits, semantic });
         }
 
-        let text_ranked = self.text_candidates(ws, &query.text).await?;
-        let meaning_ranked = self.vector_candidates(ws, &query.text).await?;
-        let hits = fuse(&resolved, &text_ranked, &meaning_ranked, &passes, limit);
-        let texty: Vec<String> = hits
+        let vector = self.query_vector(&query.text).await?;
+        let issue_text: Vec<Key> = self.text_candidates(ws, &query.text).await?.into_iter().map(Key::Issue).collect();
+        let issue_meaning: Vec<Key> = match &vector {
+            Some(v) => self.vector_candidates(ws, v).await?.into_iter().map(Key::Issue).collect(),
+            None => Vec::new(),
+        };
+        let doc_text = self.doc_text_candidates(ws, &query.text).await?;
+        let doc_meaning = match &vector {
+            Some(v) => self.doc_vector_candidates(ws, v).await?,
+            None => Vec::new(),
+        };
+        let as_keys = |hits: &[docs::SectionHit]| -> Vec<Key> { hits.iter().map(|h| Key::Document(h.document.clone())).collect() };
+        let lists = [
+            (issue_text, true),
+            (issue_meaning, false),
+            (as_keys(&doc_text), true),
+            (as_keys(&doc_meaning), false),
+        ];
+        // A document's section: its best by text, else by meaning.
+        let mut sections: HashMap<&DocumentId, &docs::SectionHit> = HashMap::new();
+        for h in doc_meaning.iter().chain(&doc_text) {
+            sections.insert(&h.document, h);
+        }
+        let hits = fuse(&resolved, &lists, &passes_key, limit);
+        let texty = |h: &&SearchHit| matches!(h.matched, MatchedBy::Text | MatchedBy::Both);
+        let issues: Vec<String> = hits
             .iter()
-            .filter(|h| matches!(h.matched, MatchedBy::Text | MatchedBy::Both))
-            .map(|h| h.issue.as_str().to_owned())
+            .filter(texty)
+            .filter_map(|h| h.target.issue().map(|i| i.as_str().to_owned()))
             .collect();
-        let mut snippets = self.snippets(&texty, &query.text).await?;
+        let mut snippets = self.snippets(&issues, &query.text).await?;
+        let doc_hits: Vec<&docs::SectionHit> = hits
+            .iter()
+            .filter(texty)
+            .filter_map(|h| match &h.target {
+                HitTarget::Document { document, .. } => sections.get(document).copied(),
+                HitTarget::Issue { .. } => None,
+            })
+            .collect();
+        snippets.extend(self.section_snippets(&doc_hits, &query.text).await?);
         let hits = hits
             .into_iter()
             .map(|mut h| {
-                h.snippet = snippets.remove(h.issue.as_str());
+                if let HitTarget::Document { document, section } = &mut h.target
+                    && let Some(s) = sections.get(document)
+                {
+                    *section = s.section.clone();
+                }
+                let key = match &h.target {
+                    HitTarget::Issue { issue } => issue.as_str(),
+                    HitTarget::Document { document, .. } => document.as_str(),
+                };
+                h.snippet = snippets.remove(key);
                 h
             })
             .collect();
@@ -366,16 +451,20 @@ impl Search {
         Ok(rows.into_iter().map(IssueId::from).collect())
     }
 
-    /// Vector candidates in `ws` above the similarity floor, nearest first. Empty without a
-    /// model.
-    async fn vector_candidates(&self, ws: &WorkspaceId, text: &str) -> Result<Vec<IssueId>> {
+    /// The query's embedding as a vector literal, without a model `None`.
+    async fn query_vector(&self, text: &str) -> Result<Option<String>> {
         let Some(e) = self.embedder.clone() else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let text = text.to_owned();
         let v = tokio::task::spawn_blocking(move || e.embed_query(&text))
             .await
             .map_err(|e| ServerError::Model(e.to_string()))??;
+        Ok(Some(embed::literal(&v)))
+    }
+
+    /// Vector candidates in `ws` near `v` above the similarity floor, nearest first.
+    async fn vector_candidates(&self, ws: &WorkspaceId, v: &str) -> Result<Vec<IssueId>> {
         let rows: Vec<(String, f64)> = sqlx::query_as(
             "SELECT d.issue, -(d.embedding <#> $2::vector)::float8 AS sim FROM search_docs d
               WHERE d.embedding IS NOT NULL AND d.issue IN (
@@ -383,7 +472,7 @@ impl Search {
               ORDER BY d.embedding <#> $2::vector LIMIT $3",
         )
         .bind(ws.as_str())
-        .bind(embed::literal(&v))
+        .bind(v)
         .bind(CANDIDATES)
         .fetch_all(&self.pool)
         .await?;
@@ -464,45 +553,52 @@ fn snippet(source: SnippetSource, marked: &str) -> Snippet {
     }
 }
 
-/// Reciprocal rank fusion of the two lists, after the filters; exact references first.
+/// What a ranked list holds: issues and documents rank against each other (plan 14 §7.4).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Issue(IssueId),
+    Document(DocumentId),
+}
+
+/// Reciprocal rank fusion of the ranked `lists`, each marked whether it ranks by text, after
+/// the filters; exact references first.
 fn fuse(
     resolved: &Resolved,
-    text: &[IssueId],
-    meaning: &[IssueId],
-    passes: &dyn Fn(&IssueId) -> bool,
+    lists: &[(Vec<Key>, bool)],
+    passes: &dyn Fn(&Key) -> bool,
     limit: usize,
 ) -> Vec<SearchHit> {
-    let mut scores: BTreeMap<&IssueId, (f64, bool, bool)> = BTreeMap::new();
+    let mut scores: BTreeMap<&Key, (f64, bool, bool)> = BTreeMap::new();
     let rank = |i: usize| 1.0 / (RRF_K + (i + 1) as f64);
-    for (i, id) in text.iter().filter(|id| passes(id)).enumerate() {
-        let e = scores.entry(id).or_default();
-        e.0 += rank(i);
-        e.1 = true;
+    for (list, by_text) in lists {
+        for (i, key) in list.iter().filter(|k| passes(k)).enumerate() {
+            let e = scores.entry(key).or_default();
+            e.0 += rank(i);
+            match by_text {
+                true => e.1 = true,
+                false => e.2 = true,
+            }
+        }
     }
-    for (i, id) in meaning.iter().filter(|id| passes(id)).enumerate() {
-        let e = scores.entry(id).or_default();
-        e.0 += rank(i);
-        e.2 = true;
-    }
-    let mut hits: Vec<SearchHit> = resolved
-        .refs
+    let refs: Vec<Key> = resolved.refs.iter().cloned().map(Key::Issue).collect();
+    let mut hits: Vec<SearchHit> = refs
         .iter()
-        .filter(|id| passes(id))
-        .map(|id| SearchHit {
-            issue: id.clone(),
+        .filter(|k| passes(k))
+        .map(|key| SearchHit {
+            target: key.target(),
             // Above any fused score, which is at most 2/(k + 1).
             score: 1.0,
             matched: MatchedBy::Reference,
             snippet: None,
         })
         .collect();
-    let mut ranked: Vec<(&IssueId, (f64, bool, bool))> = scores
+    let mut ranked: Vec<(&Key, (f64, bool, bool))> = scores
         .into_iter()
-        .filter(|(id, _)| !resolved.refs.contains(id))
+        .filter(|(key, _)| !refs.contains(key))
         .collect();
     ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
-    hits.extend(ranked.into_iter().map(|(id, (score, t, m))| SearchHit {
-        issue: id.clone(),
+    hits.extend(ranked.into_iter().map(|(key, (score, t, m))| SearchHit {
+        target: key.target(),
         score,
         matched: match (t, m) {
             (true, true) => MatchedBy::Both,
@@ -515,6 +611,19 @@ fn fuse(
     hits
 }
 
+impl Key {
+    /// The hit's target. A document's section is filled in after fusion.
+    fn target(&self) -> HitTarget {
+        match self {
+            Self::Issue(issue) => HitTarget::Issue { issue: issue.clone() },
+            Self::Document(document) => HitTarget::Document {
+                document: document.clone(),
+                section: Section { headings: Vec::new(), offset: 0 },
+            },
+        }
+    }
+}
+
 /// A workspace's objects, as its snapshot holds them, for resolving and matching queries.
 struct Tables {
     workspace: Object<Workspace>,
@@ -524,6 +633,8 @@ struct Tables {
     users: Map<User>,
     labels: Map<Label>,
     milestones: Map<Milestone>,
+    /// The pinned documents of the workspace's docs repos.
+    documents: BTreeMap<DocumentId, Object<Document>>,
 }
 
 impl Tables {
@@ -547,6 +658,7 @@ impl Tables {
         let (read, all) = tokio::join!(read, collect);
         read?;
         let mut workspace = None;
+        let mut documents = BTreeMap::new();
         let mut t = (
             Map::<IssueHead>::new(),
             Map::<ProjectItem>::new(),
@@ -576,6 +688,9 @@ impl Tables {
                 SnapshotLine::Milestone(o) => {
                     t.5.insert(o.id.clone(), o);
                 }
+                SnapshotLine::Document(o) => {
+                    documents.insert(o.id.clone(), o);
+                }
                 _ => {}
             }
         }
@@ -590,6 +705,7 @@ impl Tables {
             users: t.3,
             labels: t.4,
             milestones: t.5,
+            documents,
         })
     }
 

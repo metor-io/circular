@@ -7,7 +7,7 @@ use circular_auth::Operation;
 use circular_types::api::{CreateWorkspace, FindProject, Invite, ProjectCandidate, ProjectField, SetTeams, UpdateWorkspace};
 use circular_types::codes::Code;
 use circular_types::{
-    Chart, FieldSource, Member, Object, ProjectItem, Provenance, Slug, Spec, UserId, View, Workspace,
+    Chart, DocsConfig, FieldSource, Member, Object, ProjectItem, Provenance, Slug, Spec, UserId, View, Workspace,
     WorkspaceId, WriteJob,
 };
 use serde_json::json;
@@ -163,6 +163,13 @@ pub(super) async fn update(
     if let Some(repos) = u.auto_add_repos {
         spec.auto_add_repos = repos;
     }
+    if let Some(mut docs) = u.docs {
+        let turned_on = docs.enabled && !spec.docs.as_ref().is_some_and(|d| d.enabled);
+        if turned_on {
+            pin_docs_folders(&s, &ws, spec.installation_id, &mut docs).await;
+        }
+        spec.docs = Some(docs);
+    }
     let mut tx = Tx::begin(&s.pool).await?;
     let old = tx
         .lock::<Workspace>(&ws, LockMode::NoKeyUpdate, Some(current.version))
@@ -178,6 +185,8 @@ pub(super) async fn update(
         }
     }
     let slug = spec.slug.clone();
+    let docs_changed = spec.docs != old.spec.docs;
+    let old_docs = old.spec.docs.clone();
     let saved = if spec == old.spec {
         old
     } else {
@@ -189,7 +198,46 @@ pub(super) async fn update(
     if remap {
         spawn_sweep(&s, ws);
     }
+    if docs_changed {
+        // Both the old repos and the new: one no longer covered loses its mirror.
+        let repos: std::collections::BTreeSet<&circular_types::RepoId> = [&old_docs, &saved.spec.docs]
+            .into_iter()
+            .flatten()
+            .flat_map(|d| d.repos.keys())
+            .collect();
+        s.sync.enqueue_docs(saved.spec.installation_id, repos, &by(&caller)).await?;
+    }
     Ok(Json(saved))
+}
+
+/// Pins `docs` in each repo of `config` that has that folder and pins nothing yet (gap-fill
+/// 1). With no repos, the workspace's repos are offered first. GitHub failing leaves a repo
+/// unpinned.
+async fn pin_docs_folders(s: &AppState, ws: &WorkspaceId, installation: u64, config: &mut DocsConfig) {
+    if config.repos.is_empty() {
+        let repos: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT i.payload->>'repo' FROM objects i
+              WHERE i.type = 'issue' AND i.id IN (
+                SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)",
+        )
+        .bind(ws.as_str())
+        .fetch_all(&s.pool)
+        .await
+        .unwrap_or_default();
+        for r in repos {
+            config.repos.entry(circular_types::RepoId::from(r)).or_default();
+        }
+    }
+    let github = s.sync.github();
+    for (repo, folders) in config.repos.iter_mut().filter(|(_, f)| f.is_empty()) {
+        let Ok(head) = crate::live::files::RepoHead::read(github, installation, repo).await else {
+            continue;
+        };
+        let listed = github.list_folder(installation, &head.full_name, &head.head, "docs").await;
+        if listed.is_ok_and(|l| !l.is_empty()) {
+            folders.push("docs".to_owned());
+        }
+    }
 }
 
 async fn delete_scoped<T: Spec>(tx: &mut Tx, ws: &WorkspaceId, p: &Provenance) -> Result<()> {

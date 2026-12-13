@@ -100,6 +100,29 @@ pub enum Mutation {
         name: String,
         kind: NewField,
     },
+    /// A branch named `name` at commit `oid`. Creates the review branch of a document
+    /// (plan 14).
+    CreateBranch { repo: String, name: String, oid: String },
+    /// One commit on `branch` of `repo` (`owner/name`), refused unless the branch is still at
+    /// `expected_head`. `additions` are paths and their new contents.
+    Commit {
+        repo: String,
+        branch: String,
+        expected_head: String,
+        headline: String,
+        body: String,
+        additions: Vec<(String, String)>,
+        deletions: Vec<String>,
+    },
+    /// A pull request from `head` into `base`.
+    CreatePullRequest {
+        repo: String,
+        base: String,
+        head: String,
+        title: String,
+        body: String,
+        draft: bool,
+    },
 }
 
 /// Why one mutation in a batch failed.
@@ -114,6 +137,12 @@ impl MutationError {
     /// Whether GitHub refused a Project field write because an issue field backs the field.
     pub fn needs_issue_field(&self) -> bool {
         self.message.contains("updateIssueFieldValue")
+    }
+
+    /// Whether GitHub refused a commit because its branch moved past the expected head.
+    pub fn is_stale_head(&self) -> bool {
+        self.kind.as_deref() == Some("STALE_DATA")
+            || self.message.contains("Expected branch to point to")
     }
 
     /// Whether GitHub refused for lack of permission.
@@ -183,6 +212,17 @@ impl Mutation {
                 "createProjectV2Field",
                 "CreateProjectV2FieldInput",
                 "projectV2Field { ... on ProjectV2FieldCommon { id } }",
+            ),
+            Self::CreateBranch { .. } => ("createRef", "CreateRefInput", "ref { id }"),
+            Self::Commit { .. } => (
+                "createCommitOnBranch",
+                "CreateCommitOnBranchInput",
+                "commit { oid }",
+            ),
+            Self::CreatePullRequest { .. } => (
+                "createPullRequest",
+                "CreatePullRequestInput",
+                "pullRequest { id }",
             ),
         }
     }
@@ -353,6 +393,53 @@ impl Mutation {
                     }
                 }
             }
+            Self::CreateBranch { repo, name, oid } => {
+                put("repositoryId", json!(repo));
+                put("name", json!(format!("refs/heads/{name}")));
+                put("oid", json!(oid));
+            }
+            Self::Commit {
+                repo,
+                branch,
+                expected_head,
+                headline,
+                body,
+                additions,
+                deletions,
+            } => {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD;
+                put(
+                    "branch",
+                    json!({"repositoryNameWithOwner": repo, "branchName": branch}),
+                );
+                put("expectedHeadOid", json!(expected_head));
+                put("message", json!({"headline": headline, "body": body}));
+                let additions: Vec<Value> = additions
+                    .iter()
+                    .map(|(path, contents)| json!({"path": path, "contents": b64.encode(contents)}))
+                    .collect();
+                let deletions: Vec<Value> = deletions.iter().map(|p| json!({"path": p})).collect();
+                put(
+                    "fileChanges",
+                    json!({"additions": additions, "deletions": deletions}),
+                );
+            }
+            Self::CreatePullRequest {
+                repo,
+                base,
+                head,
+                title,
+                body,
+                draft,
+            } => {
+                put("repositoryId", json!(repo));
+                put("baseRefName", json!(base));
+                put("headRefName", json!(head));
+                put("title", json!(title));
+                put("body", json!(body));
+                put("draft", json!(draft));
+            }
         }
         Value::Object(m)
     }
@@ -371,6 +458,9 @@ impl Mutation {
             Self::AddItem { .. } => pick(&["item", "id"]),
             Self::AddComment { .. } => pick(&["commentEdge", "node", "id"]),
             Self::CreateField { .. } => pick(&["projectV2Field", "id"]),
+            Self::CreateBranch { .. } => pick(&["ref", "id"]),
+            Self::Commit { .. } => pick(&["commit", "oid"]),
+            Self::CreatePullRequest { .. } => pick(&["pullRequest", "id"]),
             _ => None,
         }
     }

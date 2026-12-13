@@ -80,6 +80,9 @@ pub enum Signal {
     OrgMember(String),
     /// A user revoked the App's authorization, by user node id: their token and sessions go.
     AuthorizationRevoked(String),
+    /// A repo's documents (plan 14), by repo node id: a push to its default branch or a
+    /// review branch, or a change to a review's pull request, reviews or checks.
+    Docs(String),
 }
 
 /// A parsed delivery.
@@ -176,6 +179,27 @@ impl Delivery {
             }
             "github_app_authorization" if self.action() == Some("revoked") => {
                 vec![id("/sender").map(Signal::AuthorizationRevoked)]
+            }
+            "push" => {
+                let pushed = p.get("ref").and_then(Value::as_str).unwrap_or_default();
+                let default = p
+                    .pointer("/repository/default_branch")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let ours = pushed == format!("refs/heads/{default}")
+                    || pushed
+                        .strip_prefix("refs/heads/")
+                        .is_some_and(|b| b.starts_with(circular_types::document::REVIEW_PREFIX));
+                vec![id("/repository").filter(|_| ours).map(Signal::Docs)]
+            }
+            "pull_request" | "pull_request_review" | "check_suite" => {
+                let head = p
+                    .pointer("/pull_request/head/ref")
+                    .or_else(|| p.pointer("/check_suite/head_branch"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let ours = head.starts_with(circular_types::document::REVIEW_PREFIX);
+                vec![id("/repository").filter(|_| ours).map(Signal::Docs)]
             }
             _ => vec![],
         };

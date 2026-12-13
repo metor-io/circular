@@ -250,10 +250,20 @@ impl Tx {
             .await
     }
 
-    /// Marks the issue behind an issue or comment write for reindexing (plan 06 §3.2), in this
-    /// transaction, so no write can skip the index. The indexer deletes documents of issues
-    /// that are gone.
+    /// Marks the issue behind an issue or comment write, or a document, for reindexing (plan 06
+    /// §3.2, plan 14 §7.2), in this transaction, so no write can skip the index. The indexer
+    /// deletes the index entries of what is gone.
     async fn mark_search(&mut self, ty: ObjectType, id: &str, payload: &Value) -> Result<()> {
+        if ty == ObjectType::Document {
+            sqlx::query(
+                "INSERT INTO search_dirty_docs (document) VALUES ($1)
+                 ON CONFLICT (document) DO UPDATE SET since = now()",
+            )
+            .bind(id)
+            .execute(&mut *self.txn)
+            .await?;
+            return Ok(());
+        }
         let issue = match ty {
             ObjectType::Issue => id,
             ObjectType::Comment => match payload.get("issue").and_then(Value::as_str) {

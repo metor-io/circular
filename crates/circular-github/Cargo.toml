@@ -26,11 +26,11 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 url.workspace = true
 wiremock = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
+base64.workspace = true
 
 [features]
 # FakeGitHub, a wiremock server standing in for GitHub in tests (D72).
-testing = ["dep:wiremock", "dep:base64"]
+testing = ["dep:wiremock"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

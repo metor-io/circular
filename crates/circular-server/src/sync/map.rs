@@ -536,6 +536,7 @@ mod tests {
             auto_add_repos: Vec::new(),
             access: Default::default(),
             issue_fields: Default::default(),
+            docs: None,
         }
     }
 

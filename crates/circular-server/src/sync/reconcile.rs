@@ -299,9 +299,14 @@ impl SyncEngine {
     /// Runs the full sweep for every workspace, then collects garbage.
     pub async fn full_sweep(&self) -> Result<()> {
         let workspaces = store::workspaces(&mut *self.pool().acquire().await?).await?;
+        let p = Provenance::new(FieldSource::Reconcile);
         for ws in &workspaces {
             self.sweep_workspace(&ws.id).await?;
+            if let Some(docs) = ws.spec.docs.as_ref().filter(|d| d.enabled) {
+                self.enqueue_docs(ws.spec.installation_id, docs.repos.keys(), &p).await?;
+            }
         }
+        self.enqueue_orphan_docs(&workspaces).await?;
         self.collect_garbage().await
     }
 
@@ -387,7 +392,12 @@ impl SyncEngine {
             .collect();
         for w in all::<Workspace>(&mut conn).await? {
             repos.extend(w.spec.auto_add_repos.iter().map(|r| r.as_str().to_owned()));
+            if let Some(docs) = &w.spec.docs {
+                repos.extend(docs.repos.keys().map(|r| r.as_str().to_owned()));
+            }
         }
+        let documents = all::<circular_types::Document>(&mut conn).await?;
+        repos.extend(documents.iter().map(|d| d.spec.repo.as_str().to_owned()));
         repos.extend(
             all::<Label>(&mut conn)
                 .await?
@@ -430,6 +440,7 @@ impl SyncEngine {
                 .into_iter()
                 .map(|m| m.spec.user.as_str().to_owned()),
         );
+        users.extend(documents.iter().filter_map(|d| d.spec.updated_by.as_ref().map(|u| u.as_str().to_owned())));
         let stale_users: Vec<_> = all::<User>(&mut conn)
             .await?
             .into_iter()

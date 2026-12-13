@@ -19,11 +19,19 @@ pub(super) async fn save(
     Body(req): Body<SaveRequest>,
 ) -> Result<Json<Object<Doc>>> {
     caller.check(&s, Operation::Write, &ws)?;
-    // The draft must be of an issue this workspace holds.
+    // The draft must be of an issue this workspace holds, or a file in one of its docs repos.
     let found = {
         let mut conn = s.pool.acquire().await?;
         let doc = store::find::<Doc>(&mut conn, &doc).await?;
+        let file = doc.as_ref().and_then(|d| d.spec.target.file());
+        let covers = match file {
+            Some((repo, _)) => store::find::<circular_types::Workspace>(&mut conn, &ws)
+                .await?
+                .is_some_and(|w| w.spec.docs.as_ref().is_some_and(|d| d.covers(repo))),
+            None => false,
+        };
         match doc.as_ref().and_then(|d| d.spec.target.issue()) {
+            None if covers => true,
             Some(issue) => sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM objects WHERE type = 'project_item' AND workspace = $1 \
                  AND payload->>'issue' = $2)",

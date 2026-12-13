@@ -25,7 +25,7 @@ async fn search(env: &Env, q: &str) -> SearchResults {
 }
 
 fn ids(r: &SearchResults) -> Vec<&str> {
-    r.hits.iter().map(|h| h.issue.as_str()).collect()
+    r.hits.iter().filter_map(|h| Some(h.target.issue()?.as_str())).collect()
 }
 
 #[sqlx::test(migrations = false)]
@@ -265,7 +265,7 @@ async fn db_api_search_bge(pool: PgPool) -> R {
             None,
         )
         .await?;
-    assert_eq!(r.hits[0].issue.as_str(), crash);
+    assert_eq!(r.hits[0].target.issue().unwrap().as_str(), crash);
     assert_eq!(r.hits[0].matched, MatchedBy::Meaning);
     Ok(())
 }

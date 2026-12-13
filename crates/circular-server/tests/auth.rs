@@ -78,6 +78,7 @@ impl Env {
             auto_add_repos: Vec::new(),
             access: Access::default(),
             issue_fields: Default::default(),
+            docs: None,
         };
         let mut tx = Tx::begin(&pool).await.unwrap();
         tx.insert(ws.clone(), &spec, &Provenance::new(FieldSource::Circular))

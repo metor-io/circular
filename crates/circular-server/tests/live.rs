@@ -352,14 +352,14 @@ async fn db_api_live_instances_relay_and_sweep(pool: PgPool) -> R {
 
     let mut a = Direct::new(1, &env.alice_id);
     let mut b = Direct::new(2, &env.alice_id);
-    one.join(&a.member, target.clone(), None).await?;
+    one.join(&a.member, target.clone(), None, env.sync.github()).await?;
     let (doc, epoch, replica) = a
         .until(|f| match f {
             WatchFrame::DocState { doc, epoch, replica, .. } => Some((doc, epoch, replica)),
             _ => None,
         })
         .await;
-    two.join(&b.member, target.clone(), None).await?;
+    two.join(&b.member, target.clone(), None, env.sync.github()).await?;
     b.until(|f| matches!(f, WatchFrame::DocState { .. }).then_some(())).await;
     // Give the listener a moment to be up before the note goes out.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -383,7 +383,7 @@ async fn db_api_live_instances_relay_and_sweep(pool: PgPool) -> R {
     // An instance that stops leaves its participants; the sweep takes them out.
     let three = Live::new(env.pool.clone(), LiveConfig::default());
     let c = Direct::new(3, &env.alice_id);
-    three.join(&c.member, target, None).await?;
+    three.join(&c.member, target, None, env.sync.github()).await?;
     let count = async || doc_of(&env, &i1).await.spec.session.unwrap().participants.len();
     assert_eq!(count().await, 3);
     drop(three);

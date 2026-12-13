@@ -39,21 +39,26 @@ impl Live {
         by: &UserId,
     ) -> Result<Saved> {
         let token = auth.user_token(by).await?;
-        self.write(sync, ws, doc, Some((epoch, through)), by, Writer::User(&token), false).await
+        self.write(sync, Some(ws), doc, Some((epoch, through)), by, Writer::User(&token), false).await
     }
 
     /// Saves a draft nobody is in under its latest contributor's token, falling back to earlier
     /// ones, and records it as an autosave. A change on GitHub is merged and saved too.
     pub(super) async fn autosave(&self, sync: &SyncEngine, auth: &Auth, doc: &Object<live::Doc>) -> Result<()> {
         let Some(session) = &doc.spec.session else { return Ok(()) };
-        let Some(issue) = doc.spec.target.issue() else { return Ok(()) };
-        let ws: Option<String> = sqlx::query_scalar(
-            "SELECT workspace FROM objects WHERE type = 'project_item' AND payload->>'issue' = $1 LIMIT 1",
-        )
-        .bind(issue.as_str())
-        .fetch_optional(self.pool())
-        .await?;
-        let Some(ws) = ws.map(WorkspaceId::from) else { return Ok(()) };
+        let ws = match doc.spec.target.issue() {
+            Some(issue) => {
+                let ws: Option<String> = sqlx::query_scalar(
+                    "SELECT workspace FROM objects WHERE type = 'project_item' AND payload->>'issue' = $1 LIMIT 1",
+                )
+                .bind(issue.as_str())
+                .fetch_optional(self.pool())
+                .await?;
+                let Some(ws) = ws.map(WorkspaceId::from) else { return Ok(()) };
+                Some(ws)
+            }
+            None => None,
+        };
         let mut last = None;
         for user in session.contributors.iter().rev() {
             let token = match auth.user_token(user).await {
@@ -64,7 +69,7 @@ impl Live {
                 }
             };
             for _ in 0..3 {
-                match self.write(sync, &ws, &doc.id, None, user, Writer::User(&token), true).await {
+                match self.write(sync, ws.as_ref(), &doc.id, None, user, Writer::User(&token), true).await {
                     Err(ServerError::Api { code: Code::DocChanged, .. }) => continue,
                     Err(e) if matches!(e.code(), Code::GithubHttp | Code::Forbidden | Code::UserTokenMissing) => {
                         last = Some(e);
@@ -88,12 +93,13 @@ impl Live {
         Ok(())
     }
 
-    /// One save: take the lease, write through sync's edit path, record the result.
+    /// One save: take the lease, write through sync's edit path for an issue or as a commit
+    /// for a file, and record the result. `ws` is the issue's workspace.
     #[allow(clippy::too_many_arguments)]
     async fn write(
         &self,
         sync: &SyncEngine,
-        ws: &WorkspaceId,
+        ws: Option<&WorkspaceId>,
         doc: &DocId,
         at: Option<(u32, i64)>,
         by: &UserId,
@@ -109,12 +115,6 @@ impl Live {
         if at.is_some_and(|(epoch, _)| epoch != session.epoch) {
             return Err(not_live());
         }
-        let issue = current
-            .spec
-            .target
-            .issue()
-            .cloned()
-            .ok_or_else(|| ServerError::api(Code::Forbidden, "only issue descriptions are live"))?;
         // The text to save, and the text GitHub was known to hold.
         let ops = store::ops(&mut *self.pool().acquire().await?, doc, session.epoch, -1).await?;
         let last_seq = ops.last().map_or(-1, |(s, _)| *s);
@@ -144,9 +144,10 @@ impl Live {
         })
         .await?;
 
-        let written = match text == github {
-            true => Ok(true),
-            false => {
+        let issue_version = GithubVersion::IssueBody { prose_sha256: sha.clone() };
+        let written = match (text == github, current.spec.target.issue()) {
+            (true, _) => Ok((true, session.synced.clone())),
+            (false, Some(issue)) => {
                 let patch = IssuePatch {
                     body: Some(BodyEdit {
                         base: github.clone(),
@@ -154,11 +155,16 @@ impl Live {
                     }),
                     ..Default::default()
                 };
-                sync.edit(ws, &issue, &patch, writer, by).await.map(|_| false)
+                let ws = ws.ok_or_else(|| ServerError::api(Code::Forbidden, "no workspace has the issue"))?;
+                sync.edit(ws, issue, &patch, writer, by).await.map(|_| (false, issue_version.clone()))
             }
+            (false, None) => self
+                .write_file(sync.github(), &current, &session, &text, by, writer)
+                .await
+                .map(|v| (false, v)),
         };
         match written {
-            Ok(unchanged) => {
+            Ok((unchanged, saved)) => {
                 let contributors = session.contributors.clone();
                 let version = upto.version().clone();
                 let (who, epoch) = (by.clone(), session.epoch);
@@ -166,7 +172,7 @@ impl Live {
                     let s = spec.session.as_mut().ok_or_else(not_live)?;
                     s.saving = None;
                     s.error = None;
-                    s.synced = GithubVersion::IssueBody { prose_sha256: sha.clone() };
+                    s.synced = saved.clone();
                     s.synced_at = version.clone();
                     if through >= last_seq {
                         s.dirty_since = None;
@@ -182,7 +188,7 @@ impl Live {
                                 contributors: contributors.clone(),
                                 autosave,
                                 at: now,
-                                version: GithubVersion::IssueBody { prose_sha256: sha.clone() },
+                                version: saved.clone(),
                             },
                         );
                         spec.saves.truncate(MAX_SAVES);
@@ -197,8 +203,12 @@ impl Live {
             Err(ServerError::Api { code: Code::EditConflict, details, .. }) => {
                 self.release(doc, None).await?;
                 let fresh = details.get("prose").and_then(|p| p.as_str()).unwrap_or_default().to_owned();
-                self.observed(doc, &fresh).await?;
+                self.observed(doc, &fresh, GithubVersion::IssueBody { prose_sha256: store::sha256(&fresh) }).await?;
                 Err(ServerError::api(Code::DocChanged, "the description changed on GitHub and was merged into the draft; check it and save again"))
+            }
+            Err(e @ ServerError::Api { code: Code::DocChanged, .. }) => {
+                self.release(doc, None).await?;
+                Err(e)
             }
             Err(e) => {
                 self.release(doc, Some(e.to_api())).await?;

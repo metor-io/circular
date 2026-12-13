@@ -52,6 +52,9 @@ pub struct Workspace {
     /// the issue (`setIssueFieldValue`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub issue_fields: BTreeMap<FieldId, IssueFieldRef>,
+    /// Its documents (plan 14): off until turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<crate::document::DocsConfig>,
 }
 spec!(Workspace, Workspace, WorkspaceId, unscoped);
 

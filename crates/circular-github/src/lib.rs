@@ -4,6 +4,7 @@
 mod auth;
 mod client;
 mod error;
+pub mod files;
 pub mod mutation;
 mod oauth;
 pub mod queries;

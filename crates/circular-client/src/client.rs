@@ -441,6 +441,55 @@ impl Client {
         Self::json(req).await
     }
 
+    /// One folder of a docs repo, at its default branch with open reviews' new files
+    /// (plan 14 §2.4).
+    pub async fn repo_tree(&self, ws: &WorkspaceId, repo: &RepoId, path: &str) -> Result<Vec<circular_types::api::TreeEntry>> {
+        let req = self
+            .request(Method::GET, &format!("api/v1/workspaces/{ws}/repos/{repo}/tree"))?
+            .query(&[("path", path)]);
+        Self::json(req).await
+    }
+
+    /// A file's text at its document's branch.
+    pub async fn read_file(&self, ws: &WorkspaceId, repo: &RepoId, path: &str) -> Result<circular_types::api::FileRead> {
+        let req = self
+            .request(Method::GET, &format!("api/v1/workspaces/{ws}/repos/{repo}/files"))?
+            .query(&[("path", path)]);
+        Self::json(req).await
+    }
+
+    /// Creates a document on a new review branch (D140).
+    pub async fn create_document(
+        &self,
+        ws: &WorkspaceId,
+        req: &circular_types::api::CreateDocument,
+    ) -> Result<circular_types::api::DocumentChanged> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/docs"), req).await
+    }
+
+    /// Moves or renames a document on its review branch.
+    pub async fn move_document(
+        &self,
+        ws: &WorkspaceId,
+        req: &circular_types::api::MoveDocument,
+    ) -> Result<circular_types::api::DocumentChanged> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/docs/move"), req).await
+    }
+
+    /// Deletes a document on its review branch.
+    pub async fn delete_document(
+        &self,
+        ws: &WorkspaceId,
+        req: &circular_types::api::DeleteDocument,
+    ) -> Result<circular_types::api::DocumentChanged> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/docs/delete"), req).await
+    }
+
+    /// The documents whose text mentions `issue` (plan 14 §6.3).
+    pub async fn mentions(&self, ws: &WorkspaceId, issue: &IssueId) -> Result<Vec<circular_types::DocumentId>> {
+        self.get(&format!("api/v1/workspaces/{ws}/issues/{issue}/mentions")).await
+    }
+
     /// Repos the workspace's installation reaches, for pickers (plan 07 §3.1).
     pub async fn lookup_repos(&self, ws: &WorkspaceId, q: &str) -> Result<Vec<FoundRepo>> {
         self.lookup(&format!("api/v1/workspaces/{ws}/lookup/repos"), q).await

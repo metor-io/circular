@@ -200,7 +200,7 @@ fn search_results() {
         SearchResults {
             hits: vec![
                 SearchHit {
-                    issue: node("I_1"),
+                    target: HitTarget::Issue { issue: node("I_1") },
                     score: 0.5,
                     matched: MatchedBy::Both,
                     snippet: Some(Snippet {
@@ -210,21 +210,39 @@ fn search_results() {
                     }),
                 },
                 SearchHit {
-                    issue: node("I_2"),
+                    target: HitTarget::Issue { issue: node("I_2") },
                     score: 1.0,
                     matched: MatchedBy::Reference,
                     snippet: None,
+                },
+                SearchHit {
+                    target: HitTarget::Document {
+                        document: node("docf_1"),
+                        section: Section { headings: vec!["Sync".into(), "Retries".into()], offset: 120 },
+                    },
+                    score: 0.25,
+                    matched: MatchedBy::Text,
+                    snippet: Some(Snippet {
+                        source: SnippetSource::Section,
+                        text: "retry with backoff".into(),
+                        highlights: vec![[0, 5]],
+                    }),
                 },
             ],
             semantic: true,
         },
         json!({
             "hits": [
-                {"issue": "I_1", "score": 0.5, "matched": "both", "snippet": {
+                {"kind": "issue", "issue": "I_1", "score": 0.5, "matched": "both", "snippet": {
                     "source": {"in": "comment", "id": "IC_1"},
                     "text": "the crash again",
                     "highlights": [[4, 9]]}},
-                {"issue": "I_2", "score": 1.0, "matched": "reference"}
+                {"kind": "issue", "issue": "I_2", "score": 1.0, "matched": "reference"},
+                {"kind": "document", "document": "docf_1",
+                 "section": {"headings": ["Sync", "Retries"], "offset": 120},
+                 "score": 0.25, "matched": "text", "snippet": {
+                    "source": {"in": "section"}, "text": "retry with backoff",
+                    "highlights": [[0, 5]]}}
             ],
             "semantic": true
         }),

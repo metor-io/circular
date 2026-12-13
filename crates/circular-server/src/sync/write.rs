@@ -54,6 +54,7 @@ impl SyncEngine {
             }
             Kind::Team => self.refetch_team(t.installation, id, p).await,
             Kind::Revoked => self.revoke(id, p).await,
+            Kind::Docs => self.refetch_docs(t.installation, id, p).await,
         }
     }
 

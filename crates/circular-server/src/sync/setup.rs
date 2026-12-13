@@ -174,6 +174,7 @@ impl FoundProject {
             auto_add_repos: Vec::new(),
             access: Default::default(),
             issue_fields: Default::default(),
+            docs: None,
         };
         let mut ws = map::definition(&self.project, &stored);
         if ws.default_done.is_none() {

@@ -29,12 +29,37 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
        SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
      ORDER BY o.id";
 
-/// Live documents of the workspace's issues (plan 13 §6.1).
+/// The repos whose documents the workspace's Docs section covers (plan 14).
+macro_rules! doc_repos {
+    () => {
+        "SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+          WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean"
+    };
+}
+
+/// Live documents of the workspace's issues (plan 13 §6.1) and of files in its docs repos.
 const DOCS: &str = select_objects!(
-    "WHERE type = 'doc' AND payload->'target'->>'issue' IN (
+    "WHERE type = 'doc' AND (payload->'target'->>'issue' IN (
        SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
+       OR payload->'target'->>'repo' IN (
+         SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+         WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean))
      ORDER BY id"
 );
+
+/// The pinned documents of the workspace's docs repos (D136).
+const DOCUMENTS: &str = select_objects!(
+    "WHERE type = 'document' AND payload->>'repo' IN (
+       SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+       WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean)
+     ORDER BY id"
+);
+
+/// The repos the workspace's Docs section covers.
+pub async fn doc_repos(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<HashSet<String>> {
+    let repos: Vec<String> = sqlx::query_scalar(doc_repos!()).bind(ws.as_str()).fetch_all(conn).await?;
+    Ok(repos.into_iter().collect())
+}
 
 /// The shared objects the replica references, of the kind `$2`.
 const SHARED: &str = "WITH issues AS (
@@ -47,7 +72,13 @@ const SHARED: &str = "WITH issues AS (
        UNION SELECT jsonb_array_elements_text(payload->'assignees') FROM issues
        UNION SELECT jsonb_array_elements_text(payload->'labels') FROM issues
        UNION SELECT payload->>'milestone' FROM issues
-       UNION SELECT payload->>'user' FROM objects WHERE type = 'member' AND workspace = $1)
+       UNION SELECT payload->>'user' FROM objects WHERE type = 'member' AND workspace = $1
+       UNION SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+         WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean
+       UNION SELECT d.payload->>'updated_by' FROM objects d
+         WHERE d.type = 'document' AND d.payload->>'repo' IN (
+           SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+           WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean))
      SELECT id, type::text AS type, workspace, version, payload, created_at, updated_at
      FROM objects WHERE type = $2::object_type AND id IN (SELECT id FROM refs WHERE id IS NOT NULL)
      ORDER BY id";
@@ -115,6 +146,8 @@ pub async fn read(
     emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
     let docs = typed::<circular_types::live::Doc>(rows(conn, DOCS, ws, None).await?)?;
     emit(docs.into_iter().map(SnapshotLine::Doc).collect()).await?;
+    let documents = typed::<circular_types::Document>(rows(conn, DOCUMENTS, ws, None).await?)?;
+    emit(documents.into_iter().map(SnapshotLine::Document).collect()).await?;
     for ty in SHARED_KINDS {
         let r = rows(conn, SHARED, ws, Some(ty)).await?;
         let lines = match ty {
@@ -172,6 +205,7 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         ObjectType::WriteJob => SnapshotLine::WriteJob(Object::try_from(row)?),
         ObjectType::Chart => SnapshotLine::Chart(Object::try_from(row)?),
         ObjectType::Doc => SnapshotLine::Doc(Object::try_from(row)?),
+        ObjectType::Document => SnapshotLine::Document(Object::try_from(row)?),
         _ => return Ok(None),
     }))
 }

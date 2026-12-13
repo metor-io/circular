@@ -15,6 +15,9 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::webhook::WebhookSecret;
+
+mod git;
+pub use git::FakePull;
 use crate::{AppCredentials, Credentials, GitHub, Secret};
 
 /// The test App's id.
@@ -61,6 +64,8 @@ struct State {
     writes: Vec<(String, String)>,
     /// Whether GitHub answers 401 to [`SERVER_TOKEN`], as if it were revoked.
     server_token_rejected: bool,
+    /// Repository contents (plan 14).
+    git: git::Git,
 }
 
 struct Team {
@@ -161,6 +166,11 @@ impl FakeGitHub {
                 r"^/(user|users/[^/]+|orgs/[^/]+/installation|orgs/[^/]+/repos|installation/repositories|orgs/[^/]+/teams/[^/]+/memberships/[^/]+)$",
             ))
             .respond_with(Rest(state.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/repos/[^/]+/[^/]+/(git/ref/heads/.+|git/trees/[^/]+|contents(/.*)?)$"))
+            .respond_with(git::GitRest(state.clone()))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1163,6 +1173,20 @@ impl Respond for GraphQl {
             });
             return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
         }
+        if op == "ViewerPermission" {
+            // As the user: those `deny_writes` names may only read.
+            let s = self.0.lock().expect("fake lock");
+            let id = body["variables"]["id"].as_str().unwrap_or_default();
+            let node = s.repos.contains_key(id).then(|| {
+                let user = s.oauth.access.get(token);
+                let write = !user.is_some_and(|u| s.denied.contains(u));
+                json!({"__typename": "Repository", "viewerPermission": if write { "WRITE" } else { "READ" }})
+            });
+            return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
+        }
+        if let Some(data) = self.0.lock().expect("fake lock").answer_git(op, &body["variables"]) {
+            return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
+        }
         if op == "Batch" {
             let mut s = self.0.lock().expect("fake lock");
             let actor = match s.oauth.access.get(token) {
@@ -1404,6 +1428,9 @@ impl State {
                 "FORBIDDEN",
                 format!("{actor} does not have permission to {field}"),
             ));
+        }
+        if let Some(done) = self.mutate_git(field, input, actor) {
+            return done;
         }
         let s = |k: &str| input[k].as_str().unwrap_or_default().to_owned();
         let missing = |what: &str, id: &str| ("NOT_FOUND", format!("no {what} {id}"));

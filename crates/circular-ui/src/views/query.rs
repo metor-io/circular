@@ -169,9 +169,9 @@ impl QueryBar {
                         bar.snippets = found
                             .hits
                             .iter()
-                            .filter_map(|h| Some((h.issue.clone(), h.snippet.as_ref()?.text.clone())))
+                            .filter_map(|h| Some((h.target.issue()?.clone(), h.snippet.as_ref()?.text.clone())))
                             .collect();
-                        bar.results = Some(found.hits.into_iter().map(|h| h.issue).collect());
+                        bar.results = Some(found.hits.into_iter().filter_map(|h| h.target.issue().cloned()).collect());
                     }
                     Err(e) => {
                         metor_gpui::Toasts::push(StateTone::Failure, format!("Search failed: {e}"), cx);

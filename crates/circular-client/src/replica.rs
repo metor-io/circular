@@ -43,6 +43,8 @@ pub struct Replica {
     pub jobs: Table<WriteJob>,
     /// Charts (plan 10 §3).
     pub charts: Table<Chart>,
+    /// The pinned documents of the workspace's docs repos (plan 14).
+    pub documents: Table<circular_types::Document>,
     /// Live documents of the workspace's issues (plan 13).
     pub docs: Table<circular_types::live::Doc>,
     index: Index,
@@ -333,6 +335,7 @@ impl Replica {
             SnapshotLine::WriteJob(o) => self.deleted.upsert(&mut self.jobs, o).1,
             SnapshotLine::Chart(o) => self.deleted.upsert(&mut self.charts, o).1,
             SnapshotLine::Doc(o) => self.deleted.upsert(&mut self.docs, o).1,
+            SnapshotLine::Document(o) => self.deleted.upsert(&mut self.documents, o).1,
         }
     }
 
@@ -386,6 +389,7 @@ impl Replica {
             AnyEvent::WriteJob(e) => self.deleted.apply(&mut self.jobs, e).1,
             AnyEvent::Chart(e) => self.deleted.apply(&mut self.charts, e).1,
             AnyEvent::Doc(e) => self.deleted.apply(&mut self.docs, e).1,
+            AnyEvent::Document(e) => self.deleted.apply(&mut self.documents, e).1,
         }
     }
 

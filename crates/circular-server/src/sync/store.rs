@@ -135,6 +135,8 @@ pub enum Kind {
     Team,
     /// A user who revoked the App, keyed by the user: their token and sessions go.
     Revoked,
+    /// A repo's documents and reviews, keyed by the repo (plan 14 §3).
+    Docs,
 }
 
 impl Kind {
@@ -150,6 +152,7 @@ impl Kind {
             Self::Ref => "ref",
             Self::Team => "team",
             Self::Revoked => "revoked",
+            Self::Docs => "docs",
         }
     }
 
@@ -165,6 +168,7 @@ impl Kind {
             "ref" => Self::Ref,
             "team" => Self::Team,
             "revoked" => Self::Revoked,
+            "docs" => Self::Docs,
             _ => return None,
         })
     }

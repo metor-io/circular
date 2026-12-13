@@ -4,6 +4,7 @@ mod charts;
 mod docs;
 mod error;
 mod extract;
+mod files;
 mod lookup;
 mod me;
 mod setup;
@@ -201,6 +202,12 @@ pub fn router(state: AppState) -> Router {
         .route("/workspaces/{ws}/lookup/issues", get(lookup::issues))
         .route("/workspaces/{ws}/watch", get(watch::watch))
         .route("/workspaces/{ws}/docs/{doc}/save", post(docs::save))
+        .route("/workspaces/{ws}/docs", post(files::create))
+        .route("/workspaces/{ws}/docs/move", post(files::relocate))
+        .route("/workspaces/{ws}/docs/delete", post(files::delete))
+        .route("/workspaces/{ws}/repos/{repo}/tree", get(files::tree))
+        .route("/workspaces/{ws}/repos/{repo}/files", get(files::read))
+        .route("/workspaces/{ws}/issues/{id}/mentions", get(files::mentions))
         .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
         .route(
             "/workspaces/{ws}/issues/{id}",

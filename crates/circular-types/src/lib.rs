@@ -17,6 +17,7 @@ pub mod event;
 pub mod github;
 pub mod history;
 pub mod ids;
+pub mod document;
 pub mod issue;
 pub mod live;
 pub mod meta;
@@ -33,11 +34,12 @@ pub mod write;
 
 pub use auth::{ClientKind, Sealed, Session, UserToken};
 pub use codes::{Code, Coded};
+pub use document::{Document, DocsConfig};
 pub use event::Event;
 pub use github::{Comment, Label, Milestone, Repo, User};
 pub use history::{FieldChange, FieldEvent, FieldSource, Provenance};
 pub use ids::{
-    BadLocalId, ChartId, CommentId, DocId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
+    BadLocalId, ChartId, CommentId, DocId, DocumentId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
     MilestoneId, OptionId, ProjectId, ProjectItemId, RepoId, SessionId, TeamId, UserId,
     UserTokenId, ViewId, WorkspaceId, WriteJobId,
 };

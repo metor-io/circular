@@ -74,6 +74,7 @@ pub(super) async fn start(
     let (tx, out) = mpsc::channel(64);
     let (control, ctl) = mpsc::channel(16);
     let issues = items.values().cloned().collect();
+    let doc_repos = replica::doc_repos(&mut *inner.pool.acquire().await?, &ws).await?;
     let w = Watcher {
         live,
         access,
@@ -85,6 +86,7 @@ pub(super) async fn start(
         tx,
         items,
         issues,
+        doc_repos,
         known,
         sent: HashSet::new(),
         open: HashSet::new(),
@@ -146,6 +148,8 @@ struct Watcher {
     items: HashMap<String, String>,
     /// The issues those items hold.
     issues: HashSet<String>,
+    /// The repos the Docs section covers, whose documents and file drafts are routed.
+    doc_repos: HashSet<String>,
     /// Shared objects the client holds: updates to these are routed (plan 04 §5.3).
     known: HashSet<String>,
     /// Objects sent as fill-ins on this stream. Starts empty, so each referenced object is sent
@@ -325,20 +329,26 @@ impl Watcher {
                 self.open_comments.retain(|_, i| i != id);
             }
             ClientFrame::DocJoin { target, since } => {
-                let allowed = target.issue().is_some_and(|i| self.issues.contains(i.as_str()));
+                let file = target.file().filter(|(repo, path)| {
+                    self.doc_repos.contains(repo.as_str()) && circular_types::Document::is_markdown(path)
+                });
+                let allowed = target.issue().is_some_and(|i| self.issues.contains(i.as_str())) || file.is_some();
                 if !allowed {
                     tracing::debug!(ws = %self.ws, "ignoring a join for a target outside the replica");
                     return Ok(());
                 }
-                let issue = target.issue().cloned().expect("checked above");
-                let writer = self.live.can_write(&self.access, &self.caller.user, &issue).await;
+                let writer = match (target.issue(), file) {
+                    (Some(issue), _) => self.live.can_write(&self.access, &self.caller.user, issue).await,
+                    (None, Some((repo, _))) => self.live.can_write_file(&self.access, &self.caller.user, repo).await,
+                    (None, None) => false,
+                };
                 let member = crate::live::Member {
                     stream: self.stream,
                     tx: self.tx.clone(),
                     user: self.caller.user.clone(),
                     writer,
                 };
-                if let Err(e) = self.live.join(&member, target, since).await {
+                if let Err(e) = self.live.join(&member, target, since, &self.access.github).await {
                     tracing::warn!(error = %e, ws = %self.ws, "joining a document failed");
                 }
             }
@@ -383,7 +393,13 @@ impl Watcher {
                         "the workspace was deleted",
                     )));
                 }
-                AnyEvent::Workspace(typed::<Workspace>(row)?)
+                let ws = typed::<Workspace>(row)?;
+                let docs = ws.object().and_then(|o| o.spec.docs.as_ref()).filter(|d| d.enabled);
+                let repos: HashSet<String> = docs.map(|d| d.repos.keys().map(|r| r.to_string()).collect()).unwrap_or_default();
+                let added: Vec<_> = repos.difference(&self.doc_repos).map(|r| (ObjectType::Repo, r.clone())).collect();
+                self.doc_repos = repos;
+                self.fill(&added).await?;
+                AnyEvent::Workspace(ws)
             }
             ObjectType::Member if in_ws => {
                 self.check_access().await?;
@@ -419,11 +435,23 @@ impl Watcher {
                 }
             }
             ObjectType::Doc => {
-                let issue = payload.and_then(|p| p.get("target")?.get("issue")?.as_str());
-                if !issue.is_some_and(|i| self.issues.contains(i)) {
+                let target = payload.and_then(|p| p.get("target"));
+                let issue = target.and_then(|t| t.get("issue")?.as_str());
+                let repo = target.and_then(|t| t.get("repo")?.as_str());
+                let ours = issue.is_some_and(|i| self.issues.contains(i)) || repo.is_some_and(|r| self.doc_repos.contains(r));
+                if !ours {
                     return Ok(false);
                 }
                 AnyEvent::Doc(typed::<circular_types::live::Doc>(row)?)
+            }
+            ObjectType::Document => {
+                if !str_at("repo").is_some_and(|r| self.doc_repos.contains(&r)) {
+                    return Ok(false);
+                }
+                if let Some(u) = str_at("updated_by") {
+                    self.fill(&[(ObjectType::User, u)]).await?;
+                }
+                AnyEvent::Document(typed::<circular_types::Document>(row)?)
             }
             ObjectType::Comment => {
                 let on_open = if deleted {

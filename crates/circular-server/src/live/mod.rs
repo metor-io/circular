@@ -5,6 +5,7 @@
 //! per-document advisory lock gives, so the log is the truth and every in-memory room can be
 //! rebuilt from it. A room is this instance's view of a session with streams joined here.
 
+pub mod files;
 mod relay;
 mod save;
 pub mod store;
@@ -99,7 +100,7 @@ struct Inner {
     config: LiveConfig,
     rooms: std::sync::Mutex<HashMap<DocId, Arc<Mutex<Room>>>>,
     /// Whether each user may edit each issue, and when GitHub said so.
-    writers: std::sync::Mutex<HashMap<(UserId, circular_types::IssueId), (bool, std::time::Instant)>>,
+    writers: std::sync::Mutex<HashMap<(UserId, String), (bool, std::time::Instant)>>,
     /// The connection holding this instance's advisory lock, once a stream has joined.
     instance_lock: Mutex<Option<sqlx::PgConnection>>,
 }
@@ -164,7 +165,7 @@ impl Live {
     /// (D131), asked with their token and trusted for ten minutes. Without a token they can't
     /// save, so they can't type; a GitHub failure lets them, since a save checks again.
     pub async fn can_write(&self, access: &Access, user: &UserId, issue: &circular_types::IssueId) -> bool {
-        let key = (user.clone(), issue.clone());
+        let key = (user.clone(), issue.to_string());
         if let Some((writer, at)) = self.inner.writers.lock().expect("writers").get(&key)
             && at.elapsed() < WRITER_TTL
         {
@@ -192,6 +193,20 @@ impl Live {
                 }
             }
         };
+        self.inner.writers.lock().expect("writers").insert(key, (writer, std::time::Instant::now()));
+        writer
+    }
+
+    /// Whether `user` may type in files of `repo`: whether they can push to it (D131),
+    /// trusted for ten minutes like [`Self::can_write`].
+    pub async fn can_write_file(&self, access: &Access, user: &UserId, repo: &circular_types::RepoId) -> bool {
+        let key = (user.clone(), repo.to_string());
+        if let Some((writer, at)) = self.inner.writers.lock().expect("writers").get(&key)
+            && at.elapsed() < WRITER_TTL
+        {
+            return *writer;
+        }
+        let writer = self.can_push(&access.github, &access.auth, user, repo).await;
         self.inner.writers.lock().expect("writers").insert(key, (writer, std::time::Instant::now()));
         writer
     }
@@ -233,26 +248,39 @@ impl Live {
     }
 
     /// Starts a session from GitHub's text if `doc` has none, and returns it current.
-    async fn ensure_session(&self, doc: Object<live::Doc>) -> Result<Object<live::Doc>> {
+    async fn ensure_session(&self, doc: Object<live::Doc>, github: &circular_github::GitHub) -> Result<Object<live::Doc>> {
         if doc.spec.session.is_some() {
             return Ok(doc);
         }
-        let Some(issue) = doc.spec.target.issue().cloned() else {
-            return Err(ServerError::api(circular_types::codes::Code::Forbidden, "only issue descriptions are live"));
+        // A file's text comes from GitHub, read before the transaction.
+        let file = match doc.spec.target.issue() {
+            Some(_) => None,
+            None => Some(self.file_start(github, &doc.spec.target).await?),
         };
+        let issue = doc.spec.target.issue().cloned();
         let id = doc.id.clone();
         crate::db::with_retry(self.pool(), |mut tx| {
-            let (id, issue) = (&id, &issue);
+            let (id, issue, file) = (&id, &issue, &file);
             async move {
                 let old = tx.lock::<live::Doc>(id, crate::db::LockMode::NoKeyUpdate, None).await?;
                 if old.spec.session.is_some() {
                     tx.commit().await?;
                     return Ok(old);
                 }
-                let prose = objects::find::<Issue>(tx.conn(), issue)
-                    .await?
-                    .map(|i| i.spec.prose)
-                    .unwrap_or_default();
+                let (prose, synced) = match (issue, file) {
+                    (Some(issue), _) => {
+                        let prose = objects::find::<Issue>(tx.conn(), issue)
+                            .await?
+                            .map(|i| i.spec.prose)
+                            .unwrap_or_default();
+                        let synced = live::GithubVersion::IssueBody {
+                            prose_sha256: store::sha256(&prose),
+                        };
+                        (prose, synced)
+                    }
+                    (None, Some((text, version))) => (text.clone(), version.clone()),
+                    (None, None) => return Err(not_live()),
+                };
                 let epoch = old.spec.epochs + 1;
                 let (ops, synced_at) = Text::snapshot(&prose, &prose);
                 store::append(tx.conn(), id, epoch, &ops).await?;
@@ -260,9 +288,7 @@ impl Live {
                 spec.epochs = epoch;
                 spec.session = Some(Session {
                     epoch,
-                    synced: live::GithubVersion::IssueBody {
-                        prose_sha256: store::sha256(&prose),
-                    },
+                    synced,
                     synced_at,
                     dirty_since: None,
                     contributors: Vec::new(),
@@ -281,20 +307,26 @@ impl Live {
     }
 
     /// Joins `member` to `target`'s document, or rejoins it from `since`, and sends the epoch.
-    pub async fn join(&self, member: &Member, target: Target, since: Option<DocCursor>) -> Result<()> {
-        if target.issue().is_none() {
-            return Err(ServerError::api(circular_types::codes::Code::Forbidden, "only issue descriptions are live"));
+    pub async fn join(
+        &self,
+        member: &Member,
+        target: Target,
+        since: Option<DocCursor>,
+        github: &circular_github::GitHub,
+    ) -> Result<()> {
+        if target.issue().is_none() && target.file().is_none() {
+            return Err(ServerError::api(circular_types::codes::Code::Forbidden, "only issue descriptions and files are live"));
         }
         self.hold_instance_lock().await?;
         let doc = store::find_or_create(self.pool(), &target).await?;
-        let doc = self.ensure_session(doc).await?;
+        let doc = self.ensure_session(doc, github).await?;
         let room = self.room(&doc).await?;
         let mut room = room.lock().await;
         if room.epoch != doc.spec.session.as_ref().map_or(0, |s| s.epoch) {
             // A snapshot happened on another instance: reload.
             drop(room);
             self.forget(&doc.id);
-            return Box::pin(self.join(member, target, since)).await;
+            return Box::pin(self.join(member, target, since, github)).await;
         }
         let keep = since
             .as_ref()
@@ -587,10 +619,11 @@ impl Live {
         Ok(())
     }
 
-    /// Merges GitHub's `prose` into the draft as replica 0's edits, made at the version GitHub
-    /// last matched, so the draft's own edits survive beside them (§7.3, D132). Does nothing
-    /// without a session, or when `prose` is what GitHub was known to hold.
-    pub async fn observed(&self, doc: &DocId, prose: &str) -> Result<bool> {
+    /// Merges GitHub's `prose`, at `version`, into the draft as replica 0's edits, made at the
+    /// version GitHub last matched, so the draft's own edits survive beside them (§7.3,
+    /// D132). Does nothing without a session, or when `version` is what GitHub was known to
+    /// hold.
+    pub async fn observed(&self, doc: &DocId, prose: &str, version: live::GithubVersion) -> Result<bool> {
         let room = self.joined_room(doc);
         let mut guard = match &room {
             Some(r) => Some(r.lock().await),
@@ -598,7 +631,7 @@ impl Live {
         };
         let id = doc.clone();
         let ingested = crate::db::with_retry(self.pool(), |mut tx| {
-            let id = &id;
+            let (id, version) = (&id, &version);
             async move {
                 let old = tx.lock::<live::Doc>(id, crate::db::LockMode::NoKeyUpdate, None).await?;
                 let Some(session) = old.spec.session.clone() else {
@@ -606,7 +639,7 @@ impl Live {
                     return Ok(None);
                 };
                 let sha = store::sha256(prose);
-                let known = matches!(&session.synced, live::GithubVersion::IssueBody { prose_sha256 } if *prose_sha256 == sha)
+                let known = files::same_text(&session.synced, version)
                     || session.saving.as_ref().is_some_and(|s| s.sha256 == sha);
                 if known {
                     tx.commit().await?;
@@ -621,7 +654,7 @@ impl Live {
                 let (seq, _) = store::append(tx.conn(), id, session.epoch, &ops).await?;
                 let mut spec = old.spec.clone();
                 if let Some(s) = spec.session.as_mut() {
-                    s.synced = live::GithubVersion::IssueBody { prose_sha256: sha };
+                    s.synced = version.clone();
                     s.synced_at = Text::version_after(&session.synced_at, &ops);
                     if session.dirty_since.is_none() {
                         s.contributors.clear();
@@ -651,6 +684,7 @@ impl Live {
     /// Starts the workers: ingest of edits made on GitHub, the autosave and ending idle
     /// sessions.
     pub fn spawn(&self, sync: crate::sync::SyncEngine, auth: Arc<crate::auth::Auth>, shutdown: CancellationToken, tracker: &TaskTracker) {
+        sync.attach_live(self.clone());
         self.listen(shutdown.clone(), tracker);
         let live = self.clone();
         tracker.spawn(async move {
@@ -689,7 +723,7 @@ impl Live {
                 let known = |p: &str| matches!(&session.synced, live::GithubVersion::IssueBody { prose_sha256 } if *prose_sha256 == store::sha256(p));
                 if let Some(prose) = prose
                     && !known(&prose)
-                    && self.observed(&doc.id, &prose).await?
+                    && self.observed(&doc.id, &prose, live::GithubVersion::IssueBody { prose_sha256: store::sha256(&prose) }).await?
                 {
                     continue;
                 }

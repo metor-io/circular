@@ -132,6 +132,9 @@ codes! {
     DocChanged = 3018, "doc_changed", 409, "the description changed on GitHub and was merged into the draft; check it and save again";
     SaveInProgress = 3019, "save_in_progress", 409, "someone is saving this draft; wait for it to finish";
     DocNotLive = 3020, "doc_not_live", 409, "the draft has no session in that epoch; rejoin it";
+    DocPathTaken = 3021, "doc_path_taken", 409, "a file already has that path; choose another name or folder";
+    DocHasDraft = 3022, "doc_has_draft", 409, "the document has unsaved changes; save them before moving or deleting it";
+    DocNotMarkdown = 3023, "doc_not_markdown", 422, "only Markdown files (.md or .markdown) open as documents";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";
@@ -148,6 +151,7 @@ codes! {
     GithubForbidden = 4013, "github_forbidden", 403, "GitHub refused the write: your account lacks access to that repository or Project; ask an org owner";
     JobFailed = 4014, "job_failed", -, "a queued write failed; see the job's failures and retry it";
     GithubTokenRejected = 4015, "github_token_rejected", 502, "GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server";
+    DocsNotPermitted = 4016, "docs_not_permitted", 403, "the GitHub App lacks Contents or Pull requests access on this repository; an org owner must approve the App's new permissions";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
     ClientTransport = 5011, "client_transport", -, "the server couldn't be reached; check the URL and network";

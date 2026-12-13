@@ -173,8 +173,10 @@ pub enum SnapshotLine {
     WriteJob(Object<WriteJob>),
     /// A chart (plan 10 §3).
     Chart(Object<Chart>),
-    /// A live document of one of the replica's issues (plan 13 §6.1).
+    /// A live document of one of the replica's issues or document files (plan 13 §6.1).
     Doc(Object<Doc>),
+    /// A document under one of the workspace's pinned folders (plan 14).
+    Document(Object<crate::document::Document>),
     End {
         /// Object lines sent.
         count: u64,
@@ -201,6 +203,7 @@ pub enum AnyEvent {
     WriteJob(Event<WriteJob>),
     Chart(Event<Chart>),
     Doc(Event<Doc>),
+    Document(Event<crate::document::Document>),
 }
 
 impl AnyEvent {
@@ -219,6 +222,7 @@ impl AnyEvent {
             Self::WriteJob(e) => e.seq(),
             Self::Chart(e) => e.seq(),
             Self::Doc(e) => e.seq(),
+            Self::Document(e) => e.seq(),
         }
     }
 }
@@ -461,6 +465,9 @@ pub struct UpdateWorkspace {
     pub estimate_scale: Option<EstimateScale>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_add_repos: Option<Vec<RepoId>>,
+    /// Documents' repos and pinned folders (plan 14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<crate::document::DocsConfig>,
 }
 
 /// `PUT /api/v1/workspaces/{ws}/teams`: team slugs in the Project's org, `None` to clear.
@@ -505,15 +512,47 @@ pub struct SearchResults {
     pub semantic: bool,
 }
 
-/// One issue found. Clients look the issue up in their replica.
+/// One issue or document found. Clients look it up in their replica.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SearchHit {
-    pub issue: IssueId,
+    #[serde(flatten)]
+    pub target: HitTarget,
     /// The fused score; only the order means anything.
     pub score: f64,
     pub matched: MatchedBy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<Snippet>,
+}
+
+/// What a hit found (plan 14 §7.4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HitTarget {
+    Issue { issue: IssueId },
+    /// A document, at its best-matching section.
+    Document {
+        document: crate::DocumentId,
+        section: Section,
+    },
+}
+
+impl HitTarget {
+    /// The issue found, if an issue was.
+    pub fn issue(&self) -> Option<&IssueId> {
+        match self {
+            Self::Issue { issue } => Some(issue),
+            Self::Document { .. } => None,
+        }
+    }
+}
+
+/// A document's section: where its heading starts and the headings above it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    /// The heading path, outermost first, such as `["Sync", "Webhooks"]`.
+    pub headings: Vec<String>,
+    /// The byte offset in the file, with `\n` line endings, where the section starts.
+    pub offset: u32,
 }
 
 /// Why an issue is a hit.
@@ -546,6 +585,76 @@ pub enum SnippetSource {
     Title,
     Body,
     Comment { id: CommentId },
+    /// A document's section.
+    Section,
+}
+
+/// One entry of a repo folder, from `GET …/repos/{repo}/tree?path=` (plan 14 §2.4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    /// The path from the repo's root.
+    pub path: String,
+    pub kind: EntryKind,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// What a tree entry is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Folder,
+    /// A Markdown file, which opens as a document.
+    Markdown,
+    File,
+}
+
+/// `GET …/repos/{repo}/files?path=`: a file's text as its document's branch holds it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FileRead {
+    /// Its mirror, if it is under a pinned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Object<crate::document::Document>>,
+    /// The text with `\n` endings and no byte-order mark.
+    pub text: String,
+    pub blob: String,
+    /// The branch read: the review branch while one is open, else the default branch.
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<crate::document::ReadOnly>,
+}
+
+/// `POST …/docs`: a new document, committed on a new review branch (D140).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CreateDocument {
+    pub repo: RepoId,
+    /// The folder to create it in; empty for the repo's root.
+    pub folder: String,
+    pub title: String,
+}
+
+/// `POST …/docs/move`: renames or moves a document on its review branch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MoveDocument {
+    pub repo: RepoId,
+    pub from: String,
+    pub to: String,
+}
+
+/// `POST …/docs/delete`: deletes a document on its review branch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DeleteDocument {
+    pub repo: RepoId,
+    pub path: String,
+}
+
+/// What a document command did: the file's live document, with its review.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DocumentChanged {
+    pub doc: Object<Doc>,
+    /// The path the file has now.
+    pub path: String,
 }
 
 /// A repository a picker offers (plan 07 §3.1): one the GitHub App's installation reaches.

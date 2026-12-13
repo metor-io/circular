@@ -30,11 +30,13 @@ pub enum ObjectType {
     UserToken,
     WriteJob,
     Doc,
+    // Mirrored, but keyed by Circular: a file has no stable node id.
+    Document,
 }
 
 impl ObjectType {
     /// Every object type, in the order of the database enum.
-    pub const ALL: [ObjectType; 15] = [
+    pub const ALL: [ObjectType; 16] = [
         Self::Issue,
         Self::ProjectItem,
         Self::Comment,
@@ -50,6 +52,7 @@ impl ObjectType {
         Self::UserToken,
         Self::WriteJob,
         Self::Doc,
+        Self::Document,
     ];
 
     /// The database enum value, such as `"project_item"`.
@@ -71,6 +74,7 @@ impl ObjectType {
             Self::UserToken => "user_token",
             Self::WriteJob => "write_job",
             Self::Doc => "doc",
+            Self::Document => "document",
         }
     }
 
@@ -91,6 +95,7 @@ impl ObjectType {
                 | Self::User
                 | Self::Label
                 | Self::Milestone
+                | Self::Document
         )
     }
 

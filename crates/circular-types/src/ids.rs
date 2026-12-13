@@ -233,6 +233,11 @@ local_id!(
     /// The id of a live [`Doc`](crate::live::Doc).
     DocId, "doc", "doc"
 );
+local_id!(
+    /// The id of a mirrored [`Document`](crate::document::Document). A blob's node id changes
+    /// with every edit, so documents get their own.
+    DocumentId, "document", "docf"
+);
 
 #[cfg(test)]
 mod tests {

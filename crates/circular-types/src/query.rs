@@ -372,6 +372,8 @@ enum Pred {
     Has(Has),
     ParentIs(IssueId),
     Type(String),
+    /// `is:doc` (true) or `is:issue` (false), plan 14 §7.4.
+    Doc(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +414,27 @@ impl Resolved {
         self.filters.iter().all(|(negated, any_of)| {
             any_of.iter().any(|p| self.test(p, id, issue, item)) != *negated
         })
+    }
+
+    /// Whether a document in `repo` passes every filter. Filters only issues have exclude
+    /// documents, negated or not (plan 14 §7.4).
+    pub fn matches_document(&self, repo: &RepoId) -> bool {
+        self.filters.iter().all(|(negated, any_of)| {
+            let applies = any_of.iter().all(|p| matches!(p, Pred::Doc(_) | Pred::Repo(_)));
+            let holds = any_of.iter().any(|p| match p {
+                Pred::Doc(doc) => *doc,
+                Pred::Repo(r) => r == repo,
+                _ => false,
+            });
+            applies && holds != *negated
+        })
+    }
+
+    /// Whether the query asks for documents only, with `is:doc`.
+    pub fn documents_only(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|(negated, any_of)| !negated && any_of.iter().all(|p| *p == Pred::Doc(true)))
     }
 
     /// Whether the query has no filters.
@@ -464,6 +487,7 @@ impl Resolved {
                 Has::Label => !i.labels.is_empty(),
             },
             Pred::ParentIs(p) => i.parent.as_ref() == Some(p),
+            Pred::Doc(doc) => !doc,
             Pred::Type(t) => i
                 .issue_type
                 .as_deref()
@@ -532,9 +556,11 @@ impl Context<'_> {
                 "parent" => Pred::Parent,
                 "child" => Pred::Child,
                 "stale" => Pred::Stale(self.today - Duration::days(STALE_DAYS)),
+                "doc" => Pred::Doc(true),
+                "issue" => Pred::Doc(false),
                 _ => {
                     return Err(bad(
-                        "open, closed, blocked, blocking, parent, child or stale",
+                        "open, closed, blocked, blocking, parent, child, stale, doc or issue",
                     ));
                 }
             },

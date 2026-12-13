@@ -353,6 +353,10 @@ fn workspace_and_member() {
                     options: BTreeMap::from([(node("o1"), "IFSSO_urgent".into())]),
                 },
             )]),
+            docs: Some(DocsConfig {
+                enabled: true,
+                repos: BTreeMap::from([(node("R_kgDOrepo"), vec!["docs".to_owned()])]),
+            }),
         },
         envelope(
             ws_id.as_str(),
@@ -378,6 +382,7 @@ fn workspace_and_member() {
                 "access": {"members_team": {"id": "T_kwDOteam", "slug": "eng"}},
                 "issue_fields": {"PVTSSF_prio": {"id": "IFSS_kwDOprio",
                                                  "options": {"o1": "IFSSO_urgent"}}},
+                "docs": {"enabled": true, "repos": {"R_kgDOrepo": ["docs"]}},
             }),
         ),
     );
@@ -553,6 +558,63 @@ fn text_ops() {
     let ops = vec![edit, undo];
     assert_eq!(serde_json::to_value(&ops).unwrap(), want);
     assert_eq!(serde_json::from_value::<Vec<Op>>(want).unwrap(), ops);
+}
+
+#[test]
+fn documents() {
+    use circular_types::document::{ReadOnly, TextStyle};
+    use circular_types::live::{CheckState, Doc, GithubVersion, Review, ReviewState, Target};
+    golden(
+        "docf_01JFAKE00000000000000000",
+        Document {
+            repo: node("R_kgDOrepo"),
+            path: "docs/sync.md".into(),
+            title: "Sync".into(),
+            blob: "b1".into(),
+            commit: "c1".into(),
+            size: 42,
+            style: TextStyle { crlf: true, bom: false, final_newline: true },
+            read_only: Some(ReadOnly::TooLarge),
+            updated_by: Some(node("U_a")),
+            changed_at: t("2026-12-13T10:00:00Z"),
+        },
+        envelope(
+            "docf_01JFAKE00000000000000000",
+            json!({"repo": "R_kgDOrepo", "path": "docs/sync.md", "title": "Sync",
+                   "blob": "b1", "commit": "c1", "size": 42,
+                   "style": {"crlf": true, "bom": false, "final_newline": true},
+                   "read_only": "too_large", "updated_by": "U_a",
+                   "changed_at": "2026-12-13T10:00:00Z"}),
+        ),
+    );
+    let mut doc = Doc::new(Target::RepoFile {
+        repo: node("R_kgDOrepo"),
+        branch: "circular/docs/docs/sync".into(),
+        path: "docs/sync.md".into(),
+    });
+    doc.review = Some(Review {
+        branch: "circular/docs/docs/sync".into(),
+        id: "PR_1".into(),
+        number: 12,
+        url: "https://github.com/o/r/pull/12".into(),
+        state: ReviewState::Draft,
+        mergeable: Some(true),
+        checks: Some(CheckState::Passing),
+        approved: false,
+        opened_by: node("U_a"),
+    });
+    assert_eq!(
+        serde_json::to_value(&doc).unwrap(),
+        json!({"doc_key": "repo_file:R_kgDOrepo:docs/sync.md", "epochs": 0, "saves": [],
+               "target": {"kind": "repo_file", "repo": "R_kgDOrepo",
+                          "branch": "circular/docs/docs/sync", "path": "docs/sync.md"},
+               "review": {"branch": "circular/docs/docs/sync", "id": "PR_1", "number": 12,
+                          "url": "https://github.com/o/r/pull/12", "state": "draft",
+                          "mergeable": true, "checks": "passing", "approved": false,
+                          "opened_by": "U_a"}})
+    );
+    let v = GithubVersion::RepoFile { commit: "c".into(), blob: "b".into() };
+    assert_eq!(serde_json::to_value(&v).unwrap(), json!({"kind": "repo_file", "commit": "c", "blob": "b"}));
 }
 
 #[test]
