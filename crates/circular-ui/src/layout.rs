@@ -523,6 +523,25 @@ pub(crate) fn entries<'a>(replica: &'a Replica, pending: &'a Pending) -> Vec<Ent
         .collect()
 }
 
+/// As [`entries`], for `issues` only (found through the replica's index), and every draft.
+pub(crate) fn entries_for<'a>(
+    replica: &'a Replica,
+    pending: &'a Pending,
+    issues: impl IntoIterator<Item = &'a IssueId>,
+) -> Vec<Entry<'a>> {
+    issues
+        .into_iter()
+        .filter_map(|id| replica.item_of(id))
+        .filter(|item| !item.spec.archived)
+        .filter_map(|item| Entry::of_item(replica, pending, item))
+        .chain(pending.drafts().map(|(id, issue, item)| Entry {
+            id,
+            issue: Shown::Borrowed(issue),
+            item: Shown::Borrowed(item),
+        }))
+        .collect()
+}
+
 /// `e`'s row, then its shown sub-issues' rows beneath it when nesting.
 fn push_nested(
     e: &Entry,

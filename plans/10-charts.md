@@ -416,3 +416,19 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     area at the ghost's days, dimmed, instead of a faint copy beside the live bar. A dropped
     bar stays where it was dropped, dimmed with everything it pushes, until Apply makes them
     solid or Cancel puts them back. The dragged bar is dimmed while it moves.
+27. **Performance (step 7).** `timeline_at_fifty_thousand_items` (ignored; run with
+    `--release --run-ignored only`): 50,000 items, 5,000 dated, 4,999 links. The first cut took
+    54 ms. The timeline now looks only at the issues it can need (`relevant`: dated, linked and
+    what they link to, pending, chart members, and their ancestors), found in two linear
+    passes, with entries built through the replica's issue index (`layout::entries_for`), and
+    sorts siblings with cached keys: about 14 ms, short of the 10 ms target. What is left is
+    `BTreeMap` lookups by string id (three per kept issue); meeting the target means an index
+    the replica keeps up to date, which is a client change for a later pass. A push down a
+    5,000-issue chain takes under 1 ms. Workspace changes coalesce: a burst of notifications
+    lays the rows out once, deferred to the end of the update.
+28. **The confirm bar cancels** when the page is left, a property picker opens, or rows are
+    reordered or removed (gap-fill 4).
+29. **Not built:** "Set dates…" (both dates from one picker; the menu has Start date… and
+    Target date…, since the date picker takes one day) and the "show stubs" toggle (a stub
+    link's predecessor isn't in the Project, so it has no row to draw from). The browser pass
+    (a 200-issue chain, a 2,000-row chart) is the user's.

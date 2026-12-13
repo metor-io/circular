@@ -317,6 +317,8 @@ pub struct TimelineView {
     slug: Slug,
     /// The chart shown, or `None` for the workspace timeline.
     chart: Option<ChartId>,
+    /// Whether a relayout is already queued for the workspace's latest change.
+    relayout_due: bool,
     /// Whether to start editing the name once shown, as a new chart does.
     pub rename_on_open: bool,
     /// The chart's name, while it is edited in place.
@@ -375,13 +377,26 @@ impl TimelineView {
                 QueryEvent::Edited => t.follow_text(cx),
             }),
             cx.subscribe(&plan, |t, _, event: &PlanEvent<IssueId>, cx| t.on_plan(event, cx)),
-            cx.observe(&workspace, |t, _, cx| t.relayout(cx)),
+            // Changes coalesce: a burst of events and edits lays the rows out once (plan 10 §7).
+            cx.observe(&workspace, |t, _, cx| {
+                if !t.relayout_due {
+                    t.relayout_due = true;
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |t, cx| {
+                            t.relayout_due = false;
+                            t.relayout(cx);
+                        });
+                    });
+                }
+            }),
         ];
         let mut view = Self {
             workspace,
             slug,
             chart,
             rename_on_open: false,
+            relayout_due: false,
             name: None,
             name_focus: cx.focus_handle(),
             name_blur: None,
@@ -698,6 +713,7 @@ impl TimelineView {
     /// under that row's parent; into a row makes them its last sub-issues. A row whose parent
     /// changes is written as an inline edit, shown at once (D103); the order is the chart's.
     fn reorder(&mut self, rows: &[IssueId], target: &RowTarget<IssueId>, cx: &mut Context<Self>) {
+        self.cancel_preview(cx);
         let Some(id) = self.chart.clone() else {
             return;
         };
@@ -742,6 +758,7 @@ impl TimelineView {
 
     /// Takes `issues` off the chart. Their sub-issues stay, moving up to the top level.
     pub fn remove(&mut self, issues: Vec<IssueId>, cx: &mut Context<Self>) {
+        self.cancel_preview(cx);
         let Some(id) = self.chart.clone() else {
             return;
         };
@@ -1150,6 +1167,8 @@ impl TimelineView {
 
     /// Opens the picker for `field` over the marked rows, else the focused one.
     pub fn open(&mut self, field: Field, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        // Any other edit drops a waiting push (gap-fill 4).
+        self.cancel_preview(cx);
         let targets = self.targets();
         if let Some(o) = open_for_issues(field, &self.workspace.clone(), targets, at, Self::close, window, cx) {
             self.overlay = Some(Overlay::Picker(o));
@@ -1566,5 +1585,29 @@ impl TextFieldHost for TimelineView {
 
     fn text_field_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::tests::{Issue_, issue, replica};
+
+    #[test]
+    fn a_parent_comes_with_its_whole_subtree_depth_first() {
+        let r = replica(&[
+            issue("p", Some("todo"), "a1"),
+            Issue_ { parent: Some("p"), ..issue("b", Some("todo"), "a1") },
+            Issue_ { parent: Some("p"), ..issue("a", Some("todo"), "a1") },
+            Issue_ { parent: Some("a"), ..issue("a1", Some("todo"), "a1") },
+            issue("other", Some("todo"), "a1"),
+        ]);
+        let ids: Vec<String> = with_subtree(&r, &IssueId::from("p".to_owned())).iter().map(|i| i.to_string()).collect();
+        // The parent first, each sub-issue followed by its own, and nothing outside the tree.
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], "p");
+        let a = ids.iter().position(|i| i == "a").unwrap();
+        assert_eq!(ids[a + 1], "a1");
+        assert!(ids.contains(&"b".to_owned()) && !ids.contains(&"other".to_owned()));
     }
 }

@@ -1185,7 +1185,7 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
 async fn db_ui_chart_build(pool: PgPool) {
     use circular_client::ChartEdit;
     use circular_types::{CreateFields, IssuePatch, api::FieldRole};
-    use metor_gpui::plan::{PlanEvent, RowTarget};
+    use metor_gpui::plan::{End, PlanEvent, RowTarget};
     Ui::run(pool, "/metor/issues", alice, |ui| {
         let (i1, i2) = (IssueId::from(ui.env.i1.0.clone()), IssueId::from(ui.env.i2.0.clone()));
         let day = |s: &str| -> chrono::NaiveDate { s.parse().unwrap() };
@@ -1253,8 +1253,38 @@ async fn db_ui_chart_build(pool: PgPool) {
         ui.wait_timeline(w, &[format!("{i2} 12-08..12-09"), format!("{i1} 12-01..12-05")]);
         ui.wait_settled(w);
 
-        // ⌫ takes the focused row, `i2` once K moves up to it, off the chart; deleting the chart goes back to the timeline.
-        ui.keys(w, "k backspace");
+        // A link drawn from `i1`'s finish to `i2`'s start already holds, so it is written at once,
+        // through the schedule job.
+        emit(ui, PlanEvent::Linked { from: i1.clone(), from_end: End::Finish, to: i2.clone(), to_end: End::Start });
+        assert_eq!(ui.preview(w), None);
+        ui.wait("the link's job", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.jobs.values().any(|j| matches!(j.spec.task, circular_types::JobKind::Schedule { .. }))
+            })
+            .unwrap()
+        });
+        runtime.block_on(async {
+            let config = circular_server::sync::JobConfig { workers: 1, batch: 20, pause: Duration::ZERO };
+            ui.env.sync.drain_jobs(&ui.env.auth, config).await.unwrap();
+        });
+        ui.wait_settled(w);
+        ui.wait("the link", |cx| {
+            w.read_with(cx, |root, cx| root.shown_timeline().unwrap().read(cx).timeline(cx).links.len() == 1).unwrap()
+        });
+
+        // Dropping `i2` into `i1` makes it a sub-issue: written to GitHub, drawn under it.
+        emit(ui, PlanEvent::Reordered { rows: vec![i2.clone()], target: RowTarget::Into(i1.clone()) });
+        ui.wait_timeline(w, &[format!("{i1} 12-01..12-05"), format!(">{i2} 12-08..12-09")]);
+        ui.wait_settled(w);
+        let parent = w
+            .read_with(&ui.cx, |root, cx| root.workspace().unwrap().read(cx).replica.issues.get(&i2).and_then(|h| h.spec.parent.clone()))
+            .unwrap();
+        assert_eq!(parent, Some(i1.clone()));
+
+        // ⌫ takes the focused row, `i2` once K and J reach it, off the chart; deleting the chart
+        // goes back to the timeline.
+        ui.keys(w, "k k j backspace");
         ui.wait_timeline(w, &[format!("{i1} 12-01..12-05")]);
         ui.wait_settled(w);
         w.update(&mut ui.cx, |root, _, cx| {

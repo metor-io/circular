@@ -582,7 +582,13 @@ impl Root {
         let (ws, q, chart) = match &self.route {
             Route::Timeline { ws, q } => (ws, q.clone(), None),
             Route::Chart { ws, id } => (ws, String::new(), Some(id.clone())),
-            _ => return,
+            _ => {
+                // Leaving the page drops a waiting push (gap-fill 4).
+                if let Some(t) = self.timeline.clone() {
+                    t.update(cx, |t, cx| t.cancel_preview(cx));
+                }
+                return;
+            }
         };
         let Some(workspace) = self.workspace.clone() else {
             return;

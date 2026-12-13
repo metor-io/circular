@@ -14,7 +14,7 @@ use circular_types::query::Resolved;
 use circular_types::schedule::{Graph, LinkEnd, LinkState, Task};
 use circular_types::{Chart, IssueId, IssueRef, IssueState, OptionId, StatusCategory};
 
-use crate::layout::{Display, Entry, entries, ordered_statuses};
+use crate::layout::{Display, Entry, entries_for, ordered_statuses};
 
 /// What [`timeline`] reads.
 pub struct Inputs<'a> {
@@ -154,6 +154,62 @@ fn refs(replica: &Replica) -> HashMap<IssueRef, IssueId> {
     out
 }
 
+/// The issues the timeline can need, so the rest of a large Project is never looked at (plan 10
+/// §7): the dated, the linked and what they link to, those with pending edits, the chart's
+/// members, and every ancestor of these. An issue outside this set has no dates and no links, so
+/// it neither shows nor moves in a push.
+fn relevant<'a>(i: &Inputs<'a>, lookup: &HashMap<IssueRef, IssueId>) -> Vec<&'a IssueId> {
+    let replica = i.replica;
+    // Ids as the replica holds them, so the set borrows from it.
+    let held = |id: &IssueId| replica.issues.get_key_value(id).map(|(k, _)| k);
+    let mut keep: Vec<&'a IssueId> = Vec::new();
+    for item in replica.items.values() {
+        let s = &item.spec;
+        if !s.archived && (s.start.is_some() || s.target.is_some() || i.pending.touches(&s.issue)) {
+            keep.push(&s.issue);
+        }
+    }
+    for (id, head) in &replica.issues {
+        let predecessors = match &head.spec.meta {
+            MetaState::Valid(meta) => meta.predecessors.as_slice(),
+            _ => &[],
+        };
+        if head.spec.blocked_by.is_empty() && predecessors.is_empty() {
+            continue;
+        }
+        keep.push(id);
+        keep.extend(&head.spec.blocked_by);
+        keep.extend(predecessors.iter().filter_map(|p| held(lookup.get(&p.issue)?)));
+    }
+    if let Some(chart) = i.chart {
+        keep.extend(chart.rows.iter().filter_map(held));
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    // A pending edit can link or reparent: what it names counts too. Then every ancestor.
+    let mut more: Vec<&'a IssueId> = Vec::new();
+    for &id in keep.iter().filter(|id| i.pending.touches(id)) {
+        if let Some(view) = i.pending.view(replica, id) {
+            more.extend(view.issue.blocked_by.iter().filter_map(held));
+            more.extend(view.issue.parent.as_ref().and_then(held));
+        }
+    }
+    for &id in keep.iter().chain(more.clone().iter()) {
+        let mut at = id;
+        while let Some(p) = replica.issues.get(at).and_then(|h| h.spec.parent.as_ref()) {
+            if keep.binary_search(&p).is_ok() {
+                break;
+            }
+            more.push(p);
+            at = p;
+        }
+    }
+    keep.extend(more);
+    keep.sort_unstable();
+    keep.dedup();
+    keep
+}
+
 /// Each parent's shown children, in display order; `None` holds the top level.
 type Children<'a> = HashMap<Option<&'a IssueId>, Vec<&'a IssueId>>;
 
@@ -269,10 +325,11 @@ fn chart_rows<'a>(
 pub fn timeline(i: &Inputs) -> Timeline {
     let statuses: Vec<(String, StatusCategory)> =
         ordered_statuses(i.replica).into_iter().map(|(id, c, _)| (id, c)).collect();
-    let all = entries(i.replica, i.pending);
+    let lookup = refs(i.replica);
+    let keep = relevant(i, &lookup);
+    let all = entries_for(i.replica, i.pending, keep);
     let closed_of = |e: &Entry| matches!(e.issue.state, IssueState::Closed { .. });
 
-    let lookup = refs(i.replica);
     let graph = Graph::new(all.iter().map(|e| task(e, closed_of(e))), |r| lookup.get(r).cloned());
     let by_id: HashMap<&IssueId, &Entry> = all.iter().map(|e| (e.id, e)).collect();
 
@@ -340,9 +397,9 @@ fn workspace_rows<'a>(
     }
     let number = |id: &IssueId| i.replica.issues.get(id).map_or(0, |h| h.spec.number);
     for list in children.values_mut() {
-        list.sort_by_key(|id| {
+        list.sort_by_cached_key(|id| {
             let span = memo.get(id).copied().flatten();
-            (span.map(|s| s.0), span.map(|s| s.1), number(id), (*id).clone())
+            (span.map(|s| s.0), span.map(|s| s.1), number(id), *id)
         });
         list.dedup();
     }
@@ -485,5 +542,41 @@ mod tests {
         // member don't show.
         assert_eq!(f.show(), ["a", "p [10..11]", ">d", ">c", "b", "u"]);
         assert_eq!(f.timeline().unscheduled, Some(5));
+    }
+
+    /// Plan 10 §7's measurement: the timeline on a 50,000-item Project with 5,000 dated issues and
+    /// 5,000 links, under 10 ms natively. Run with `--release --run-ignored only`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timeline_at_fifty_thousand_items() {
+        let id = |n: usize| -> &'static str { Box::leak(format!("I{n:05}").into_boxed_str()) };
+        let day = |n: usize| -> &'static str { Box::leak(format!("2026-{:02}-{:02}", n % 12 + 1, n % 28 + 1).into_boxed_str()) };
+        let issues: Vec<Issue_> = (0..50_000)
+            .map(|n| {
+                let dated = n % 10 == 0;
+                Issue_ {
+                    start: dated.then(|| day(n)),
+                    target: dated.then(|| day(n + 3)),
+                    // Each dated issue after the first follows the previous one.
+                    blocked_by: if dated && n >= 10 { vec![id(n - 10)] } else { Vec::new() },
+                    parent: (n % 100 == 50).then(|| id(n - 50)),
+                    ..issue(id(n), Some("todo"), "a1")
+                }
+            })
+            .collect();
+        let f = Fixture::new(issues);
+        let tl = f.timeline();
+        assert_eq!(tl.links.len(), 4_999);
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            drop(f.timeline());
+        }
+        println!("timeline: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0 / 5.0);
+        let first = tl.rows[0].issue.clone();
+        let (s, e) = tl.rows[0].days().unwrap();
+        let change = circular_types::schedule::Change::Dates { issue: first, start: s + Duration::days(400), target: e + Duration::days(400) };
+        let start = std::time::Instant::now();
+        let outcome = tl.graph.push(&change).unwrap();
+        println!("push down a 5,000 chain: {:.1} ms, {} moves", start.elapsed().as_secs_f64() * 1000.0, outcome.shifts.len());
     }
 }
