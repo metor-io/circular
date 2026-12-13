@@ -675,7 +675,21 @@ impl Root {
     /// Dispatches a key in §7's order: a focused field or overlay keeps its keys (they never
     /// reach here), then the global bindings, then the page's.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) {
+        // A press on the timeline focuses its plot, which takes no keys of its own but Escape
+        // during a drag: the page's keys still apply there, as Enter on a waiting push.
+        let timeline = self.shown_timeline().cloned();
+        let in_plot = timeline.as_ref().is_some_and(|t| t.read(cx).plan().focus_handle(cx).is_focused(window));
+        if !self.focus.is_focused(window) && !in_plot {
+            return;
+        }
+        // A waiting push takes Enter and Escape before anything else, the peek included.
+        if let Some(t) = &timeline
+            && t.read(cx).preview().is_some()
+            && matches!(event.keystroke.key.as_str(), "enter" | "escape")
+            && event.keystroke.modifiers.number_of_modifiers() == 0
+        {
+            t.update(cx, |t, cx| t.key(event, window, cx));
+            cx.stop_propagation();
             return;
         }
         if self.sheet {

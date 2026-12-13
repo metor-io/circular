@@ -1127,6 +1127,12 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
         ui.keys(w, "shift-right");
         assert_eq!(ui.preview(w), Some(vec![format!("{i2} 12-07..12-09")]));
         ui.wait_timeline(w, &rows("12-01..12-05", "12-06..12-08"));
+        // A drag leaves focus in the plot; Enter still applies from there.
+        w.update(&mut ui.cx, |root, window, cx| {
+            let plan = root.shown_timeline().unwrap().read(cx).plan().clone();
+            gpui::Focusable::focus_handle(&plan, cx).focus(window, cx);
+        })
+        .unwrap();
         ui.keys(w, "enter");
         ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
         // Apply queued one job for both; it runs when the test drains the queue.
