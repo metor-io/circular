@@ -221,6 +221,15 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D132 | GitHub edits mid-session | **Merge.** GitHub's new text is diffed against the text GitHub last held and applied as replica-0 operations at that version, so concurrent drafts survive. Amends D89 for live documents; D89 still covers non-live body edits (plan 13 decision 12). |
 | D133 | Editor widget | **In metor-gpui,** on `sphw/circular-widgets`: `editor::Editor` and `markdown::Highlighter` (pulldown-cmark). Circular keeps the CRDT and the session (plan 13 decision 13). |
 | D134 | Heading sizes | **The type scale gains `H1 = 18` and `H2 = 16`.** `H3` uses `HEADING`, and `H4`–`H6` use `TEXT`, semibold (plan 13 decision 14). |
+| D135 | Document storage | **Markdown files in the workspace's repos.** A document is a file, and a save is a commit (plan 14 decision 1). |
+| D136 | Which files | **A file browser plus pinned folders.** The Docs section browses each workspace repo's tree, read on demand, and any Markdown file in it opens in the live editor. Folders pinned in workspace settings form a curated Docs tree; only pinned files are mirrored and searched (plan 14 decision 2). |
+| D137 | Document saves | **Always through a PR, one per document.** The first save of a document, or creating it, opens a branch `circular/docs/<path>` and a draft PR as the actor. Every later save and autosave of that document commits to the same branch until the PR merges or closes. **Merging happens only on GitHub;** Circular shows the PR and its state. Amends plan 13 §11's checkpoint sketch: saves stay D129's Save, not squashed checkpoints (plan 14 decision 3). |
+| D138 | Document editor scope | **The description's editor, plus a headings outline and relative links that open documents in Circular.** Tables stay monospace and images show as alt text (plan 14 decision 4). |
+| D139 | Document names | **Pinned folders show documents by their first heading,** with the path on hover. **The repo browser shows file names** (plan 14 decision 5). |
+| D140 | Document structure changes | **Create, rename, move and delete go through the document's PR,** as commits by the actor. Creating opens the document's branch and PR with the new file (plan 14 decision 6). |
+| D141 | Documents and issues | **Linked through the text only:** Markdown links and issue references. A document lists the issues it links to, and an issue lists the documents that mention it, from the search index (plan 14 decision 7). |
+| D142 | Documents' app permissions | **Added to the main GitHub App:** Contents and Pull requests read and write, and the `push` and `pull_request` events. Documents stay off for an installation until an org owner approves the upgrade (plan 14 decision 8). |
+| D143 | Document search | **Pinned documents' saved text is indexed beside issues,** as the default branch holds it. Drafts and open PRs aren't indexed (plan 14 decision 9). |
 
 ## Plan index and ordering (D51)
 

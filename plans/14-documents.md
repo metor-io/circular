@@ -4,20 +4,26 @@ Plan 14 adds documents: long-form Markdown that a team writes together in Circul
 specs, design notes, runbooks and meeting notes. It reuses plan 13's whole live-editing stack
 and gives it a second target.
 
-- **Documents are Markdown files in GitHub repos** (decision 1). GitHub stays the database:
-  a document is a file, and saving it makes a commit.
+- **Documents are Markdown files in the workspace's repos (D135).** GitHub stays the
+  database: a document is a file, and saving it makes a commit.
+- **A file browser plus pinned folders (D136).** The Docs section browses each repo's tree,
+  and any Markdown file in it opens in the live editor. Folders a workspace pins form its
+  curated Docs tree, which is mirrored and searched.
+- **Every change goes through a PR (D137, D140).** A document's first save, or its creation,
+  opens a branch and a draft PR for it. Every later save, rename, move or delete of that
+  document commits to the same branch. PRs are merged on GitHub, never by Circular.
 - **The same editor and the same session model.** A document has the description's
   live-styled editor, its collaborators' carets, its own undo, and its explicit Save with the
-  30-minute autosave (D129). Edits made on GitHub by a push merge into an open draft (D132).
-- **A Docs section in the workspace.** It has a tree of the workspace's documents, a page for
-  each, links between documents and issues, and search.
+  30-minute autosave (D129). Commits pushed to the document's branch on GitHub merge into an
+  open draft (D132). The first cut adds a headings outline and links between documents
+  (D138).
 - **The editor at document scale.** The `Editor` is fast enough for a description. A document
   can be 20 times longer, so metor's editor learns to reuse layout and paint only what shows
   (§5). This is the plan's main technical risk, so it is the first step and is measured.
 
 **Numbering.** The overview's plan index assigns 11 to comments, cycles and burndown, 12 to
-the CLI and 13 to live editing, so this is plan 14. Once settled, its decisions take
-D135 onward in `00-overview.md`.
+the CLI and 13 to live editing, so this is plan 14. Its decisions are D135–D143 in
+`00-overview.md`.
 
 ## Settled
 
@@ -30,137 +36,143 @@ From the D-log and plan 13:
   rebasing, the offline outbox and the cross-instance relay need no change. Only the
   per-target `match` arms are new: the write, the ingest, the size limit and the writer check.
 - **Explicit save with a safety net (D129).** Pressing Save is the only way text reaches
-  GitHub, apart from the autosave of a draft nobody is in.
+  GitHub, apart from the autosave of a draft nobody is in. For a document, "reaches GitHub"
+  means its PR branch (D137).
 - **Save identity (D130).** The presser is the commit's author. Every other contributor since
   the last save gets a `Co-authored-by:` trailer. An autosave commits as the latest
   contributor, falling back to earlier ones.
 - **Writers (D131).** For a file, a writer has push access to the repo, checked with the
   user's token and cached for 10 minutes.
-- **User-authored writes use the user's token (D3, D41).** GitHub enforces branch protection
-  and permissions.
+- **User-authored writes use the user's token (D3, D41).** GitHub enforces permissions,
+  required reviews and checks.
 - **The GUI rules (CLAUDE.md, D102).** Edit in place, leaving keeps what was typed, every menu
   is the Inspector, metor's shapes and the type scale, and writes show at once (D103).
 
 ## Decisions
 
-Each has options and a recommendation. None is settled yet.
+The user settled all nine on 2026-12-13, as D135–D143. The options are kept for the record.
 
-1. **Where documents live.**
-   - (a) **Markdown files in the workspace's repos.** *Recommended.* Documents version with
-     the code they describe, show on github.com, and can be reviewed in PRs. Plan 13 §11
-     assumed this.
-   - (b) The repos' GitHub wikis. A wiki is a git repo too, but GraphQL can't reach it, so
-     every read and write would clone over git. Wikis are also off by default in many orgs.
-   - (c) Circular's own objects. This is the simplest to build, but it breaks "GitHub is the
-     database", and the text would exist nowhere else.
+1. **Where documents live. D135: (a).**
+   - (a) **Markdown files in the workspace's repos.** Documents version with the code they
+     describe, show on github.com, and are reviewed in PRs.
+   - (b) The repos' GitHub wikis. GraphQL can't reach a wiki, so every read and write would
+     clone over git, and wikis are off by default in many orgs.
+   - (c) Circular's own objects. This breaks "GitHub is the database".
 
-2. **Which files are documents.**
-   - (a) **A folder per repo, chosen in workspace settings.** *Recommended.* It defaults to
-     `docs/` in each repo the workspace includes, and can be switched off per repo. Every
-     `.md` and `.markdown` file under it, at any depth, is a document.
-   - (b) Every Markdown file in the included repos. This would sweep in READMEs, changelogs,
-     vendored files and generated docs.
-   - (c) One repo per workspace that holds all its documents. This is tidy, but documents
-     then live apart from their code.
+2. **Which files are documents. D136: a file browser plus pinned folders.** The user asked for
+   a file browser; of the shapes offered, they chose a browser for opening any file plus
+   pinned folders for the curated tree.
+   - **The browser** shows each workspace repo's whole tree, read from GitHub on demand. Any
+     Markdown file opens in the live editor, wherever it is. Other files open on GitHub.
+   - **Pinned folders,** chosen per repo in workspace settings, form the Docs tree. Only
+     files under them are mirrored as `Document` objects, searched and listed as mentions.
+   - Considered:
+     - a browser with no pins, which would mirror every Markdown file;
+     - a browser used only in settings to pick the folders;
+     - a fixed `docs/` folder;
+     - every Markdown file;
+     - one docs repo per workspace.
 
-3. **How a Save reaches the default branch.**
-   - (a) **Commit straight to the default branch, falling back to a branch and PR when GitHub
-     refuses.** *Recommended.* Save means "GitHub has it now", as it does for issues. A
-     protected branch refuses the commit. The save then goes to a branch,
-     `circular/docs/<path-slug>`, with a draft PR. Later saves of that draft go to the same
-     branch until the PR merges or closes. The page shows "In review" with a link to the PR.
-   - (b) Always a branch and PR per editing session, with checkpoints squash-merged
-     (plan 13 §11). Every document change gets review, but publishing then always takes a
-     second step on GitHub, and drafts live on branches for days.
-   - (c) Always straight to the default branch, and a refusal is an error. This is the
-     simplest, but a team with protected branches couldn't use documents at all.
+3. **How a Save reaches the default branch. D137: always through a PR, one per document,
+   merged only on GitHub.**
+   - **Branch and PR.** A document's first save opens a branch, `circular/docs/<path-slug>`,
+     from the default branch's head, and a draft PR from it, as the presser.
+   - **Later saves.** Every later save and autosave of that document commits to the same
+     branch until the PR merges or closes.
+   - **Merging.** Circular shows the PR's number, state, review and check status, with a link.
+     Merging, approving and resolving conflicts happen on GitHub.
+   - Considered:
+     - committing straight to the default branch, with a PR only when branch protection
+       refuses;
+     - committing straight with no fallback;
+     - a Publish button in Circular that squash-merges the PR;
+     - one PR per person;
+     - one PR per workspace.
 
-4. **What the editor shows in the first cut.**
-   - (a) **Today's editor, plus an outline and links that work.** *Recommended.*
+4. **What the editor shows in the first cut. D138: (a).**
+   - (a) **Today's editor, plus an outline and links that work.**
      - The source stays visible and styled as in descriptions (D122).
      - An outline of headings sits beside the page.
-     - Relative links (`../design/sync.md`) open the document in Circular.
+     - Relative links open the document in Circular.
      - Tables stay monospace.
-     - Images show as their alt text, so nothing loads from other origins.
-   - (b) Also render tables as grids and show images. This needs block widgets in the editor
-     whose height isn't one line. A remote image loading would move text, which the "nothing
-     moves" rule forbids unless space is reserved first. It suits a later plan.
+     - Images show as their alt text.
+   - (b) Also render tables as grids and show images. This needs block widgets, and space
+     reserved for images so loading doesn't move text. It suits a later plan.
 
-5. **How the Docs section is organized.**
-   - (a) **A folder tree mirroring the paths, grouped by repo.** *Recommended.* A document's
-     name in the tree is its first heading, falling back to the file name. The path shows on
-     hover.
-   - (b) A flat list sorted by last edit, with folders as a filter. It is closer to Linear
-     Docs, but hides the structure the repo already has.
+5. **How documents are named. D139: titles in the pinned tree, file names in the browser.**
+   The pinned tree shows each document by its first heading, falling back to the file name,
+   with the path on hover. The browser shows real file names. Considered: file names
+   everywhere, and titles everywhere.
 
-6. **Create, rename, move and delete.**
-   - (a) **Each is its own commit, made at once, as the person who did it.** *Recommended.*
-     Creating commits a file holding `# <title>` and opens it. Renaming and moving rewrite
-     relative links to the document in its own folder tree, in the same commit.
-   - (b) Structural changes wait for the next Save. This would batch them, but leaves a tree
-     in Circular that GitHub doesn't have, with no one named for it.
+6. **Create, rename, move and delete. D140: through the document's PR.**
+   - **Create.** Creating a document opens its branch and draft PR with a commit holding
+     `# <title>`.
+   - **Rename, move and delete** are commits on the document's PR branch, opening one if
+     there is none, as the person who did them.
+   - **With an unsaved draft,** renaming or moving is refused until the draft is saved, since
+     the session's `Target` would change under it.
+   - Considered: direct commits to the default branch for structural changes.
 
-   Renaming or moving a document with an unsaved draft is refused until the draft is saved.
-   Otherwise the session's `Target` would change under it.
+7. **Links between documents and issues. D141: (a).**
+   - (a) **Only through the text.** Markdown links and `#123` references resolve as in
+     descriptions. A document lists the issues it links to, and an issue lists the pinned
+     documents that mention it ("Mentioned in"). Both lists come from the search index (§7).
+   - (b) Also a typed relation in the metadata block.
 
-7. **Links between documents and issues.**
-   - (a) **Only through the text.** *Recommended.* Markdown links and `#123` references
-     resolve as in descriptions. A document's page lists the issues it links to, and an
-     issue's page lists the documents that link to it ("Mentioned in"). Both lists come from
-     the search index (§7).
-   - (b) Also a typed relation in the metadata block (an issue's `docs = [...]`). This is
-     more structured, but it is another field to keep in step, and plain links carry the same
-     intent.
+8. **GitHub App permissions. D142: added to the main app.**
+   - **What's added:** Contents read and write, Pull requests read and write, and the `push`
+     and `pull_request` events.
+   - **Who approves.** An app's permissions are app-wide, so every installation gets GitHub's
+     prompt to approve the upgrade.
+   - **Until then,** documents stay off for that installation. Workspace settings shows why,
+     with the approval link.
+   - Considered: a second, optional "Circular Docs" app.
 
-8. **GitHub App permissions.**
-   - (a) **Ask for Contents read and write, and subscribe to `push`, only when a workspace
-     turns documents on.** *Recommended.* Existing installations need an org owner to approve
-     the new permission. Settings shows the link to do that, and the Docs section stays off
-     until GitHub reports the grant.
-   - (b) Add them to the app manifest for everyone. This is simpler, but every install asks
-     for write access to code, even where no one uses documents.
-
-9. **Search.**
-   - (a) **Index documents beside issues (plan 06), saved text only.** *Recommended.* Results
-     get a "Doc" kind, and the palette finds documents by title. Drafts aren't indexed, as for
-     descriptions (plan 13 §6.2).
-   - (b) Leave documents out of search for now.
+9. **Search. D143: (a).**
+   - (a) **Index pinned documents' saved text beside issues (plan 06),** as the default
+     branch holds it. Results get a "Doc" kind, and the palette finds documents by title.
+     Drafts and open PRs aren't indexed.
+   - (b) Leave documents out of search.
 
 ## 1. Shape
 
 ```
-GitHub repo docs/ ──push webhook──▶ sync: tree diff ──▶ Document objects ─▶ replica, routing
-        ▲                                   │
-        │ createCommitOnBranch              └──▶ Live::observed (open drafts merge, D132)
-        │ (expectedHeadOid)
-   live::save, RepoFile arm ◀── Save / autosave ◀── doc session ◀── editor (plan 13 stack)
+                         ┌──────── browser: trees read on demand ───────┐
+GitHub repo ──push──▶ sync: pinned-folder diff ──▶ Document objects ──▶ replica, search
+    ▲   ▲                 │
+    │   └──pull_request───┴──▶ Review state on the doc object (open / merged / closed)
+    │
+    │ createCommitOnBranch (expectedHeadOid) on circular/docs/<path>
+    └── live::save, RepoFile arm ◀── Save / autosave ◀── doc session ◀── editor
 ```
 
-- **Mirrored:** a `Document` object per file. It holds the path, title, blob, commit and
-  last author, but never the text. The tree is kept current from `push` webhooks, with a
-  reconciliation pass behind them.
-- **Live:** a `doc` object per edited file, keyed by `Target::RepoFile`, exactly as plan 13
-  keys issue bodies.
-- **Read on open:** a document's text is read when a page opens and held while it is shown,
-  as issue bodies are (plan 04 §5.4).
+- **Mirrored:** a `Document` per file under a pinned folder, from the default branch. It
+  holds the path, title, blob, commit and last author, but never the text.
+- **On demand:** the browser's trees and any file's text, read from GitHub when shown and
+  cached briefly. A Markdown file outside the pinned folders can be edited, but it isn't
+  mirrored, searched or listed in mentions.
+- **Live:** a `doc` object per edited file, keyed by `Target::RepoFile`. Its `branch` is the
+  document's PR branch once one exists, and the default branch before.
 
 ## 2. Model (`circular-types`)
 
 ### 2.1 The `Document` kind
 
 ```rust
-/// A Markdown file the workspace shows as a document (plan 14). Mirrored from the repo's
-/// default branch; the text is read when a page opens.
+/// A Markdown file under a pinned folder (plan 14, D136), mirrored from the repo's default
+/// branch. The text is read when a page opens.
 pub struct Document {
     pub repo: RepoId,
     /// The path in the repo, such as `docs/design/sync.md`.
     pub path: String,
-    /// The first heading, else the file name without its extension.
+    /// The first heading, else the file name without its extension (D139).
     pub title: String,
     /// The git blob and commit the mirror last read.
     pub blob: String,
     pub commit: String,
     pub size: u64,
+    /// The file's line-ending style, BOM and final newline, restored on write.
+    pub style: TextStyle,
     /// The last commit's author, when GitHub knows them as a user.
     pub updated_by: Option<UserId>,
     pub updated_at: DateTime<Utc>,
@@ -171,118 +183,179 @@ spec!(Document, Document, DocumentId, unscoped);
 - **Identity.** A `Document` is keyed `docf_<ULID>`, with a unique index on `(repo, path)`.
   A git blob's node id changes with every edit, so it can't be the key.
 - **Renames.** A push that deletes one path and adds another with the same blob is a rename.
-  The object keeps its id and gets the new path, so links to its page keep working. Any other
-  delete deletes the object.
-- **Workspace scope.** A workspace's documents are those under its repos' document folders
-  (decision 2). They are computed from `Workspace.docs` at query time and never copied into
-  the object, so changing the folder doesn't rewrite every document.
+  The object keeps its id and gets the new path. Any other delete deletes the object.
+- **Workspace scope.** A workspace's documents are those under its pinned folders, computed
+  from `Workspace.docs` at query time.
 
-### 2.2 Workspace settings
+### 2.2 The review on the `doc` object
+
+A file's `doc` object (plan 13 §6.1) gains its PR (D137):
+
+```rust
+pub struct Review {
+    pub branch: String,
+    pub pr: u64,
+    pub url: String,
+    pub state: ReviewState,       // Draft, Open, Merged, Closed
+    pub mergeable: Option<bool>,  // GitHub's answer; None while it computes
+    pub checks: Option<CheckState>,
+    pub approved: bool,
+    pub opened_by: UserId,
+}
+```
+
+The field is `Doc.review: Option<Review>`, set by the first save or by creation and kept
+current from `pull_request`, `pull_request_review` and `check_suite` webhooks. A merged or
+closed review stays until the next save opens a new one, so the page can say what happened.
+
+### 2.3 Workspace settings
 
 ```rust
 pub struct DocsConfig {
-    /// Folders by repo; a repo absent here uses `docs/`. An empty list turns it off.
-    pub folders: BTreeMap<RepoId, Vec<String>>,
+    /// Pinned folders by repo; none pinned leaves only the browser.
+    pub pinned: BTreeMap<RepoId, Vec<String>>,
     pub enabled: bool,
 }
 ```
 
-The field is `Workspace.docs: Option<DocsConfig>`. `None` means documents are off, which is
-the default. The wire golden for `Workspace` grows by one optional field.
+- **The field** is `Workspace.docs: Option<DocsConfig>`. `None` means documents are off,
+  which is the default.
+- **Turning documents on** pins `docs/` in each repo that has one (gap-fill 1).
+- **The golden.** The wire golden for `Workspace` grows by one optional field.
 
-### 2.3 Wire
+### 2.4 Wire
 
 - **Snapshot.** `SnapshotLine::Document` and `AnyEvent::Document` carry the workspace's
-  documents. The snapshot also carries their `doc` objects, as it does for issue bodies.
-- **Reading a document.** `GET …/docs/{document}` returns `{ document, text }`, read from
-  GitHub at the mirrored blob.
-- **Commands.** `POST …/docs` creates a document from `{ repo, folder, title }`.
-  `PATCH …/docs/{document}` renames or moves one with `{ path }`. `DELETE …/docs/{document}`
-  deletes one. Each answers with the `Document` once GitHub has the commit.
-- **Saving.** The existing save route serves files unchanged:
-  `POST …/docs/{doc}/save { epoch, through }` (plan 13 §3.2).
+  pinned documents, and the snapshot carries their `doc` objects.
+- **Browsing.** `GET …/repos/{repo}/tree?path=` lists one folder: names, kinds, sizes and
+  whether each is a Markdown file. It is read from GitHub with the user's token and cached
+  for 30 s.
+- **Reading a file.**
+  - `GET …/repos/{repo}/files?path=` returns `{ document?, text, blob, branch, style }`.
+  - It reads the document's PR branch when one is open, and the default branch otherwise.
+  - A pinned file also returns its `Document`.
+- **Commands (D140).** Each answers once GitHub has the commit, with the `doc` object and its
+  `review`:
+  - `POST …/docs` creates a document from `{ repo, folder, title }`;
+  - `POST …/docs/move` renames or moves one with `{ repo, from, to }`;
+  - `POST …/docs/delete` deletes one with `{ repo, path }`.
+- **Saving.** The save route serves files unchanged: `POST …/docs/{doc}/save
+  { epoch, through }` (plan 13 §3.2). Its answer carries the `review`.
 - **New codes (3xxx and 4xxx):**
-  - `doc_in_review`: a save went to a PR branch;
   - `doc_path_taken`;
-  - `doc_has_draft`: rename or delete while a draft is unsaved;
-  - `docs_not_permitted`: the app lacks Contents access.
+  - `doc_has_draft`: a move or delete while a draft is unsaved;
+  - `docs_not_permitted`: the installation hasn't approved Contents or Pull requests;
+  - `doc_not_markdown`.
 
 ## 3. Sync (`circular-github`, `circular-server::sync`)
 
 - **Queries.**
-  - `DocumentTree`: REST `GET /repos/{o}/{r}/git/trees/{sha}?recursive=1`, filtered to the
-    folders.
-  - `DocumentBlob`: GraphQL `object(oid:)`, which gives `text`, `byteSize` and `isBinary`.
+  - `Tree`: REST `GET /repos/{o}/{r}/git/trees/{sha}`, with `?recursive=1` per pinned
+    folder for the mirror, and one level at a time for the browser.
+  - `Blob`: GraphQL `object(oid:)`, which gives `text`, `byteSize` and `isBinary`.
   - `ViewerPermission`: `repository.viewerPermission`. A writer is `WRITE`, `MAINTAIN` or
     `ADMIN`.
-- **`push` webhook, default branch only.**
-  1. Diff the commits' `added`, `modified` and `removed` paths against the folders.
-  2. For each changed document, read its new blob and title, update the object, and call
-     `Live::observed` (§4.3).
-  3. Pair renames by blob.
-- **Reconciliation.** A daily pass and the workspace bootstrap read the whole tree and repair
-  the mirror, as plan 02's reconciliation does for issues. A truncated tree (over 100,000
-  entries) falls back to listing each folder.
+  - `PullRequest`: state, `mergeable`, review decision and the head's check rollup.
+- **`push` webhooks.**
+  - **To the default branch.** Diff the commits' `added`, `modified` and `removed` paths
+    against the pinned folders. For each changed document, read its new blob and title and
+    update the object. Pair renames by blob.
+  - **To a `circular/docs/…` branch with a session.** Hand the new text to `Live::observed`
+    (§4.3), so a commit pushed to the PR on GitHub merges into the draft.
+- **`pull_request` webhooks** on `circular/docs/…` heads update `Doc.review`. Merged and
+  closed are §4.4. `pull_request_review` and `check_suite` refresh `approved` and `checks`.
+- **Reconciliation.** A daily pass and the workspace bootstrap read the pinned folders' trees
+  and every open `circular/docs/…` PR, and repair the mirror and reviews, as plan 02's
+  reconciliation does for issues.
 - **What becomes a document.**
   - **Binary or huge files.** A file that `isBinary` or is over `[server.live]
-    max_file_bytes` (1 MiB) is mirrored but marked read-only. Its page says why.
+    max_file_bytes` (1 MiB) is read-only, and its page says why.
   - **Line endings, BOM, final newline.** CRLF is converted to LF on read, and the file's
-    style is restored on write. A BOM and a missing final newline are kept the same way. The
-    session works in LF without a BOM. `Document` records the style.
-- **The fake.** `FakeGitHub` grows trees, blobs, `createCommitOnBranch` with head checks,
-  branch protection that refuses direct commits, PR creation, `push` deliveries and
-  `viewerPermission`.
+    style is restored on write, as are a BOM and a missing final newline. The session works
+    in LF without a BOM.
+- **The fake.** `FakeGitHub` grows:
+  - trees and blobs;
+  - branches, and `createCommitOnBranch` with head checks;
+  - draft PRs and their states;
+  - merging and closing a PR, as a test's stand-in for github.com;
+  - `push` and `pull_request` deliveries;
+  - `viewerPermission`.
 
 ## 4. Live documents for files (`circular-server::live`)
 
 ### 4.1 Routing and joining
 
-- **Allowed targets.** A stream may join a `Target::RepoFile` whose `Document` is in its
-  workspace (§2.1). The Watcher keeps the workspace's document paths beside its issue set.
-  `branch` is the default branch, or the review branch while one is open (§4.2).
-- **Opening text.** A new session starts from the blob at `Document.blob`. `GithubVersion`
-  for files is `RepoFile { commit, blob }`, as plan 13 defined it.
+- **Allowed targets.** A stream may join a `Target::RepoFile` for a Markdown file in one of
+  its workspace's repos, pinned or not (D136). The Watcher checks the repo against the
+  workspace and the path's extension. The `doc` object exists from the first join, as for
+  issues.
+- **The branch.** The target's `branch` is the default branch until the document's first
+  save, then its PR branch. Opening the branch is §4.2's step 1, and it moves the session's
+  target in one `Tx`. Participants get `DocClosed { snapshot }` and rejoin on the new
+  target, which plan 13's rejoin already merges.
+- **Opening text.** A new session starts from the file at the target branch's head, so a
+  document with an open PR opens with the PR's text. `GithubVersion::RepoFile { commit,
+  blob }` is the version.
 - **Size.** The limit is `max_file_bytes` for files and `MAX_BODY_CHARS` for issue bodies:
   one more arm in `Room::limit`.
 - **Writers.** A writer has `viewerPermission` in `WRITE`, `MAINTAIN` or `ADMIN`, cached for
-  10 minutes, as for issues.
+  10 minutes. Opening a branch needs the same.
 
 ### 4.2 Saving a file
 
 This is the `RepoFile` arm of `Live::write` (plan 13 §7.2), with the same lease, text-at-seq
 and contributor bookkeeping.
 
-1. **Commit.** `createCommitOnBranch` on the target branch carries one addition: the path,
-   with the text in the file's line-ending style.
+1. **Open the review if there is none, or if the last one merged or closed.**
+   - Create `circular/docs/<path-slug>` from the default branch's head, with `createRef` as
+     the presser. If that branch exists from a merged or closed review, the name gets a
+     `-2`, `-3` suffix.
+   - Commit the save there (step 2).
+   - Open a draft PR from it as the presser, titled `Docs: <title>` and listing the
+     contributors.
+   - Record `review`.
+2. **Commit.** `createCommitOnBranch` on the PR branch carries one addition: the path, with
+   the text in the file's style.
    - `expectedHeadOid` is the branch head the save last saw.
    - The message is `Update <path>`, with a body of `Co-authored-by:` trailers for the other
      contributors.
    - A trailer needs an address: `<databaseId>+<login>@users.noreply.github.com`. `User`
      gains `database_id`, read by sync.
-2. **The head moved** (another commit landed). Read the file at the new head.
-   - If its blob is the one `synced` names, only other files changed: retry on the new head,
-     up to 3 times.
+3. **The head moved.** Someone pushed to the PR branch on GitHub, or GitHub merged the base
+   into it. Read the file at the new head.
+   - If its blob is the one `synced` names, retry on the new head, up to 3 times.
    - If it changed, merge it in with `observed` and answer `doc_changed`, as for issues.
-3. **Branch protection refused the commit** (decision 3a).
-   - Create `circular/docs/<path-slug>` from the head, commit there, and open a draft PR,
-     titled with the document's title and listing the contributors.
-   - The `doc` object records `review: { branch, pr, url }`, and the session's target branch
-     becomes the review branch.
-   - The answer is `doc_in_review`. The page shows "In review" with the PR's link.
-   - When sync sees the PR merged or closed (`pull_request` webhook), the review ends and the
-     session rebases onto the default branch, as an ingest does.
-4. **Record** `synced = RepoFile { commit, blob }` and push a `Save`, exactly as for issues.
+4. **Record** `synced = RepoFile { commit, blob }`, and push a `Save` that carries the PR
+   number, exactly as for issues.
 
-The autosave is unchanged, and so is its fallback chain (D130). An autosave refused by branch
-protection goes to review like a Save.
+The autosave is unchanged, and so is its fallback chain (D130). An autosave can open the
+review, named for the contributor it commits as.
 
 ### 4.3 Ingesting a push
 
 `Live::observed(doc, text)` is already generic. The push handler calls it with the new text
-and `RepoFile { commit, blob }`. The tick's prose check becomes a `match` on the target:
+and `RepoFile { commit, blob }` when the push is to the session's branch. The tick's check
+becomes a `match` on the target:
 
 - **Issues:** compare `Issue.prose`, as now.
-- **Files:** compare `Document.blob` with `synced`.
+- **Files:** compare the branch head's blob with `synced`. The tick reads this only for
+  sessions, since unpinned files have no mirror.
+
+### 4.4 When the PR merges or closes
+
+- **Merged.** The document's text is on the default branch, as GitHub merged it.
+  - With no session, there's nothing to do.
+  - With a session, its target moves back to the default branch, and the merged text is
+    ingested like a push, so anything typed since the last save stays a draft.
+  - The page shows "Merged in #12", and the next save opens a new review.
+- **Closed unmerged.** The branch keeps its commits, and nothing in Circular is discarded.
+  - The session's target moves back to the default branch. The default branch's text is
+    ingested as GitHub's, so the closed PR's changes show as the draft's unsaved changes.
+  - The page shows "#12 was closed", with the link. Saving opens a new review with the
+    changes.
+  - Discarding them is an edit like any other.
+- **Conflicts with the base** are GitHub's to resolve: `mergeable: false` shows as "Has
+  conflicts" with the link. Circular never rebases or merges a review branch itself.
 
 ## 5. The editor at document scale (metor-gpui)
 
@@ -304,8 +377,7 @@ in a release wasm build.
    and measure and prepaint share one layout. This is likely most of the win, since shaping
    dominates.
 2. **Paint only what shows.** Rows outside the window's content mask aren't painted, and
-   hitboxes and listeners cover only the visible rows. The page scrolls in its container, as
-   the issue view does.
+   hitboxes and listeners cover only the visible rows.
 3. **Re-parse only what changed.**
    - Find the changed range's enclosing top-level blocks: a run of lines between blank lines
      outside fences, widened to any fence it touches.
@@ -313,76 +385,93 @@ in a release wasm build.
      `Highlight`.
    - Fall back to a full parse when the edit opens or closes a fence.
 4. **Long documents in the CRDT.** `text::Doc` keeps fragments in a `Vec`, so an edit costs
-   O(fragments). A long session can reach tens of thousands of fragments. The benchmark also
-   times `Doc::edit` and `Doc::apply` at 100,000 fragments. If they miss the budget, fragments
-   move to a B-tree with summed lengths, as Zed's `SumTree` does. That would be a separate
-   change behind the same API.
+   O(fragments). The benchmark also times `Doc::edit` and `Doc::apply` at 100,000 fragments.
+   If they miss the budget, fragments move to a B-tree with summed lengths, as Zed's
+   `SumTree` does, behind the same API.
 
-The idle view and the issue description get all of this for free.
+The issue description gets all of this for free.
 
 ## 6. The GUI (`circular-ui`)
 
 ### 6.1 The Docs section
 
-- **Sidebar and routes.** A sidebar item, **Docs**, goes to `Route::Docs { ws, path }`:
-  `/{ws}/docs` and `/{ws}/docs/{repo}/{path…}`. It shows only when documents are on.
-- **The left column is the tree** (decision 5a).
-  - Repos sit at the top level, then folders, then documents, by title.
-  - Folders collapse.
-  - A document with an unsaved draft has plan 13's draft mark. One in review has a small
-    "In review" pill.
+- **Sidebar and routes.** A sidebar item, **Docs**, goes to `Route::Docs { ws, at }`:
+  - `/{ws}/docs` for the pinned tree;
+  - `/{ws}/docs/{repo}/{path…}` for a file or folder.
+
+  It shows when documents are on.
+- **The left column** has two parts.
+  - **Pinned** is the curated tree: repos, then pinned folders, then documents by title
+    (D139).
+    - A document with an unsaved draft has plan 13's draft mark.
+    - One with an open review has a small pill with its PR number.
+  - **Browse** lists each workspace repo, and expands into its folders one level at a time,
+    by file name (D139).
+    - Markdown files open in the editor. Other files open on GitHub.
+    - A folder's menu pins or unpins it, for members allowed to change workspace settings.
 - **The page.**
   - The editor runs full height at the issue description's width (760), on `PROSE`.
   - The outline of headings sits on the right, as the properties column does, and folds
     away the same way. Clicking an entry scrolls to it.
+  - For a pinned document, the outline column also lists **Linked issues** (D141).
 - **The header** shows the path, the participants' avatars (plan 13 §8), "Open on GitHub",
-  and the review PR when there is one.
-- **The draft pill** is the same "Unsaved changes (⌘S)" pill in the bottom-right corner,
-  plus "In review" while a review branch is open.
-- **The editor.** There's no separate title field: the first heading is the title. A
-  document opens in the editor, with the caret where it was clicked. A page with no
-  participants shows the static element until it is clicked, as a description does.
+  and the review.
+- **The review** reads "Draft PR #12", "In review #12", "Approved", "Checks failing", "Has
+  conflicts", "Merged in #12" or "#12 was closed". Each links to the PR, and Circular never
+  merges (D137).
+- **The draft pill** is the same "Unsaved changes (⌘S)" pill in the bottom-right corner. Save
+  commits to the review branch, opening it if needed.
+- **The editor.** There's no separate title field: the first heading is the title. A page
+  with no participants shows the static element until clicked, as a description does.
+- **Unpinned files.** An unpinned Markdown file opens the same page, with a note that it
+  isn't pinned (so it isn't searched), and a Pin folder action.
 
-### 6.2 Commands
+### 6.2 Commands (D140)
 
-- **New document.** In the palette and the tree's "+" menu, it asks for a title in the
-  Inspector, then a folder. It creates the file as `<folder>/<slug>.md` and opens it with
-  the caret after the heading.
-- **Rename and Move** are in the palette and the tree's context menu. They are refused while
-  the document has an unsaved draft.
-- **Delete** asks once, then commits.
+- **New document.** In the palette and the "+" menu on a pinned folder or a browsed folder,
+  it asks for a title in the Inspector. It then creates `<folder>/<slug>.md` on a new review
+  branch with a draft PR, and opens it with the caret after the heading.
+- **Rename and Move** are in the palette and the context menus. Each commits on the
+  document's review branch, opening one if needed. They are refused while the document has an
+  unsaved draft.
+- **Delete** asks once, then commits the deletion on the review branch. The document stays
+  listed, struck through, until the PR merges.
 
-Each command shows at once through the pending overlay, rolls back on failure, and names the
-person in the commit (decision 6).
+Each command shows at once through the pending overlay, and rolls back on failure.
 
 ### 6.3 Links
 
-- **Relative links** to documents open their pages. Links to other files in the repo open on
-  GitHub.
+- **Relative links** to Markdown files open them in Circular. Links to other repo files open
+  on GitHub.
 - **Issue references** (`#123`, `owner/repo#1`) open the issue.
-- **Mentions.** An issue's page gains a **Mentioned in** section, listing the documents that
-  link to it. A document's outline column lists **Linked issues**.
+- **Mentioned in.** An issue's page gains a **Mentioned in** section listing pinned
+  documents that link to it (D141).
 
-## 7. Search
+## 7. Search (D143)
 
-- **Indexed text.** The indexer (plan 06) indexes each `Document`'s saved text, split into
-  chunks at headings for the vectors.
-- **Results.** They carry a `Document` kind and open the page at the matching heading.
-- **Links.** The index also stores each document's issue references and relative links. Those
+- **What's indexed.** The indexer (plan 06) indexes each pinned `Document`'s text as the
+  default branch holds it, split into chunks at headings for the vectors. Drafts and review
+  branches aren't indexed, so search shows what's published.
+- **Results.** They carry a `Document` kind and open the page at the matching heading. The
+  palette finds documents by title.
+- **Links.** The index stores each document's issue references and relative links. Those
   feed §6.3's lists without a separate table.
 
 ## 8. Failure modes
 
 | Failure | Behavior |
 | --- | --- |
-| The app lacks Contents access | Docs stays off. Settings shows the permission and the approval link. Saving answers `docs_not_permitted`. |
-| Branch protection | The save goes to a review branch and PR (§4.2). |
+| The installation hasn't approved Contents or Pull requests | Docs stays off. Settings shows the missing permission and the approval link. Saving answers `docs_not_permitted`. |
+| Push to the PR branch on GitHub during a session | Merged into the draft (§4.3). |
 | Head moved during a save | Retry if the file didn't change; merge and answer `doc_changed` if it did. |
-| File deleted on GitHub during a session | The draft stays. The page says "Deleted on GitHub", and Save re-creates the file. |
-| File renamed on GitHub during a session | The `Document` keeps its id. The session's target moves with it in one `Tx`, and its participants rejoin. |
+| The PR has conflicts | "Has conflicts" with the link. GitHub resolves them, and the next push to the branch is ingested. |
+| The PR is merged or closed with a session open | §4.4. Nothing typed is lost. |
+| The review branch was deleted on GitHub | The review is marked closed (§4.4), and the next save opens a new one. |
+| File deleted on GitHub during a session | The draft stays. The page says "Deleted on GitHub", and Save re-creates the file on the review branch. |
+| File renamed on the default branch during a session | The `Document` keeps its id. The session's target moves with it in one `Tx`, and its participants rejoin. |
 | Binary or too large | Read-only page, with the reason. |
-| A huge tree | Per-folder listing; no recursive read. |
-| Co-author with no `databaseId` | Their trailer is left out, since GitHub can't match it to them without one. They're still listed in the `Save`. |
+| A huge tree | Pinned folders are read one at a time, and the browser one level at a time. |
+| A co-author with no `databaseId` | Their trailer is left out, since GitHub can't match it to them without one. They're still listed in the `Save`. |
 
 ## 9. Steps
 
@@ -391,14 +480,19 @@ Each step ships on its own.
 1. **The editor at scale.** Write the §5 benchmark, set the budget, then build §5's fixes in
    order until it's met, in metor-gpui with tests. Descriptions benefit at once.
 2. **The model and sync.**
-   - The `Document` kind, `Workspace.docs` and the migration.
-   - The app permission and the `push` webhook.
-   - Tree reconciliation and blob reads.
+   - The `Document` kind, `Workspace.docs`, `Doc.review` and the migration.
+   - The app permissions and the new webhooks.
+   - Pinned-folder reconciliation, blob reads and PR state.
    - The fake GitHub.
-   - The settings that turn documents on and choose folders.
-3. **Live files.** Routing, the `RepoFile` save arm with the head check and the review
-   fallback, push ingest, the writer check, size limits and line-ending style.
-4. **The Docs section.** Tree, page, outline, commands, links and draft marks.
+   - Settings to turn documents on and pin folders, including the approval prompt.
+3. **Live files.**
+   - Routing for any Markdown file in a workspace repo.
+   - The `RepoFile` save arm, with the review branch, the PR and the head check.
+   - Ingest from pushes to review branches.
+   - Merged and closed reviews.
+   - The writer check, size limits and line-ending style.
+4. **The Docs section.** The pinned tree and the browser, the page and its outline, the
+   review header, commands, links and draft marks.
 5. **Search and links.** Indexing, results, "Mentioned in" and "Linked issues".
 
 ## 10. Tests
@@ -406,51 +500,60 @@ Each step ships on its own.
 - **Benchmarks** (`metor-gpui`, criterion): keystroke, Enter and paste at four sizes; the
   CRDT at 100,000 fragments. They're kept in CI as a regression check on the budget.
 - **`db_docs_`:**
-  - push diffs, including a rename by blob;
-  - reconciliation repairs;
-  - folders turning on and off;
+  - pinned-folder push diffs, including a rename by blob;
+  - reconciliation repairs documents and reviews;
+  - pinning and unpinning;
   - binary and oversize files;
   - CRLF, BOM and final-newline round trips.
 - **`db_api_docs_`:**
-  - create, rename and delete as commits by the actor;
-  - read on open;
-  - routing refuses a file outside the workspace.
+  - browsing a tree;
+  - reading a pinned and an unpinned file;
+  - create opens a branch and a draft PR;
+  - move and delete commit on the review branch;
+  - routing refuses a file outside the workspace's repos.
 - **`db_api_live_file_`:**
-  - a Save commits with co-author trailers;
-  - a head that moved on another file retries;
-  - a head that moved on the same file answers `doc_changed` and merges;
-  - a protected branch goes to review;
-  - a merged PR ends the review;
+  - the first save opens a branch and draft PR as the presser;
+  - the second save commits to it with co-author trailers;
+  - a push to the branch on GitHub merges into the draft;
+  - a moved head on the same file answers `doc_changed`;
+  - merging the PR moves the session to the default branch and keeps unsaved text;
+  - closing it leaves the closed PR's changes as the draft;
   - autosave commits as the latest contributor;
   - a reader can't type.
 - **`db_ui_docs_`:**
-  - the tree and the page;
-  - a new document opens at its heading;
+  - the pinned tree and the browser;
+  - a new document opens at its heading, with "Draft PR" in the header;
   - the pill saves;
   - a relative link opens the linked page;
   - "Mentioned in" on an issue.
 
 ## 11. Acceptance criteria
 
-- A team turns on documents for a workspace, and its repos' `docs/` folders show as a tree.
-- Two people edit one document at once, see each other's carets, and Save once. GitHub then
-  has one commit by the presser, with the other as co-author.
-- A push to the file while it's open merges into the draft without losing anyone's text.
-- On a protected default branch, Save opens a draft PR, and merging it ends the review.
+- A team turns on documents, approves the app's new permissions, and their repos' `docs/`
+  folders show as the pinned tree. Any other Markdown file opens from the browser.
+- Two people edit one document at once and see each other's carets. One saves, and GitHub
+  has a draft PR whose commit names the presser, with the other as co-author.
+- A push to that PR's branch while the page is open merges into the draft without losing
+  anyone's text.
+- Merging the PR on GitHub shows "Merged in #N", and the next save opens a new PR.
 - Typing in a 100 KB document stays within the §5 budget in the browser.
-- Search finds a document by a phrase in its body, and an issue lists the documents that
-  mention it.
+- Search finds a pinned document by a phrase in its published text, and an issue lists the
+  pinned documents that mention it.
 
 ## Gap-fills (flag any you disagree with)
 
-1. **Titles come from the first heading.** There is no front matter and no separate title
+1. **Turning documents on pins `docs/`** in each repo that has one. Nothing else is pinned by
+   default.
+2. **Titles come from the first heading.** There is no front matter and no separate title
    field.
-2. **New files are named `<slug>.md`** from the title, with `-2`, `-3` and so on on a
-   collision.
-3. **Only the default branch is mirrored.** Documents on other branches don't appear, except
-   a review branch Circular itself opened.
-4. **One file per Save commit.** The schema allows several files in one commit, but a
-   multi-file Save would need a UI for choosing them. That waits for a need.
+3. **New files are named `<slug>.md`** from the title, with `-2`, `-3` and so on on a
+   collision. Review branches are `circular/docs/<path-slug>`, suffixed the same way.
+4. **One file per review.** Each document has its own branch and PR (D137), so a Save never
+   carries other documents.
+5. **Pinning is a workspace setting,** so it follows the settings permission (admins).
+   Browsing and editing are for every member who is a writer on GitHub.
+6. **The browser shows the default branch,** plus each document's review branch when it has
+   one open. Other branches aren't browsable.
 
 ## Risks and open questions
 
@@ -458,8 +561,11 @@ Each step ships on its own.
   the line cache doesn't fix it, step 1 grows.
 - **App permission upgrades** need an org owner. Until one approves, documents stay off for
   every workspace on that installation.
-- **Large monorepos.** Recursive tree reads are capped at 100,000 entries. The per-folder
-  fallback is slower but bounded by the document folders.
-- **Review branches can go stale** if a PR is never merged. A review older than
-  `[server.live] review_stale_days` (14) shows a warning on the page. Circular never closes a
-  PR by itself.
+- **Many open PRs.** One PR per document (D137) means a busy team can have dozens of open
+  documentation PRs. The pinned tree shows which documents have open reviews, but merging
+  them is on GitHub. A later plan could add a "Reviews" list.
+- **Stale reviews.** A review older than `[server.live] review_stale_days` (14) shows a
+  warning on its page. Circular never closes a PR by itself.
+- **Large monorepos.** Recursive tree reads are capped at 100,000 entries. Pinned folders are
+  read one by one, and the browser one level at a time, so the cap only bounds a single huge
+  folder.
