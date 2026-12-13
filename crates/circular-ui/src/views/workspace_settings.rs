@@ -48,6 +48,9 @@ struct Draft {
     auto_add: BTreeSet<RepoId>,
     statuses: Vec<StatusOption>,
     default_done: Option<OptionId>,
+    /// Documents (plan 14): whether they're on, and which repos hold them. Folders are pinned
+    /// from the Docs section.
+    docs: circular_types::DocsConfig,
 }
 
 impl Draft {
@@ -57,6 +60,7 @@ impl Draft {
             auto_add: w.auto_add_repos.iter().cloned().collect(),
             statuses: w.statuses.clone(),
             default_done: w.default_done.clone(),
+            docs: w.docs.clone().unwrap_or_default(),
         }
     }
 }
@@ -239,6 +243,7 @@ impl WorkspaceSettingsPage {
             slug: slug.clone(),
             estimate_scale: Some(draft.estimate_scale),
             auto_add_repos: Some(draft.auto_add.iter().cloned().collect()),
+            docs: (current.spec.docs.clone().unwrap_or_default() != draft.docs).then(|| draft.docs.clone()),
             ..Default::default()
         };
         self.request(
@@ -457,6 +462,7 @@ impl WorkspaceSettingsPage {
             .map(|r| (r.id.clone(), format!("{}/{}", r.spec.owner, r.spec.name)))
             .collect();
         repos.sort_by(|a, b| a.1.cmp(&b.1));
+        let doc_repos = repos.clone();
         let chosen = SCALES.iter().position(|(s, _)| *s == draft.estimate_scale);
         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
         let this = cx.entity().downgrade();
@@ -485,6 +491,34 @@ impl WorkspaceSettingsPage {
             .into_any_element()
         })
         .collect::<Vec<_>>();
+        let this = cx.entity().downgrade();
+        let docs_on = choice("docs-on", &["Off", "On"], Some(usize::from(draft.docs.enabled)), admin, cx, move |ix, _, cx| {
+            let _ = this.update(cx, |page, cx| {
+                if let Some(d) = &mut page.draft {
+                    d.docs.enabled = ix == 1;
+                }
+                cx.notify();
+            });
+        });
+        let docs_repos = draft.docs.enabled.then(|| {
+            doc_repos.into_iter().map(|(id, name)| {
+                let on = draft.docs.repos.contains_key(&id);
+                let this = cx.entity().downgrade();
+                choice("docs-repo", &[&name], on.then_some(0), admin, cx, move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |page, cx| {
+                        if let Some(d) = &mut page.draft
+                            && d.docs.repos.remove(&id).is_none()
+                        {
+                            d.docs.repos.insert(id, Vec::new());
+                        }
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+            })
+            .collect::<Vec<_>>()
+        });
         let (name, slug) = (self.input(NAME, admin, window, cx), self.input(SLUG, admin, window, cx));
         div()
             .flex()
@@ -497,6 +531,13 @@ impl WorkspaceSettingsPage {
             .child(heading("Auto-add repositories", cx))
             .child(note("New issues in these repositories are added to the Project automatically.", cx))
             .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(auto_add))
+            .child(heading("Documents", cx))
+            .child(note("Markdown files in these repositories open as documents. Saving commits to a draft pull request; merging stays on GitHub.", cx))
+            .child(row("Documents", docs_on, cx))
+            .when_some(docs_repos, |col, repos| {
+                col.child(note("Pin folders from Docs, with a folder's menu. Turning documents on pins each repository's docs folder.", cx))
+                    .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos))
+            })
             .when(admin, |col| {
                 col.child(
                     div().mt(px(12.0)).child(

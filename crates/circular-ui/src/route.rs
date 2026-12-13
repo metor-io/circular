@@ -108,6 +108,22 @@ pub struct IssuePath {
     pub number: u64,
 }
 
+/// A file or folder in a docs repo (plan 14 §6.1): `owner/repo` and the path from its root.
+/// An empty path is the repo itself.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DocPath {
+    pub owner: String,
+    pub repo: String,
+    pub path: String,
+}
+
+impl DocPath {
+    /// Whether the path names a Markdown file rather than a folder.
+    pub fn is_file(&self) -> bool {
+        circular_types::Document::is_markdown(&self.path)
+    }
+}
+
 /// A page of the app.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -151,6 +167,11 @@ pub enum Route {
         ws: Slug,
         tab: SettingsTab,
     },
+    /// The Docs section (plan 14): the pinned tree, and the file or folder `at` names.
+    Docs {
+        ws: Slug,
+        at: Option<DocPath>,
+    },
     /// Nothing is at this path.
     NotFound(String),
 }
@@ -162,6 +183,7 @@ pub enum Section {
     Issues,
     Board,
     Timeline,
+    Docs,
     Settings,
     Account,
     None,
@@ -186,6 +208,7 @@ impl Route {
             | Self::Timeline { ws, .. }
             | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
+            | Self::Docs { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => Some(ws),
             _ => None,
         }
@@ -201,6 +224,7 @@ impl Route {
             | Self::Timeline { ws, .. }
             | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
+            | Self::Docs { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => *ws = slug,
             _ => {}
         }
@@ -214,6 +238,7 @@ impl Route {
             Self::Board { .. } => Section::Board,
             Self::Timeline { .. } | Self::Chart { .. } => Section::Timeline,
             Self::WorkspaceSettings { .. } => Section::Settings,
+            Self::Docs { .. } => Section::Docs,
             Self::Account => Section::Account,
             _ => Section::None,
         }
@@ -233,6 +258,11 @@ impl Route {
             Self::Chart { .. } => "Chart".into(),
             Self::Issue { issue, .. } => format!("{}#{}", issue.repo, issue.number),
             Self::WorkspaceSettings { tab, .. } => format!("{} settings", tab.label()),
+            Self::Docs { at: None, .. } => "Docs".into(),
+            Self::Docs { at: Some(at), .. } => match at.path.rsplit('/').next() {
+                Some(name) if !name.is_empty() => name.to_owned(),
+                _ => at.repo.clone(),
+            },
             Self::NotFound(_) => "Not found".into(),
         }
     }
@@ -294,6 +324,19 @@ impl Route {
                     },
                 },
                 _ => not_found(),
+            },
+            ["docs"] => Self::Docs { ws, at: None },
+            ["docs", owner, repo, rest @ ..] => Self::Docs {
+                ws,
+                at: Some(DocPath {
+                    owner: (*owner).to_string(),
+                    repo: (*repo).to_string(),
+                    path: rest
+                        .iter()
+                        .map(|s| form_urlencoded::parse(format!("x={s}").as_bytes()).next().map_or_else(|| (*s).to_owned(), |(_, v)| v.into_owned()))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                }),
             },
             ["settings"] => Self::WorkspaceSettings {
                 ws,
@@ -361,6 +404,15 @@ impl fmt::Display for Route {
                 "" => write!(f, "/{ws}/settings"),
                 s => write!(f, "/{ws}/settings/{s}"),
             },
+            Self::Docs { ws, at: None } => write!(f, "/{ws}/docs"),
+            Self::Docs { ws, at: Some(at) } => {
+                write!(f, "/{ws}/docs/{}/{}", at.owner, at.repo)?;
+                for part in at.path.split('/').filter(|p| !p.is_empty()) {
+                    let enc: String = form_urlencoded::byte_serialize(part.as_bytes()).collect();
+                    write!(f, "/{}", enc.replace('+', "%20"))?;
+                }
+                Ok(())
+            }
             Self::NotFound(path) => f.write_str(path),
         }
     }
@@ -429,8 +481,17 @@ mod tests {
                 tab: SettingsTab::General,
             },
             Route::WorkspaceSettings {
-                ws,
+                ws: ws.clone(),
                 tab: SettingsTab::Statuses,
+            },
+            Route::Docs { ws: ws.clone(), at: None },
+            Route::Docs {
+                ws: ws.clone(),
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: String::new() }),
+            },
+            Route::Docs {
+                ws,
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/design notes/sync.md".into() }),
             },
         ];
         for route in routes {

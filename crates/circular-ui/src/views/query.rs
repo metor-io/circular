@@ -8,7 +8,7 @@ use std::time::Duration;
 use circular_types::IssueId;
 use circular_types::query::{Query, QueryError, Resolved};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels, Point, Render,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels, Point, Render,
     Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{CONTROL_RADIUS, Icon, StateTone, TextField, TextFieldHost, theme};
@@ -36,11 +36,21 @@ pub struct QueryBar {
     /// The search's hits for the text, best first, once it has answered.
     pub results: Option<Vec<IssueId>>,
     pub snippets: HashMap<IssueId, String>,
+    /// Documents among the hits, best first (plan 14 §7.4).
+    pub documents: Vec<DocumentHit>,
     /// Whether the server's search could use meaning, not just words.
     pub semantic: bool,
     search: Option<Task<()>>,
     display: Option<OpenDisplay>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A document the search found, at its best section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentHit {
+    pub document: circular_types::DocumentId,
+    pub section: circular_types::api::Section,
+    pub snippet: Option<String>,
 }
 
 /// What the bar tells its page.
@@ -71,6 +81,7 @@ impl QueryBar {
             error: None,
             results: None,
             snippets: HashMap::new(),
+            documents: Vec::new(),
             semantic: true,
             search: None,
             display: None,
@@ -111,6 +122,7 @@ impl QueryBar {
                 } else {
                     self.search = None;
                     self.results = None;
+                    self.documents.clear();
                     self.snippets.clear();
                 }
             }
@@ -171,6 +183,18 @@ impl QueryBar {
                             .iter()
                             .filter_map(|h| Some((h.target.issue()?.clone(), h.snippet.as_ref()?.text.clone())))
                             .collect();
+                        bar.documents = found
+                            .hits
+                            .iter()
+                            .filter_map(|h| match &h.target {
+                                circular_types::api::HitTarget::Document { document, section } => Some(DocumentHit {
+                                    document: document.clone(),
+                                    section: section.clone(),
+                                    snippet: h.snippet.as_ref().map(|s| s.text.clone()),
+                                }),
+                                circular_types::api::HitTarget::Issue { .. } => None,
+                            })
+                            .collect();
                         bar.results = Some(found.hits.into_iter().filter_map(|h| h.target.issue().cloned()).collect());
                     }
                     Err(e) => {
@@ -180,6 +204,44 @@ impl QueryBar {
                 cx.emit(QueryEvent::Changed);
             });
         }));
+    }
+
+    /// The documents the search found, as a short list under the bar: each opens at its
+    /// section.
+    pub fn documents(&self, cx: &App) -> Option<AnyElement> {
+        if self.documents.is_empty() || self.results.is_none() {
+            return None;
+        }
+        let theme = theme(cx);
+        let replica = &self.workspace.read(cx).replica;
+        let rows = self.documents.iter().take(5).enumerate().filter_map(|(ix, hit)| {
+            let d = replica.documents.get(&hit.document)?;
+            let place = match hit.section.headings.last() {
+                Some(h) => format!("{} › {h}", d.spec.title),
+                None => d.spec.title.clone(),
+            };
+            let (id, offset) = (hit.document.clone(), hit.section.offset as usize);
+            Some(
+                div()
+                    .id(("doc-hit", ix))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.selection_bg))
+                    .on_click(move |_, _, cx| crate::app::open_document(id.clone(), Some(offset), cx))
+                    .child(Icon::Outline.svg(12.0, theme.text_tertiary))
+                    .child(div().flex_none().text_color(theme.text_primary).child(place))
+                    .children(hit.snippet.clone().map(|s| {
+                        div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(SMALL)).text_color(theme.text_tertiary).child(s)
+                    })),
+            )
+        });
+        Some(div().mx(px(12.0)).mt(px(6.0)).flex().flex_col().children(rows).into_any_element())
     }
 
     /// The line under the bar, if any: the query's error, or that search only matched words.

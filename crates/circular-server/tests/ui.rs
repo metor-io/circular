@@ -1315,3 +1315,117 @@ async fn db_ui_chart_build(pool: PgPool) {
     })
     .await;
 }
+
+impl Ui {
+    fn wait_doc(&mut self, w: WindowHandle<Root>, path: &str, text: impl Fn(&str) -> bool) {
+        self.wait(&format!("{path} to show"), |cx| {
+            w.read_with(cx, |root, cx| {
+                root.docs().is_some_and(|d| {
+                    let d = d.read(cx);
+                    d.file().is_some_and(|(_, p)| p == path) && d.text(cx).is_some_and(|t| text(&t))
+                })
+            })
+            .unwrap()
+        });
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
+    use circular_types::live::{ReviewState, Target};
+    use circular_types::{DocsConfig, RepoId};
+
+    const A: &str = "# Alpha\n\nAlpha talks about #1 and the [beta](beta.md) page.\n";
+    Ui::run(pool, "/metor/docs", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/a.md", A);
+        ui.env.gh.push_file(&repo, "main", "docs/beta.md", "# Beta\n\nThe second page.\n");
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+            ui.env.search.index_now().await.unwrap();
+        });
+        ui.env.sync.attach_live(ui.env.live.clone());
+        let w = ui.open();
+        ui.live(w);
+
+        // The pinned tree holds the mirrored documents by title.
+        ui.wait("the pinned documents", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                let mut titles: Vec<_> = ws.replica.documents.values().map(|d| d.spec.title.clone()).collect();
+                titles.sort();
+                root.docs().is_some() && titles == ["Alpha", "Beta"]
+            })
+            .unwrap()
+        });
+
+        // A page opens from its route, with the file's text.
+        let at = |path: &str| Route::Docs {
+            ws: "metor".parse().unwrap(),
+            at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into() }),
+        };
+        ui.cx.update(|cx| navigate(at("docs/a.md"), cx));
+        ui.wait_doc(w, "docs/a.md", |t| t == A.trim_end());
+
+        // A relative link opens the linked page.
+        let docs = w.read_with(&ui.cx, |root, _| root.docs().unwrap().clone()).unwrap();
+        let claimed = w.update(&mut ui.cx, |_, window, cx| docs.update(cx, |d, cx| d.follow_link("beta.md", window, cx))).unwrap();
+        assert!(claimed);
+        ui.wait_doc(w, "docs/beta.md", |t| t.starts_with("# Beta"));
+        ui.cx.update(|cx| navigate(at("docs/a.md"), cx));
+        ui.wait_doc(w, "docs/a.md", |t| t == A.trim_end());
+
+        // E edits in place; Escape leaves the draft unsaved, and ⌘S commits it to a new review
+        // branch with a draft pull request.
+        ui.keys(w, "e");
+        assert!(docs.read_with(&ui.cx, |d, _| d.is_editing()));
+        ui.cx.simulate_input(w.into(), "\nMore.");
+        ui.keys(w, "escape");
+        assert!(!docs.read_with(&ui.cx, |d, _| d.is_editing()));
+        let target = Target::RepoFile { repo: RepoId::from(repo.clone()), branch: String::new(), path: "docs/a.md".into() };
+        ui.wait("the unsaved draft", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).doc_of(&target).is_some_and(|d| d.spec.dirty())).unwrap()
+        });
+        ui.primary(w, "s");
+        ui.wait("the draft pull request", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.doc_of(&target).and_then(|d| d.spec.review.as_ref()).is_some_and(|r| r.state == ReviewState::Draft)
+            })
+            .unwrap()
+        });
+        assert_eq!(ui.env.gh.pulls(&repo).len(), 1);
+        let branch = ui.env.gh.pulls(&repo)[0].head.clone();
+        assert!(ui.env.gh.file(&repo, &branch, "docs/a.md").unwrap().ends_with("More.\n"));
+
+        // New document asks for a title in the Inspector, then opens the new file editing
+        // after its heading.
+        w.update(&mut ui.cx, |_, window, cx| docs.update(cx, |d, cx| d.new_document(None, None, window, cx))).unwrap();
+        ui.cx.run_until_parked();
+        ui.cx.simulate_input(w.into(), "Gamma notes");
+        ui.cx.run_until_parked();
+        ui.keys(w, "enter");
+        ui.wait_doc(w, "docs/gamma-notes.md", |t| t.starts_with("# Gamma notes"));
+        ui.wait("the new document's editor", |cx| docs.read_with(cx, |d, _| d.is_editing()));
+        assert_eq!(ui.env.gh.pulls(&repo).len(), 2);
+
+        // The issue page lists the documents that mention it.
+        let issue = IssueId::from(ui.env.i1.0.clone());
+        let route = w
+            .read_with(&ui.cx, |root, cx| {
+                circular_ui::views::list::issue_route(&"metor".parse().unwrap(), &root.workspace().unwrap().read(cx).replica, &issue)
+            })
+            .unwrap()
+            .unwrap();
+        ui.cx.update(|cx| navigate(route, cx));
+        ui.wait("Mentioned in", |cx| {
+            w.read_with(cx, |root, cx| root.issue().is_some_and(|v| v.read(cx).mentions().len() == 1)).unwrap()
+        });
+    })
+    .await;
+}

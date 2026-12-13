@@ -28,6 +28,7 @@ pub fn sidebar(
     let charts: Vec<(circular_types::ChartId, String)> = workspace
         .map(|w| w.read(cx).charts().into_iter().map(|(id, c)| (id, c.name)).collect())
         .unwrap_or_default();
+    let docs_on = workspace.is_some_and(|w| w.read(cx).docs().is_some());
     let shown_chart = match route {
         Route::Chart { id, .. } => Some(id.clone()),
         _ => None,
@@ -146,6 +147,16 @@ pub fn sidebar(
                     }
                 })
         }))
+        // Documents (plan 14), while they are on.
+        .when(docs_on, |tabs| {
+            tabs.child(page(
+                "docs",
+                "Docs",
+                Icon::Folder,
+                section == Section::Docs,
+                ws_route(|ws| Route::Docs { ws, at: None }),
+            ))
+        })
         // Later plans' views, shown so the shape of the app is clear.
         .child(page("cycles", "Cycles", Icon::Loop, false, None))
         .child(div().flex_1())

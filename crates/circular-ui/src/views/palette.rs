@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use circular_client::Replica;
-use circular_types::{IssueId, Slug};
+use circular_types::{DocumentId, IssueId, Slug};
 use gpui::{AnyElement, App, Entity, Window};
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
 
@@ -33,6 +33,12 @@ pub enum Command {
     Shortcuts,
     Go(Route),
     Issue(IssueId),
+    /// Opens a pinned document, scrolled to a section's offset when one is given.
+    Document(DocumentId, Option<usize>),
+    NewDocument,
+    /// Renames or moves the open document.
+    MoveDocument,
+    DeleteDocument,
 }
 
 /// Runs a picked command. The palette has closed by the time it runs.
@@ -47,6 +53,8 @@ pub struct Context<'a> {
     pub has_target: bool,
     /// Whether an issue view is open, for "Edit the description".
     pub has_issue: bool,
+    /// Whether the Docs section shows, and with a file open, for the document commands.
+    pub docs: Option<bool>,
 }
 
 /// The palette's rows: actions on the selection, navigation, workspaces, create, then the
@@ -69,8 +77,16 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
     if c.has_issue {
         add("Selection", item(Command::EditDescription, "Edit the description".into()));
     }
+    if c.docs == Some(true) {
+        add("Document", item(Command::MoveDocument, "Rename or move the document…".into()));
+        add("Document", item(Command::DeleteDocument, "Delete the document…".into()));
+    }
+    let docs_on = c.workspace.is_some_and(|w| w.read(cx).docs().is_some());
     if let Some(slug) = c.slug {
         add("Create", item(Command::Create, "Create an issue".into()));
+        if docs_on {
+            add("Create", item(Command::NewDocument, "New document…".into()));
+        }
         for view in IssuesView::ALL {
             let route = Route::Issues {
                 ws: slug.clone(),
@@ -84,6 +100,9 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
             tab: MyTab::Assigned,
         };
         add("Navigate", item(Command::Go(mine), "Go to my issues".into()));
+        if docs_on {
+            add("Navigate", item(Command::Go(Route::Docs { ws: slug.clone(), at: None }), "Go to docs".into()));
+        }
         let settings = Route::WorkspaceSettings {
             ws: slug.clone(),
             tab: SettingsTab::General,
@@ -112,6 +131,13 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
         issues.sort();
         for (key, id, title) in issues {
             add("Issues", item(Command::Issue(id), title).with_tag(key));
+        }
+        // Pinned documents by title, as issues are (plan 14 §7.4).
+        let mut documents: Vec<(String, DocumentId, String)> =
+            replica.documents.values().map(|d| (d.spec.path.clone(), d.id.clone(), d.spec.title.clone())).collect();
+        documents.sort();
+        for (path, id, title) in documents {
+            add("Documents", item(Command::Document(id, None), title).with_tag(path));
         }
     }
     let workspace = c.workspace.cloned();

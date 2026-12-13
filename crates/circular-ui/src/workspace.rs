@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use circular_client::{ChartEdit, Client, LiveDoc, Outbox, Pending, PendingId, Replica, WatchEvent};
-use circular_types::api::WatchFrame;
+use circular_types::api::{CreateDocument, DeleteDocument, DocumentChanged, MoveDocument, WatchFrame};
 use circular_types::history::FieldEvent;
+use circular_types::live::{Doc, Target};
 use circular_types::schedule::{Change, Outcome, Shift};
-use circular_types::{BulkPatch, Chart, ChartId, CreateChart, CreateIssue, IssueId, IssuePatch, JobState, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
+use circular_types::{BulkPatch, Chart, ChartId, CreateChart, CreateIssue, DocsConfig, IssueId, IssuePatch, JobState, Object, RepoId, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_gpui::{StateTone, Toasts};
 
@@ -48,12 +49,12 @@ pub struct WorkspaceState {
     viewers: HashMap<IssueId, usize>,
     /// Sends frames on the current watch, once it is up.
     outbox: Option<Outbox>,
-    /// Live descriptions joined (plan 13), and how many views hold each.
-    live: HashMap<IssueId, (LiveDoc, usize)>,
-    /// Descriptions to save once everything typed has reached the server.
-    saves: Vec<IssueId>,
-    /// When each collaborator last typed in each description, which shows their name flag.
-    typed: HashMap<(IssueId, u16), chrono::DateTime<chrono::Utc>>,
+    /// Live documents joined (plan 13), by [`Target::key`], and how many views hold each.
+    live: HashMap<String, (LiveDoc, usize)>,
+    /// Documents to save once everything typed has reached the server, by key.
+    saves: Vec<String>,
+    /// When each collaborator last typed in each document, which shows their name flag.
+    typed: HashMap<(String, u16), chrono::DateTime<chrono::Utc>>,
     _feed: Task<()>,
 }
 
@@ -567,14 +568,15 @@ impl WorkspaceState {
         ) {
             return false;
         }
-        let Some((issue, (doc, _))) = self.live.iter_mut().find(|(_, (d, _))| d.concerns(frame)) else {
+        let Some((key, (doc, _))) = self.live.iter_mut().find(|(_, (d, _))| d.concerns(frame)) else {
             return true;
         };
-        let issue = issue.clone();
+        let key = key.clone();
+        let target = doc.target.clone();
         if let WatchFrame::DocOps { ops, .. } = frame {
             let now = crate::platform::now();
             for op in ops {
-                self.typed.insert((issue.clone(), op.id().replica), now);
+                self.typed.insert((key.clone(), op.id().replica), now);
             }
         }
         let applied = doc.apply(frame);
@@ -594,42 +596,49 @@ impl WorkspaceState {
         {
             Toasts::push(StateTone::Failure, why, cx);
         }
-        self.keep_offline(&issue);
-        if self.saves.contains(&issue) && doc_settled(&self.live, &issue) {
-            self.saves.retain(|i| *i != issue);
-            self.save_doc(&issue, cx);
+        self.keep_offline(&target);
+        if self.saves.contains(&key) && doc_settled(&self.live, &key) {
+            self.saves.retain(|k| *k != key);
+            self.save_doc(&target, cx);
         }
         cx.notify();
         true
     }
 
-    /// The live description of `issue`, if joined.
-    pub fn live_doc(&self, issue: &IssueId) -> Option<&LiveDoc> {
-        self.live.get(issue).map(|(d, _)| d)
+    /// The live document of `target`, if joined.
+    pub fn live_doc(&self, target: &Target) -> Option<&LiveDoc> {
+        self.live.get(&target.key()).map(|(d, _)| d)
     }
 
-    /// Joins `issue`'s description for a view, starting from the text it shows now.
-    pub fn join_doc(&mut self, issue: &IssueId, prose: &str) {
-        if let Some((_, n)) = self.live.get_mut(issue) {
+    /// The `doc` object of `target`, if the replica has one.
+    pub fn doc_of(&self, target: &Target) -> Option<&Object<Doc>> {
+        let key = target.key();
+        self.replica.docs.values().find(|d| d.spec.doc_key == key)
+    }
+
+    /// Joins `target`'s document for a view, starting from the text it shows now.
+    pub fn join_doc(&mut self, target: &Target, text: &str) {
+        let key = target.key();
+        if let Some((_, n)) = self.live.get_mut(&key) {
             *n += 1;
             return;
         }
-        let target = circular_types::live::Target::IssueBody { issue: issue.clone() };
-        let kept = crate::platform::load(crate::platform::Store::Local, &self.offline_key(issue))
+        let kept = crate::platform::load(crate::platform::Store::Local, &self.offline_key(target))
             .and_then(|json| serde_json::from_str::<(String, String)>(&json).ok());
         let doc = match kept {
-            Some((base, text)) => LiveDoc::restore(target, &base, &text),
-            None => LiveDoc::new(target, prose),
+            Some((base, kept)) => LiveDoc::restore(target.clone(), &base, &kept),
+            None => LiveDoc::new(target.clone(), text),
         };
         if let Some(outbox) = &self.outbox {
             outbox.send(doc.join());
         }
-        self.live.insert(issue.clone(), (doc, 1));
+        self.live.insert(key, (doc, 1));
     }
 
-    /// A view lets go of `issue`'s description; the last one leaves it.
-    pub fn leave_doc(&mut self, issue: &IssueId) {
-        let Some((doc, n)) = self.live.get_mut(issue) else {
+    /// A view lets go of `target`'s document; the last one leaves it.
+    pub fn leave_doc(&mut self, target: &Target) {
+        let key = target.key();
+        let Some((doc, n)) = self.live.get_mut(&key) else {
             return;
         };
         *n -= 1;
@@ -645,13 +654,13 @@ impl WorkspaceState {
                 outbox.send(f);
             }
         }
-        self.live.remove(issue);
-        self.saves.retain(|i| i != issue);
+        self.live.remove(&key);
+        self.saves.retain(|k| *k != key);
     }
 
-    /// Applies the editor's edits to `issue`'s description and sends them.
-    pub fn live_edit(&mut self, issue: &IssueId, edits: &[(std::ops::Range<usize>, &str)], cx: &mut Context<Self>) {
-        let Some((doc, _)) = self.live.get_mut(issue) else {
+    /// Applies the editor's edits to `target`'s document and sends them.
+    pub fn live_edit(&mut self, target: &Target, edits: &[(std::ops::Range<usize>, &str)], cx: &mut Context<Self>) {
+        let Some((doc, _)) = self.live.get_mut(&target.key()) else {
             return;
         };
         let now = u64::try_from(crate::platform::now().timestamp_millis()).unwrap_or_default();
@@ -661,14 +670,14 @@ impl WorkspaceState {
                 outbox.send(f);
             }
         }
-        self.keep_offline(issue);
+        self.keep_offline(target);
         cx.notify();
     }
 
-    /// Undoes (or with `redo`, redoes) this client's latest step in `issue`'s description.
+    /// Undoes (or with `redo`, redoes) this client's latest step in `target`'s document.
     /// Returns whether there was one.
-    pub fn live_undo(&mut self, issue: &IssueId, redo: bool, cx: &mut Context<Self>) -> bool {
-        let Some((doc, _)) = self.live.get_mut(issue) else {
+    pub fn live_undo(&mut self, target: &Target, redo: bool, cx: &mut Context<Self>) -> bool {
+        let Some((doc, _)) = self.live.get_mut(&target.key()) else {
             return false;
         };
         let done = match redo {
@@ -683,23 +692,27 @@ impl WorkspaceState {
                 outbox.send(f);
             }
         }
-        self.keep_offline(issue);
+        self.keep_offline(target);
         cx.notify();
         true
     }
 
-    /// Where this browser keeps `issue`'s unsent text (plan 13 §9).
-    fn offline_key(&self, issue: &IssueId) -> String {
-        format!("circular.draft.{}.{issue}", self.id)
+    /// Where this browser keeps `target`'s unsent text (plan 13 §9). An issue's key is its
+    /// id, as it was before files were live.
+    fn offline_key(&self, target: &Target) -> String {
+        match target {
+            Target::IssueBody { issue } => format!("circular.draft.{}.{issue}", self.id),
+            other => format!("circular.draft.{}.{}", self.id, other.key()),
+        }
     }
 
-    /// Keeps what the server doesn't have of `issue`'s description in the browser's storage, so
+    /// Keeps what the server doesn't have of `target`'s document in the browser's storage, so
     /// closing the tab while offline loses nothing, and forgets it once the server has it all.
-    fn keep_offline(&self, issue: &IssueId) {
-        let Some((doc, _)) = self.live.get(issue) else {
+    fn keep_offline(&self, target: &Target) {
+        let Some((doc, _)) = self.live.get(&target.key()) else {
             return;
         };
-        let key = self.offline_key(issue);
+        let key = self.offline_key(target);
         match doc.unsent() {
             Some(kept) => {
                 let json = serde_json::to_string(&kept).unwrap_or_default();
@@ -709,20 +722,20 @@ impl WorkspaceState {
         }
     }
 
-    /// Whether this browser kept text for `issue`'s description that never reached the server.
-    pub fn has_offline_draft(&self, issue: &IssueId) -> bool {
-        crate::platform::load(crate::platform::Store::Local, &self.offline_key(issue)).is_some()
+    /// Whether this browser kept text for `target` that never reached the server.
+    pub fn has_offline_draft(&self, target: &Target) -> bool {
+        crate::platform::load(crate::platform::Store::Local, &self.offline_key(target)).is_some()
     }
 
-    /// When `replica` last typed in `issue`'s description, as this client heard it.
-    pub fn typed_at(&self, issue: &IssueId, replica: u16) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.typed.get(&(issue.clone(), replica)).copied()
+    /// When `replica` last typed in `target`'s document, as this client heard it.
+    pub fn typed_at(&self, target: &Target, replica: u16) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.typed.get(&(target.key(), replica)).copied()
     }
 
-    /// Shares this client's selection in `issue`'s description, from `tail` to the caret at
+    /// Shares this client's selection in `target`'s document, from `tail` to the caret at
     /// `head`, or that it left the editor.
-    pub fn live_presence(&mut self, issue: &IssueId, focused: bool, tail: usize, head: usize) {
-        let Some((doc, _)) = self.live.get_mut(issue) else {
+    pub fn live_presence(&mut self, target: &Target, focused: bool, tail: usize, head: usize) {
+        let Some((doc, _)) = self.live.get_mut(&target.key()) else {
             return;
         };
         if let (Some(outbox), Some(f)) = (&self.outbox, doc.presence_frame(focused, tail, head)) {
@@ -730,24 +743,30 @@ impl WorkspaceState {
         }
     }
 
-    /// Ends the current undo step in `issue`'s description.
-    pub fn live_break(&mut self, issue: &IssueId) {
-        if let Some((doc, _)) = self.live.get_mut(issue) {
+    /// Ends the current undo step in `target`'s document.
+    pub fn live_break(&mut self, target: &Target) {
+        if let Some((doc, _)) = self.live.get_mut(&target.key()) {
             doc.break_group();
         }
     }
 
-    /// Saves `issue`'s draft to GitHub as this user (plan 13 §7.2), once the server has all of
-    /// it. The header row shows the save in flight; a failure is also a toast.
-    pub fn save_doc(&mut self, issue: &IssueId, cx: &mut Context<Self>) {
-        let Some((doc, _)) = self.live.get(issue) else {
+    /// Saves `target`'s draft to GitHub as this user (plan 13 §7.2), once the server has all
+    /// of it: a description through sync, a file as a commit on its review branch (D137).
+    /// The pill shows the save in flight; a failure is also a toast.
+    pub fn save_doc(&mut self, target: &Target, cx: &mut Context<Self>) {
+        let key = target.key();
+        let Some((doc, _)) = self.live.get(&key) else {
             return;
         };
         let (Some(id), Some(req)) = (doc.doc.clone(), doc.save_request()) else {
-            if !self.saves.contains(issue) {
-                self.saves.push(issue.clone());
+            if !self.saves.contains(&key) {
+                self.saves.push(key);
             }
             return;
+        };
+        let what = match target {
+            Target::IssueBody { .. } => "the description",
+            Target::RepoFile { .. } => "the document",
         };
         let (client, ws) = (self.client.clone(), self.id.clone());
         cx.spawn(async move |_, cx| {
@@ -759,7 +778,7 @@ impl WorkspaceState {
             }
             let message = match e.is(circular_types::codes::Code::DocChanged) {
                 true => "Merged changes from GitHub: check and save again".to_owned(),
-                false => format!("Couldn't save the description: {e}"),
+                false => format!("Couldn't save {what}: {e}"),
             };
             cx.update(|cx| Toasts::push(StateTone::Failure, message, cx));
         })
@@ -777,7 +796,71 @@ fn closed_reason(reason: circular_types::live::DocClose) -> Option<&'static str>
     }
 }
 
-/// Whether `issue`'s description has reached the server whole.
-fn doc_settled(live: &HashMap<IssueId, (LiveDoc, usize)>, issue: &IssueId) -> bool {
-    live.get(issue).is_some_and(|(d, _)| d.settled())
+/// Whether the document under `key` has reached the server whole.
+fn doc_settled(live: &HashMap<String, (LiveDoc, usize)>, key: &str) -> bool {
+    live.get(key).is_some_and(|(d, _)| d.settled())
+}
+
+/// Documents (plan 14): the workspace's docs settings and the commands that commit on a
+/// document's review branch (D140).
+impl WorkspaceState {
+    /// The docs settings, while documents are on.
+    pub fn docs(&self) -> Option<&DocsConfig> {
+        self.replica.workspace.as_ref()?.spec.docs.as_ref().filter(|d| d.enabled)
+    }
+
+    /// Runs a document command, answering its result, or `None` after a toast saying why it
+    /// failed.
+    fn doc_command<F>(&self, what: &'static str, run: F, cx: &mut Context<Self>) -> Task<Option<DocumentChanged>>
+    where
+        F: AsyncFnOnce(Client, WorkspaceId) -> Result<DocumentChanged, circular_client::Error> + 'static,
+    {
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |_, cx| match run(client, ws).await {
+            Ok(changed) => Some(changed),
+            Err(e) => {
+                if !cx.update(|cx| Session::expire(&e, cx)) {
+                    let message = format!("Couldn't {what}: {e}");
+                    cx.update(|cx| Toasts::push(StateTone::Failure, message, cx));
+                }
+                None
+            }
+        })
+    }
+
+    /// Creates a document titled `title` in `folder` of `repo`.
+    pub fn create_document(&self, repo: RepoId, folder: String, title: String, cx: &mut Context<Self>) -> Task<Option<DocumentChanged>> {
+        let req = CreateDocument { repo, folder, title };
+        self.doc_command("create the document", async move |c, ws| c.create_document(&ws, &req).await, cx)
+    }
+
+    /// Moves or renames the document at `from` to `to`.
+    pub fn move_document(&self, repo: RepoId, from: String, to: String, cx: &mut Context<Self>) -> Task<Option<DocumentChanged>> {
+        let req = MoveDocument { repo, from, to };
+        self.doc_command("move the document", async move |c, ws| c.move_document(&ws, &req).await, cx)
+    }
+
+    /// Deletes the document at `path`.
+    pub fn delete_document(&self, repo: RepoId, path: String, cx: &mut Context<Self>) -> Task<Option<DocumentChanged>> {
+        let req = DeleteDocument { repo, path };
+        self.doc_command("delete the document", async move |c, ws| c.delete_document(&ws, &req).await, cx)
+    }
+}
+
+impl WorkspaceState {
+    /// Changes the docs settings: turns documents on or off, or pins and unpins folders.
+    pub fn set_docs(&self, docs: DocsConfig, cx: &mut Context<Self>) {
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        let update = circular_types::api::UpdateWorkspace { docs: Some(docs), ..Default::default() };
+        cx.spawn(async move |_, cx| {
+            let Err(e) = client.update_workspace(&ws, &update).await else {
+                return;
+            };
+            if !cx.update(|cx| Session::expire(&e, cx)) {
+                let message = format!("Couldn't change the docs settings: {e}");
+                cx.update(|cx| Toasts::push(StateTone::Failure, message, cx));
+            }
+        })
+        .detach();
+    }
 }

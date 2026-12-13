@@ -433,3 +433,29 @@ pub fn hold_key(event: &gpui::KeyDownEvent, cx: &mut gpui::App) {
         cx.stop_propagation();
     }
 }
+
+/// The mark on a row whose document has unsaved changes (plan 13 §8): a small square in the
+/// draft color, naming who made them on hover.
+pub fn draft_mark(replica: &circular_client::Replica, doc: &circular_types::Object<circular_types::live::Doc>, theme: &metor_gpui::Theme) -> Option<AnyElement> {
+    let session = doc.spec.session.as_ref().filter(|s| s.dirty_since.is_some())?;
+    let names: Vec<String> = session
+        .contributors
+        .iter()
+        .map(|u| replica.users.get(u).map_or_else(|| "someone".to_owned(), |u| u.spec.login.clone()))
+        .collect();
+    let tip = gpui::SharedString::from(match names.as_slice() {
+        [] => "Unsaved changes".to_owned(),
+        [one] => format!("Unsaved changes by {one}"),
+        [rest @ .., last] => format!("Unsaved changes by {} and {last}", rest.join(", ")),
+    });
+    Some(
+        div()
+            .id(gpui::SharedString::from(format!("draft-{}", doc.id)))
+            .flex_none()
+            .size(px(7.0))
+            .rounded(px(2.0))
+            .bg(theme.state_color(metor_gpui::StateTone::Queued))
+            .tooltip(move |_, cx| metor_gpui::TooltipText::build(tip.clone(), cx))
+            .into_any_element(),
+    )
+}

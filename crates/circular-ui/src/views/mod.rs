@@ -8,7 +8,9 @@ pub mod create;
 pub mod fields;
 pub mod form;
 pub mod issue;
+pub mod docs;
 pub mod list;
+pub mod live_text;
 pub mod menu;
 pub mod palette;
 pub mod query;
@@ -114,6 +116,7 @@ pub fn page(
             let style = style_selector(Scope::View(*view), cx);
             with_header("Issues", Some(tabs.into_any_element()), vec![style], body(), cx)
         }
+        Route::Docs { .. } => body(),
         Route::Board { .. } => with_header("Board", None, Vec::new(), body(), cx),
         Route::Timeline { .. } | Route::Chart { .. } => with_header("Timeline", None, Vec::new(), body(), cx),
         Route::MyIssues { ws, tab } => {

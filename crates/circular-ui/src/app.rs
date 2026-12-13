@@ -30,6 +30,7 @@ use crate::views::fields::Values;
 use crate::views::common::{Ease, Leaving, fade_in, fade_out};
 use crate::views::issue::{IssueEvent, IssueView, Mode};
 use crate::views::PageEvent;
+use crate::views::docs::DocsView;
 use crate::views::board::BoardView;
 use crate::views::timeline::TimelineView;
 use crate::views::list::{IssueList, find_issue, scope_of};
@@ -63,6 +64,19 @@ pub fn navigate_with(route: Route, history: History, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(root) = root.upgrade() {
             root.update(cx, |root, cx| root.open(route, history, cx));
+        }
+    });
+}
+
+/// Opens a pinned document of the workspace showing, scrolled to `section`'s offset when
+/// given, as a search hit opens at its section.
+pub fn open_document(id: circular_types::DocumentId, section: Option<usize>, cx: &mut App) {
+    let Some(root) = cx.try_global::<RootHandle>().map(|r| r.0.clone()) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Some(root) = root.upgrade() {
+            root.update(cx, |root, cx| root.open_document(id, section, cx));
         }
     });
 }
@@ -114,6 +128,8 @@ pub struct Root {
     board: Option<Entity<BoardView>>,
     /// The timeline, kept while the workspace is, as the board is.
     timeline: Option<Entity<TimelineView>>,
+    /// The Docs section, kept while the workspace is, as the board is.
+    docs: Option<Entity<DocsView>>,
     /// A chart just created, whose name opens for editing when its page does.
     new_chart: Option<circular_types::ChartId>,
     /// The issue over the list, while peeked.
@@ -168,6 +184,7 @@ impl Root {
             list: None,
             board: None,
             timeline: None,
+            docs: None,
             new_chart: None,
             peek: None,
             issue: None,
@@ -387,6 +404,7 @@ impl Root {
             self.list = None;
             self.board = None;
             self.timeline = None;
+            self.docs = None;
             self.peek = None;
             self.issue = None;
             return;
@@ -395,6 +413,7 @@ impl Root {
             self.sync_list(cx);
             self.sync_board(cx);
             self.sync_timeline(cx);
+            self.sync_docs(cx);
             self.sync_issue(cx);
             return;
         }
@@ -411,11 +430,13 @@ impl Root {
         self.list = None;
         self.board = None;
         self.timeline = None;
+        self.docs = None;
         self.peek = None;
         self.issue = None;
         self.sync_list(cx);
         self.sync_board(cx);
         self.sync_timeline(cx);
+        self.sync_docs(cx);
         self.sync_issue(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
     }
@@ -585,6 +606,43 @@ impl Root {
         self.board = Some(board);
     }
 
+    /// Keeps the Docs section in step with the route, as [`sync_board`](Self::sync_board) does
+    /// the board.
+    fn sync_docs(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Docs { ws, at }) = (self.workspace.clone(), &self.route) else {
+            return;
+        };
+        if let Some(docs) = &self.docs
+            && docs.read(cx).slug() == ws
+        {
+            let at = at.clone();
+            docs.update(cx, |d, cx| d.set_at(at, cx));
+            return;
+        }
+        let (slug, at, home) = (ws.clone(), at.clone(), self.focus.clone());
+        self.docs = Some(cx.new(|cx| DocsView::new(workspace, slug, at, home, cx)));
+    }
+
+    /// Opens a pinned document, then scrolls it to `section`'s offset.
+    fn open_document(&mut self, id: circular_types::DocumentId, section: Option<usize>, cx: &mut Context<Self>) {
+        let route = self.workspace.as_ref().and_then(|w| {
+            let slug = self.route.workspace()?;
+            views::docs::document_route(slug, &w.read(cx).replica, &id)
+        });
+        let Some(route) = route else {
+            return;
+        };
+        self.open(route, History::Push, cx);
+        if let (Some(docs), Some(offset)) = (self.docs.clone(), section) {
+            docs.update(cx, |d, cx| d.scroll_to(offset, cx));
+        }
+    }
+
+    /// The Docs section, while the route shows it.
+    pub fn docs(&self) -> Option<&Entity<DocsView>> {
+        self.docs.as_ref().filter(|_| matches!(self.route, Route::Docs { .. }))
+    }
+
     /// Keeps the timeline in step with the route, as [`sync_board`](Self::sync_board) does the
     /// board.
     fn sync_timeline(&mut self, cx: &mut Context<Self>) {
@@ -742,6 +800,12 @@ impl Root {
             cx.stop_propagation();
             return;
         }
+        if let Some(docs) = self.docs().cloned()
+            && docs.update(cx, |d, cx| d.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(list) = self.list.clone()
             && list.update(cx, |l, cx| l.key(event, window, cx))
         {
@@ -793,6 +857,7 @@ impl Root {
                 session: Session::get(cx),
                 has_target,
                 has_issue: self.peek.is_some() || self.issue.is_some(),
+                docs: self.docs().map(|d| d.read(cx).file().is_some()),
             },
             &run,
             cx,
@@ -851,6 +916,28 @@ impl Root {
                 cx.notify();
             }
             Command::Go(route) => navigate(route, cx),
+            Command::Document(id, section) => self.open_document(id, section, cx),
+            Command::NewDocument => {
+                if self.docs().is_none() {
+                    let Some(slug) = self.route.workspace().cloned() else {
+                        return;
+                    };
+                    navigate(Route::Docs { ws: slug, at: None }, cx);
+                }
+                if let Some(docs) = self.docs.clone() {
+                    docs.update(cx, |d, cx| d.new_document(None, None, window, cx));
+                }
+            }
+            Command::MoveDocument => {
+                if let Some(docs) = self.docs().cloned() {
+                    docs.update(cx, |d, cx| d.move_document(None, window, cx));
+                }
+            }
+            Command::DeleteDocument => {
+                if let Some(docs) = self.docs().cloned() {
+                    docs.update(cx, |d, cx| d.delete_document(None, window, cx));
+                }
+            }
             Command::Issue(id) => {
                 let route = self.workspace.as_ref().and_then(|w| {
                     let slug = self.route.workspace()?;
@@ -889,6 +976,7 @@ impl Root {
                     q: String::new(),
                 },
             ),
+            go("d", "Docs", Route::Docs { ws: slug.clone(), at: None }),
             go(
                 "m",
                 "My issues",
@@ -969,6 +1057,7 @@ impl Root {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
             Route::Board { .. } => self.board.clone().map(IntoElement::into_any_element),
             Route::Timeline { .. } | Route::Chart { .. } => self.timeline.clone().map(IntoElement::into_any_element),
+            Route::Docs { .. } => self.docs.clone().map(IntoElement::into_any_element),
             Route::Account | Route::Setup | Route::WorkspaceSettings { .. } => {
                 self.form_page.as_ref().map(FormPage::element)
             }

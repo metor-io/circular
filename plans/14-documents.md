@@ -746,3 +746,89 @@ heights without shaping, which wrapping prevents.
 
 **Not in CI.** Both benchmarks are ignored tests, run by hand. §10's "kept in CI" waits for a
 CI runner that can afford them.
+
+### Steps 2–5: model, sync, live files, the Docs section, search (2026-12-13)
+
+**Model and wire.**
+- **Keys.** A file's live document is keyed `repo_file:{repo}:{path}` (`Target::key`), without
+  the branch. The branch moves when a review opens or ends, and the key must not, so
+  `Doc.review` records the review and `Doc.target.branch` the branch saves go to.
+- **Settings.** `Workspace.docs` is `DocsConfig { enabled, repos: repo → pinned folders }`. A
+  repo in the map with no folders is browsed but not mirrored. Turning documents on with an
+  empty map fills it with the repos of the workspace's issues, and pins `docs` in each that
+  has one (gap-fill 1).
+- **`Document.changed_at`**, not `updated_at`, which the wire golden caught clashing with the
+  envelope's own field.
+- **`SearchHit`** flattens a `HitTarget` tagged `kind` (`issue` or `document`), and a document
+  hit carries its `Section { headings, offset }`. `SnippetSource::Section` has no fields,
+  since the headings are on the hit.
+- **Codes.** 3021 `DocPathTaken`, 3022 `DocHasDraft`, 3023 `DocNotMarkdown` and 4016
+  `DocsNotPermitted`.
+
+**Sync.**
+- **One refetch kind, `docs`, keyed by repo.** It reads the tree at the default branch's head,
+  re-reads only blobs that changed, writes the `Document` mirror and its text in one `Tx`,
+  deletes what's gone, then asks live to refresh any open review of the repo. Its signals:
+  a push to the default branch or a `circular/docs/*` branch, and `pull_request`,
+  `pull_request_review` and `check_suite` whose head ref starts with `circular/docs/`. The
+  full sweep enqueues it per docs repo, and repos no workspace covers any longer drop their
+  mirror.
+- **`document_text` caches the text sync read**, so the indexer never reads blobs from
+  GitHub. This differs from §7.2's "a rebuild rereads blobs": a rebuild reads the cache.
+- **Live from sync.** `SyncEngine::attach_live` gives sync the `Live` it refreshes reviews
+  through; `Live::spawn` attaches itself, and tests call it directly.
+
+**Live files.**
+- **Commits** use `createCommitOnBranch` with `expectedHeadOid`. On a stale head the commit is
+  retried if the touched paths' blobs are unchanged; otherwise it answers `doc_changed` and
+  the session takes the branch's text as plan 13's merge does.
+- **Co-authors.** A trailer takes the numeric id from the avatar URL (`/u/<id>`) for GitHub's
+  `<id>+login@users.noreply.github.com`, and falls back to `login@users.noreply.github.com`.
+- **A merged or closed review** starts a new epoch on the default branch that keeps the draft,
+  and tells the room with `DocClosed`.
+- **The writer check** is GitHub's viewer permission on the repo, cached per user and repo.
+
+**Search.**
+- `search_sections.headings` is jsonb, and `search_dirty_docs` is its own table rather than a
+  column on `search_dirty`. `Tx` marks a document dirty whenever it is written.
+- `is:doc` with no words lists documents by title. Any filter but `is:` and `repo:` excludes
+  documents (§7.4).
+- **Mentions** are served as `GET …/issues/{id}/mentions`, answering document ids.
+
+**The Docs section.**
+- **`LiveText`** (`views/live_text.rs`) is the live text the issue view and the doc page share:
+  join, edits, follow, presence, the press that toggles a task, keys, the draft pill. The
+  workspace's live documents are keyed by `Target::key()`. An issue's offline draft keeps its
+  old storage key, so drafts kept before this change still load.
+- **metor-gpui** gained `Editor::on_link`, which lets the host claim a clicked link before it
+  opens as a URL, and `Editor::point_of`, where an offset was drawn, which the outline scrolls
+  by (metor 43ae528c).
+- **Routes.** `/{ws}/docs/{owner}/{repo}/{path…}`, with each path segment percent-encoded.
+  The plan's `/{ws}/docs/{repo}/…` became owner and repo, since repo names alone can collide
+  across owners.
+- **Prompts.** New document and Rename or move ask in the Inspector: a header row whose query
+  offers one row, "Create “…”" or "Move to “…”". Delete asks once with a one-row menu.
+- **Shown at once (D103), with limits.**
+  - A move goes to the new path at once and back if it fails.
+  - A new document shows dimmed in the pinned tree until the server answers, then opens
+    editing after its heading.
+  - A deleted file is struck through in the pinned tree. The mark lasts for the browser
+    session only, since nothing on the server says a review deletes a file. A field for it
+    on `Review` is a follow-up.
+- **Linked issues** show for any open file, pinned or not. They are read from the text on the
+  client with `Reference::all`, so they follow the draft as it is typed.
+- **The outline** folds with the issue page's properties column, sharing its setting.
+- **Pinning** is in the page's actions menu, a browsed folder's right-click menu and the
+  unpinned note's "Pin folder". All three follow the settings permission (gap-fill 5).
+  Settings has the on/off switch and the choice of docs repos.
+- **Search in the GUI.** The list's search shows up to five document hits under the bar,
+  each opening at its section. The palette lists pinned documents by title.
+
+**Not done.**
+- **Issue references in the editor** (`#123`) aren't links yet. The highlighter doesn't mark
+  them, so they open through Linked issues. The highlighter work belongs in metor-gpui.
+- **The approval prompt** for the app's new permissions isn't shown. A missing permission
+  answers `DocsNotPermitted` (4016), which the GUI shows as a toast.
+- **Tests.** `db_ui_docs_pages_links_saves_and_mentions` covers the pinned documents, a page,
+  a relative link, editing and ⌘S into a draft PR, New document, and "Mentioned in". The
+  browser's tree and the struck-through delete are only exercised by hand.
