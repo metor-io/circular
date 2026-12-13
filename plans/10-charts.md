@@ -412,3 +412,7 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     between the ends, as with back-to-back bars, the link runs down or up onto the successor's
     bar a stub inside its end, arrowhead pointing at the edge, instead of doubling back. Bends
     are rounded (4 px). Today's tag sits in the ruler's upper row, the line under its centre.
+26. **A preview moves the bars** (metor 56dbb201): a ghosted row draws its bar, links and hit
+    area at the ghost's days, dimmed, instead of a faint copy beside the live bar. A dropped
+    bar stays where it was dropped, dimmed with everything it pushes, until Apply makes them
+    solid or Cancel puts them back. The dragged bar is dimmed while it moves.
