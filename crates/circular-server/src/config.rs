@@ -40,6 +40,9 @@ pub struct ServerConfig {
     /// `[server.search]` (plan 06 §6).
     #[serde(default)]
     pub search: SearchConfig,
+    /// `[server.live]` (plan 13).
+    #[serde(default)]
+    pub live: crate::live::LiveConfig,
     pub github: SyncConfig,
     pub auth: AuthConfig,
 }
@@ -102,6 +105,7 @@ impl ServerConfig {
             write_workers: default_write_workers(),
             write_batch: default_write_batch(),
             search: SearchConfig::default(),
+            live: crate::live::LiveConfig::default(),
             github,
             auth,
         }

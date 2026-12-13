@@ -43,6 +43,8 @@ pub struct Replica {
     pub jobs: Table<WriteJob>,
     /// Charts (plan 10 §3).
     pub charts: Table<Chart>,
+    /// Live documents of the workspace's issues (plan 13).
+    pub docs: Table<circular_types::live::Doc>,
     index: Index,
     deleted: Tombstones,
 }
@@ -154,8 +156,19 @@ impl Replica {
                 self.version = self.version.max(*seq);
                 false
             }
-            WatchFrame::ResyncRequired { .. } | WatchFrame::Error { .. } => false,
+            WatchFrame::ResyncRequired { .. }
+            | WatchFrame::Error { .. }
+            | WatchFrame::DocState { .. }
+            | WatchFrame::DocOps { .. }
+            | WatchFrame::DocAck { .. }
+            | WatchFrame::DocPresence { .. }
+            | WatchFrame::DocClosed { .. } => false,
         }
+    }
+
+    /// The live document of `issue`'s description, if it has one.
+    pub fn doc_of(&self, issue: &IssueId) -> Option<&Object<circular_types::live::Doc>> {
+        self.docs.values().find(|d| d.spec.target.issue() == Some(issue))
     }
 
     /// Stores a full issue read with `GET …/issues/{id}`.
@@ -319,6 +332,7 @@ impl Replica {
             SnapshotLine::Milestone(o) => self.deleted.upsert(&mut self.milestones, o).1,
             SnapshotLine::WriteJob(o) => self.deleted.upsert(&mut self.jobs, o).1,
             SnapshotLine::Chart(o) => self.deleted.upsert(&mut self.charts, o).1,
+            SnapshotLine::Doc(o) => self.deleted.upsert(&mut self.docs, o).1,
         }
     }
 
@@ -371,6 +385,7 @@ impl Replica {
             AnyEvent::Milestone(e) => self.deleted.apply(&mut self.milestones, e).1,
             AnyEvent::WriteJob(e) => self.deleted.apply(&mut self.jobs, e).1,
             AnyEvent::Chart(e) => self.deleted.apply(&mut self.charts, e).1,
+            AnyEvent::Doc(e) => self.deleted.apply(&mut self.docs, e).1,
         }
     }
 

@@ -18,6 +18,7 @@ pub mod github;
 pub mod history;
 pub mod ids;
 pub mod issue;
+pub mod live;
 pub mod meta;
 pub mod object;
 pub mod position;
@@ -36,7 +37,7 @@ pub use event::Event;
 pub use github::{Comment, Label, Milestone, Repo, User};
 pub use history::{FieldChange, FieldEvent, FieldSource, Provenance};
 pub use ids::{
-    BadLocalId, ChartId, CommentId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
+    BadLocalId, ChartId, CommentId, DocId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
     MilestoneId, OptionId, ProjectId, ProjectItemId, RepoId, SessionId, TeamId, UserId,
     UserTokenId, ViewId, WorkspaceId, WriteJobId,
 };

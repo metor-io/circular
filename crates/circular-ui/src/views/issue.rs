@@ -11,14 +11,14 @@ use chrono::{DateTime, Utc};
 use circular_client::Replica;
 use circular_types::history::{FieldEvent, FieldSource};
 use circular_types::{
-    BodyEdit, IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
+    IssueId, IssuePatch, IssueState, Predecessor, SetEdit, Slug,
 };
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Entity, EntityId, Pixels, Point, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Editor, Icon, Markdown, StateTone,
+    Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Editor, Icon, StateTone,
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
@@ -55,17 +55,8 @@ pub enum IssueEvent {
 /// The text being edited. One at a time, so the view hosts one [`TextField`].
 enum Editing {
     Title(TextField),
-    Body(BodyEditor),
-}
-
-/// The description editor's state (D23: in one place, for a richer editor to replace).
-struct BodyEditor {
-    editor: Editor,
-    /// The prose the edit started from, sent as the base so the server can tell whether GitHub
-    /// changed it meanwhile.
-    base: String,
-    /// GitHub's text after a conflict, shown beside yours to merge by hand.
-    theirs: Option<String>,
+    /// The live description (plan 13): every edit goes to the shared draft as it is typed.
+    Body(Editor),
 }
 
 /// What floats over the view.
@@ -80,6 +71,8 @@ pub struct IssueView {
     editing: Option<Editing>,
     /// The description while nobody edits it: the same layout the editor draws (D123).
     reader: Editor,
+    /// Whether this view holds the live description (plan 13).
+    joined: bool,
     edit_focus: FocusHandle,
     /// Saves the edit when the editor loses focus, while one is open.
     blur: Option<Subscription>,
@@ -111,7 +104,15 @@ impl IssueView {
             cx.observe(&workspace, |view, _, cx| view.workspace_changed(cx)),
             cx.on_release({
                 let (workspace, issue) = (workspace.clone(), issue.clone());
-                move |_, cx| workspace.update(cx, |w, _| w.forget(&issue))
+                move |view: &mut Self, cx| {
+                    let joined = view.joined;
+                    workspace.update(cx, |w, _| {
+                        if joined {
+                            w.leave_doc(&issue);
+                        }
+                        w.forget(&issue);
+                    })
+                }
             }),
         ];
         let history_at = workspace
@@ -129,6 +130,7 @@ impl IssueView {
             home,
             editing: None,
             reader: Editor::new("Add description…", cx).with_scale(PROSE),
+            joined: false,
             edit_focus: cx.focus_handle(),
             blur: None,
             composer: None,
@@ -167,12 +169,13 @@ impl IssueView {
         self.mode
     }
 
-    /// GitHub's description after a save found it changed, while the editor shows it.
-    pub fn conflict(&self) -> Option<&str> {
-        match &self.editing {
-            Some(Editing::Body(e)) => e.theirs.as_deref(),
-            _ => None,
+    /// The description as shown: the live draft once joined, otherwise GitHub's.
+    pub fn description(&self, cx: &gpui::App) -> Option<String> {
+        let w = self.workspace.read(cx);
+        if let Some(doc) = w.live_doc(&self.issue) {
+            return Some(doc.text().to_owned());
         }
+        w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose)
     }
 
     /// Whether a text field in the view is being edited.
@@ -185,8 +188,19 @@ impl IssueView {
         self.composer.as_ref()
     }
 
-    /// Reads the history again when the issue changed, by anyone.
+    /// Reads the history again when the issue changed, by anyone. Joins the description once
+    /// it has a session, so a draft shows instead of GitHub's text, and brings an open editor
+    /// up to the draft's text.
     fn workspace_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.joined {
+            let w = self.workspace.read(cx);
+            let live = w.replica.doc_of(&self.issue).is_some_and(|d| d.spec.session.is_some());
+            let prose = w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose);
+            if live && let Some(prose) = prose {
+                self.join(&prose, cx);
+            }
+        }
+        self.follow(cx);
         let version = self
             .workspace
             .read(cx)
@@ -215,6 +229,11 @@ impl IssueView {
 
     /// Handles a key the root passed on. Returns whether it was the view's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // ⌘S saves the draft from anywhere in the view.
+        if primary_modifier(&event.keystroke.modifiers) && event.keystroke.key == "s" && self.joined {
+            self.save_description(cx);
+            return true;
+        }
         keys::action(keys::Scope::Issue, &event.keystroke).is_some_and(|a| self.act(a, window, cx))
     }
 
@@ -292,49 +311,88 @@ impl IssueView {
     }
 
     /// Opens the description editor with the cursor at `at`, where the idle description was
-    /// pressed, or at the end.
+    /// pressed, or at the end. It joins the live description first.
     fn edit_body_at(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let w = self.workspace.read(cx);
-        let Some(prose) = w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose) else {
+        let Some(text) = self.description(cx) else {
             return;
         };
-        let editor = BodyEditor {
-            editor: Self::body_editor(&prose, at, cx),
-            base: prose,
-            theirs: None,
-        };
-        self.start(Editing::Body(editor), window, cx);
-    }
-
-    /// An editor over `text` with the cursor at `at`, or at the end.
-    fn body_editor(text: &str, at: Option<usize>, cx: &gpui::App) -> Editor {
+        self.join(&text, cx);
         let mut editor = Editor::new("Add description…", cx).with_scale(PROSE);
-        editor.field.set_text(text);
+        editor.field.set_text(&text);
         let at = at.unwrap_or(text.len()).min(text.len());
         editor.field.press(at, 1, false);
         editor.field.release();
-        editor
+        self.start(Editing::Body(editor), window, cx);
     }
 
-    /// A press on the idle description: a task's box toggles and saves at once, and anywhere
-    /// else starts editing there.
+    /// Joins the live description, starting from `text`, if this view hasn't.
+    fn join(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.joined {
+            return;
+        }
+        self.joined = true;
+        let issue = self.issue.clone();
+        self.workspace.update(cx, |w, _| w.join_doc(&issue, text));
+    }
+
+    /// Sends what was typed into the editor to the draft.
+    fn send_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(Editing::Body(editor)) = &mut self.editing else {
+            return;
+        };
+        let edits = editor.field.take_edits();
+        if edits.is_empty() {
+            return;
+        }
+        let edits: Vec<(std::ops::Range<usize>, &str)> = edits.iter().map(|e| (e.range.clone(), e.text.as_str())).collect();
+        let issue = self.issue.clone();
+        self.workspace.update(cx, |w, cx| w.live_edit(&issue, &edits, cx));
+    }
+
+    /// Brings the open editor up to the draft: others' edits, undo and the merge of a new
+    /// session. The caret moves with the text around it.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let Some(Editing::Body(editor)) = &mut self.editing else {
+            return;
+        };
+        let Some(text) = self.workspace.read(cx).live_doc(&self.issue).map(|d| d.text().to_owned()) else {
+            return;
+        };
+        if editor.field.text == text {
+            return;
+        }
+        let edits: Vec<metor_gpui::Edit> = circular_types::text::Change::between(&editor.field.text, &text)
+            .into_iter()
+            .map(|c| metor_gpui::Edit { range: c.range, text: c.text })
+            .collect();
+        editor.field.apply(&edits);
+        cx.notify();
+    }
+
+    /// Saves the description to GitHub (D129): what the header row's button and ⌘S do.
+    pub fn save_description(&mut self, cx: &mut Context<Self>) {
+        self.send_edits(cx);
+        let issue = self.issue.clone();
+        self.workspace.update(cx, |w, cx| w.save_doc(&issue, cx));
+    }
+
+    /// A press on the idle description: a task's box toggles, as an edit to the draft, and
+    /// anywhere else starts editing there.
     fn press_description(&mut self, offset: usize, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.reader.highlight().task_at(offset).filter(|_| click_count == 1).cloned();
         let Some(task) = task else {
             self.edit_body_at(Some(offset), window, cx);
             return;
         };
-        let base = self.reader.field.text.clone();
+        let text = self.reader.field.text.clone();
+        self.join(&text, cx);
         let (range, with) = task.toggle();
-        let mut prose = base.clone();
-        prose.replace_range(range, with);
-        self.save(
-            IssuePatch {
-                body: Some(BodyEdit { base, prose }),
-                ..Default::default()
-            },
-            cx,
-        );
+        let issue = self.issue.clone();
+        self.workspace.update(cx, |w, cx| {
+            w.live_break(&issue);
+            w.live_edit(&issue, &[(range, with)], cx);
+            w.live_break(&issue);
+        });
     }
 
     /// Opens the sub-issue composer, in the parent's repo.
@@ -359,48 +417,6 @@ impl IssueView {
         cx.notify();
     }
 
-    /// Saves the description with its base (plan 05 §4.2). It closes at once and shows the new
-    /// text through the overlay (D103); if GitHub changed it meanwhile, the editor opens again
-    /// with your text, GitHub's beside it to merge.
-    fn save_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Editing::Body(editor)) = &self.editing else {
-            return;
-        };
-        let mine = editor.editor.field.text.clone();
-        let patch = IssuePatch {
-            body: Some(BodyEdit {
-                base: editor.base.clone(),
-                prose: mine.clone(),
-            }),
-            ..Default::default()
-        };
-        let issue = self.issue.clone();
-        let save = self.workspace.update(cx, |w, cx| w.save(&issue, patch, cx));
-        self.stop(window, cx);
-        cx.spawn_in(window, async move |view, cx| {
-            let result = save.await;
-            let _ = view.update_in(cx, |view, window, cx| match result {
-                Ok(()) | Err(None) => {}
-                Err(Some(circular_client::Error::Api { status: 409, error }))
-                    if error.details.get("prose").is_some_and(|p| p.is_string()) =>
-                {
-                    let theirs = error.details["prose"].as_str().unwrap_or_default().to_owned();
-                    Toasts::push(StateTone::Queued, "The description changed on GitHub: merge and save again", cx);
-                    let editor = BodyEditor {
-                        editor: Self::body_editor(&mine, None, cx),
-                        base: theirs.clone(),
-                        theirs: Some(theirs),
-                                            };
-                    view.start(Editing::Body(editor), window, cx);
-                }
-                Err(Some(e)) => {
-                    Toasts::push(StateTone::Failure, format!("Couldn't save the description: {e}"), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     /// Ends the edit, saving what changed: a blank title is left as it was.
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.editing {
@@ -419,8 +435,11 @@ impl IssueView {
                     );
                 }
             }
-            Some(Editing::Body(e)) if e.editor.field.text == e.base && e.theirs.is_none() => self.stop(window, cx),
-            Some(Editing::Body(_)) => self.save_body(window, cx),
+            // The text is in the draft already; leaving never saves to GitHub (§5.4).
+            Some(Editing::Body(_)) => {
+                self.send_edits(cx);
+                self.stop(window, cx);
+            }
             None => {}
         }
     }
@@ -432,15 +451,36 @@ impl IssueView {
         match (&mut self.editing, ks.key.as_str()) {
             (Some(Editing::Title(_)), "enter") => self.commit(window, cx),
             (Some(Editing::Title(_)), "escape") => self.stop(window, cx),
-            (Some(Editing::Body(_)), "enter" | "s") if primary => self.commit(window, cx),
+            (Some(Editing::Body(_)), "s") if primary => self.save_description(cx),
+            (Some(Editing::Body(_)), "enter") if primary => self.commit(window, cx),
             (Some(Editing::Body(_)), "escape") => self.commit(window, cx),
+            (Some(Editing::Body(_)), "z") if primary => {
+                self.send_edits(cx);
+                let (issue, redo) = (self.issue.clone(), ks.modifiers.shift);
+                self.workspace.update(cx, |w, cx| w.live_undo(&issue, redo, cx));
+                self.follow(cx);
+            }
             (Some(Editing::Title(field)), _) => {
                 if field.handle_key_down(event, cx) {
                     cx.notify();
                 }
             }
             (Some(Editing::Body(e)), _) => {
-                if e.editor.handle_key_down(event, cx) {
+                let before = e.field.cursor;
+                if e.handle_key_down(event, cx) {
+                    // Moving the caret elsewhere ends the undo step.
+                    let moved = e.field.take_edits();
+                    let jumped = moved.is_empty() && e.field.cursor != before;
+                    let edits: Vec<(std::ops::Range<usize>, &str)> = moved.iter().map(|e| (e.range.clone(), e.text.as_str())).collect();
+                    let issue = self.issue.clone();
+                    self.workspace.update(cx, |w, cx| {
+                        if jumped {
+                            w.live_break(&issue);
+                        }
+                        if !edits.is_empty() {
+                            w.live_edit(&issue, &edits, cx);
+                        }
+                    });
                     cx.notify();
                 }
             }
@@ -693,40 +733,76 @@ impl IssueView {
             .into_any_element()
     }
 
+    /// The draft's pill in the view's bottom-right corner (plan 13 §8, as the user chose over a
+    /// header row): "Unsaved changes (⌘S)" while the draft is ahead of GitHub, a save in
+    /// flight, or why the last one failed. A click saves, as ⌘S does.
+    fn render_draft_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = theme(cx);
+        let w = self.workspace.read(cx);
+        let session = w.replica.doc_of(&self.issue)?.spec.session.as_ref()?;
+        let key = if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" };
+        let (text, color, save) = if let Some(saving) = &session.saving {
+            let by = w.replica.users.get(&saving.by).map_or("someone".to_owned(), |u| u.spec.login.clone());
+            (format!("Saving as {by}…"), theme.text_tertiary, false)
+        } else if let Some(error) = &session.error {
+            (format!("{} ({key} to retry)", error.message), theme.state_color(StateTone::Failure), true)
+        } else if session.dirty_since.is_some() {
+            (format!("Unsaved changes ({key})"), theme.text_secondary, true)
+        } else {
+            return None;
+        };
+        let names: Vec<String> = session
+            .contributors
+            .iter()
+            .map(|u| w.replica.users.get(u).map_or("someone".to_owned(), |u| u.spec.login.clone()))
+            .collect();
+        let tip = match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("Edits by {one}, not on GitHub yet")),
+            [rest @ .., last] => Some(format!("Edits by {} and {last}, not on GitHub yet", rest.join(", "))),
+        };
+        let view = cx.entity().downgrade();
+        let hover = theme.selection_bg;
+        Some(
+            div()
+                .id("draft-pill")
+                .absolute()
+                .bottom(px(16.0))
+                .right(px(16.0))
+                .h(px(CONTROL_HEIGHT - 4.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(metor_gpui::row::PILL_RADIUS))
+                .border_1()
+                .border_color(theme.border_primary)
+                .bg(theme.bg_elevated)
+                .text_size(px(SMALL))
+                .text_color(color)
+                .child(text)
+                .when_some(tip, |pill, tip| {
+                    let tip = SharedString::from(tip);
+                    pill.tooltip(move |_, cx| TooltipText::build(tip.clone(), cx))
+                })
+                .when(save, |pill| {
+                    pill.cursor_pointer().hover(move |s| s.bg(hover)).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |view, cx| view.save_description(cx));
+                    })
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_description(&self, prose: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         if let Some(Editing::Body(editor)) = &self.editing {
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .when_some(editor.theirs.as_ref(), |col, theirs| {
-                    col.child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(theme.state_color(StateTone::Queued))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_color(theme.state_color(StateTone::Queued))
-                                    .child("The description changed on GitHub while you edited. Merge its text into yours, then save again. GitHub's version:"),
-                            )
-                            .child(Markdown::parse(theirs).render("theirs", cx)),
-                    )
-                })
-                // Edited in place, as Linear: the text stays where it was read, as Markdown source.
-                .child(
-                    release_outside(div(), &self.edit_focus)
-                        .id("body-editor")
-                        .cursor_text()
-                        .track_focus(&self.edit_focus)
-                        .on_key_down(cx.listener(Self::on_edit_key))
-                        .child(editor.editor.input_element(&self.edit_focus, cx.entity().downgrade())),
-                )
+            // Edited in place, as Linear: the text stays where it was read, as Markdown source.
+            return release_outside(div(), &self.edit_focus)
+                .id("body-editor")
+                .cursor_text()
+                .track_focus(&self.edit_focus)
+                .on_key_down(cx.listener(Self::on_edit_key))
+                .child(editor.input_element(&self.edit_focus, cx.entity().downgrade()))
                 .into_any_element();
         }
         if prose.is_none() {
@@ -1014,11 +1090,12 @@ impl TextFieldHost for IssueView {
     fn text_field(&mut self) -> Option<&mut TextField> {
         match self.editing.as_mut()? {
             Editing::Title(f) => Some(f),
-            Editing::Body(e) => Some(&mut e.editor.field),
+            Editing::Body(e) => Some(&mut e.field),
         }
     }
 
     fn text_field_changed(&mut self, cx: &mut Context<Self>) {
+        self.send_edits(cx);
         cx.notify();
     }
 }
@@ -1045,7 +1122,7 @@ impl Render for IssueView {
         let link = issue_route(&self.slug, &w.replica, &self.issue).map(|r| format!("{}{r}", platform::origin()));
         let invalid_meta = matches!(view.issue.meta, circular_types::MetaState::Invalid { .. });
         let closed = view.issue.state != IssueState::Open;
-        let prose = view.prose;
+        let prose = w.live_doc(&self.issue).map(|d| d.text().to_owned()).or(view.prose);
         let issue_title = view.issue.title;
         let title: AnyElement = match &self.editing {
             // Edited in place, as the description is: same size, line height and wrapping.
@@ -1143,6 +1220,7 @@ impl Render for IssueView {
                     .child(main)
                     .children(properties),
             )
+            .children(self.render_draft_pill(cx))
             .children(overlay)
             .into_any_element()
     }

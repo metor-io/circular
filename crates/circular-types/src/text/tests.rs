@@ -305,3 +305,33 @@ proptest! {
         prop_assert_eq!(after.text(), before.text());
     }
 }
+
+#[test]
+fn ingest_by_hunks_keeps_a_deletion_between_two_github_edits() {
+    let base = "alpha beta gamma delta";
+    let mut doc = seeded(base, &[2]).remove(0);
+    let synced = doc.version().clone();
+    doc.edit(&[(6..11, "")], 0);
+    assert_eq!(doc.text(), "alpha gamma delta");
+    let github = "ALPHA beta gamma DELTA";
+    let hunks = Change::hunks(base, github);
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
+    let edits: Vec<(Range<usize>, &str)> = hunks.iter().map(|c| (c.range.clone(), c.text.as_str())).collect();
+    let ops = doc.edit_as(GITHUB, &synced, &edits);
+    assert_eq!(doc.text(), "ALPHA gamma DELTA");
+    assert_eq!(doc.text_at(&Doc::version_after(&synced, &ops)), github);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    /// Making the hunks in order turns the old text into the new.
+    #[test]
+    fn hunks_rebuild_the_new_text(before in "[ab é.\n]{0,24}", after in "[ab é.\n]{0,24}") {
+        let mut text = before.clone();
+        for c in Change::hunks(&before, &after) {
+            text.replace_range(c.range.clone(), &c.text);
+        }
+        prop_assert_eq!(text, after);
+    }
+}

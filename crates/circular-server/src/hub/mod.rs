@@ -84,6 +84,8 @@ impl Inner {
 pub struct Hub {
     inner: Arc<Inner>,
     heartbeat: Duration,
+    /// Live documents, whose frames ride the same streams (plan 13 §3.2).
+    live: crate::live::Live,
 }
 
 impl std::fmt::Debug for Hub {
@@ -116,10 +118,23 @@ impl Hub {
                 stalled: AtomicBool::new(false),
                 wake: Notify::new(),
                 shutdown: CancellationToken::new(),
-                pool,
+                pool: pool.clone(),
             }),
             heartbeat: Duration::from_secs(HEARTBEAT_SECS),
+            live: crate::live::Live::new(pool.clone(), crate::live::LiveConfig::default()),
         }
+    }
+
+    /// Replaces live documents, to give them other timings.
+    #[must_use]
+    pub fn with_live(mut self, live: crate::live::Live) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Live documents.
+    pub fn live(&self) -> &crate::live::Live {
+        &self.live
     }
 
     /// Overrides the idle heartbeat interval, for tests.
@@ -173,7 +188,7 @@ impl Hub {
         caller: Principal,
         since: Option<i64>,
     ) -> Result<Stream> {
-        stream::start(self.inner.clone(), self.heartbeat, ws, caller, since).await
+        stream::start(self.inner.clone(), self.live.clone(), self.heartbeat, ws, caller, since).await
     }
 }
 

@@ -281,6 +281,18 @@ impl Client {
             .await
     }
 
+    /// Saves a live draft to GitHub (plan 13 §3.2): the text at `req.through`. Fails with
+    /// `doc_changed` when GitHub's text changed meanwhile and was merged into the draft.
+    pub async fn save_doc(
+        &self,
+        ws: &WorkspaceId,
+        doc: &circular_types::DocId,
+        req: &circular_types::live::SaveRequest,
+    ) -> Result<Object<circular_types::live::Doc>> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/docs/{doc}/save"), req)
+            .await
+    }
+
     /// Queues a bulk edit; its progress arrives on the stream.
     pub async fn bulk_edit(&self, ws: &WorkspaceId, b: &BulkPatch) -> Result<Object<WriteJob>> {
         self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}/issues"), b)

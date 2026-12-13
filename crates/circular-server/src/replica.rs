@@ -29,6 +29,13 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
        SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
      ORDER BY o.id";
 
+/// Live documents of the workspace's issues (plan 13 §6.1).
+const DOCS: &str = select_objects!(
+    "WHERE type = 'doc' AND payload->'target'->>'issue' IN (
+       SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
+     ORDER BY id"
+);
+
 /// The shared objects the replica references, of the kind `$2`.
 const SHARED: &str = "WITH issues AS (
        SELECT o.payload FROM objects o
@@ -106,6 +113,8 @@ pub async fn read(
     emit(charts.into_iter().map(SnapshotLine::Chart).collect()).await?;
     let issues = typed::<IssueHead>(rows(conn, ISSUES, ws, None).await?)?;
     emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
+    let docs = typed::<circular_types::live::Doc>(rows(conn, DOCS, ws, None).await?)?;
+    emit(docs.into_iter().map(SnapshotLine::Doc).collect()).await?;
     for ty in SHARED_KINDS {
         let r = rows(conn, SHARED, ws, Some(ty)).await?;
         let lines = match ty {
@@ -162,6 +171,7 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         ObjectType::Workspace => SnapshotLine::Workspace(Object::try_from(row)?),
         ObjectType::WriteJob => SnapshotLine::WriteJob(Object::try_from(row)?),
         ObjectType::Chart => SnapshotLine::Chart(Object::try_from(row)?),
+        ObjectType::Doc => SnapshotLine::Doc(Object::try_from(row)?),
         _ => return Ok(None),
     }))
 }

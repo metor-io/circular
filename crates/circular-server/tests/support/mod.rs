@@ -34,6 +34,8 @@ pub struct Env {
     pub auth: std::sync::Arc<Auth>,
     /// Search with the hash embedder (D95); tests index with `index_now`.
     pub search: Search,
+    /// Live documents, whose workers tests run by hand with `tick`.
+    pub live: circular_server::live::Live,
     pub pool: PgPool,
     pub base: Url,
     pub project: String,
@@ -182,6 +184,7 @@ impl Env {
             sync,
             auth,
             search,
+            live: hub.live().clone(),
             pool,
             base,
             project,

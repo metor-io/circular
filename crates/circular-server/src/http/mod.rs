@@ -1,6 +1,7 @@
 //! The HTTP API (plan 04 §4): axum routes over `Auth`, `SyncEngine` and the watch hub.
 
 mod charts;
+mod docs;
 mod error;
 mod extract;
 mod lookup;
@@ -79,7 +80,10 @@ impl AppState {
         let sync = SyncEngine::from_config(pool.clone(), config.github.clone())?;
         let auth = Auth::from_config(pool.clone(), sync.github().clone(), config.auth.clone())?;
         let search = Search::from_config(pool.clone(), &config.search)?;
+        let live = crate::live::Live::new(pool.clone(), config.live.clone());
+        let hub = Hub::new(pool.clone()).with_live(live);
         Ok(Self::new(pool, auth, sync)
+            .with_hub(hub)
             .with_limits(config.limits())
             .with_search(search))
     }
@@ -118,6 +122,7 @@ impl AppState {
         setup::backfill_slugs(&self.pool).await?;
         let tracker = TaskTracker::new();
         self.hub.start(shutdown.clone(), &tracker);
+        self.hub.live().spawn(self.sync.clone(), self.auth.clone(), shutdown.clone(), &tracker);
         let workers = self.sync.spawn();
         let jobs = self.sync.spawn_jobs(self.auth.clone(), self.limits.jobs);
         tracker.spawn(self.search.clone().run(shutdown.clone()));
@@ -195,6 +200,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/workspaces/{ws}/lookup/issues", get(lookup::issues))
         .route("/workspaces/{ws}/watch", get(watch::watch))
+        .route("/workspaces/{ws}/docs/{doc}/save", post(docs::save))
         .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
         .route(
             "/workspaces/{ws}/issues/{id}",

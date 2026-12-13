@@ -68,6 +68,10 @@
 | CIR-3014 | `model_invalid` | – | the embedding model directory must hold bge-small-en-v1.5's model.safetensors, tokenizer.json and config.json |
 | CIR-3015 | `chart_stale` | 409 | the chart changed since this edit started; apply the edit to the chart in the details and save again |
 | CIR-3016 | `schedule_stale` | 409 | dates or links changed since the preview; show the outcome in the details and confirm again |
+| CIR-3017 | `doc_too_large` | 413 | the description would be longer than GitHub allows; shorten it |
+| CIR-3018 | `doc_changed` | 409 | the description changed on GitHub and was merged into the draft; check it and save again |
+| CIR-3019 | `save_in_progress` | 409 | someone is saving this draft; wait for it to finish |
+| CIR-3020 | `doc_not_live` | 409 | the draft has no session in that epoch; rejoin it |
 
 ## GitHub and sync (4000–4999)
 

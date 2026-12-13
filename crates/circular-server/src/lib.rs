@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod http;
+pub mod live;
 pub mod hub;
 pub mod replica;
 pub mod search;

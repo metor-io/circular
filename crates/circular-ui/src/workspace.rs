@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use circular_client::{ChartEdit, Client, Pending, PendingId, Replica, WatchEvent};
+use circular_client::{ChartEdit, Client, LiveDoc, Outbox, Pending, PendingId, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
 use circular_types::history::FieldEvent;
 use circular_types::schedule::{Change, Outcome, Shift};
@@ -46,6 +46,12 @@ pub struct WorkspaceState {
     pub status: Status,
     /// How many open views read each issue's description, so closing one keeps it for the rest.
     viewers: HashMap<IssueId, usize>,
+    /// Sends frames on the current watch, once it is up.
+    outbox: Option<Outbox>,
+    /// Live descriptions joined (plan 13), and how many views hold each.
+    live: HashMap<IssueId, (LiveDoc, usize)>,
+    /// Descriptions to save once everything typed has reached the server.
+    saves: Vec<IssueId>,
     _feed: Task<()>,
 }
 
@@ -65,6 +71,9 @@ impl WorkspaceState {
             pending: Pending::default(),
             status: Status::Loading,
             viewers: HashMap::new(),
+            outbox: None,
+            live: HashMap::new(),
+            saves: Vec::new(),
             _feed: feed,
         }
     }
@@ -111,6 +120,8 @@ impl WorkspaceState {
                 return;
             }
             let mut watch = client.watch(&ws, Some(since));
+            let outbox = watch.outbox();
+            let _ = this.update(cx, |w, _| w.connected(outbox));
             while let Some(event) = watch.next().await {
                 let step = match event {
                     Ok(WatchEvent::Frame(frame)) => this.update(cx, |w, cx| w.frame(&frame, cx)),
@@ -147,6 +158,9 @@ impl WorkspaceState {
     }
 
     fn frame(&mut self, frame: &WatchFrame, cx: &mut Context<Self>) {
+        if self.doc_frame(frame, cx) {
+            return;
+        }
         let changed = self.replica.apply(frame);
         let live = match frame {
             WatchFrame::CaughtUp { .. } => true,
@@ -524,5 +538,181 @@ impl WorkspaceState {
             cx.update(|cx| Toasts::push(tone, message, cx));
             return;
         }
+    }
+}
+
+/// Live descriptions (plan 13): joined while a view shows one that has a session or edits it,
+/// fed by the watch, and saved to GitHub only when asked (D129).
+impl WorkspaceState {
+    /// A new watch is up: every live description joins on it.
+    fn connected(&mut self, outbox: Outbox) {
+        for (doc, _) in self.live.values() {
+            outbox.send(doc.join());
+        }
+        self.outbox = Some(outbox);
+    }
+
+    /// Feeds a document frame to its description. Returns whether it was one.
+    fn doc_frame(&mut self, frame: &WatchFrame, cx: &mut Context<Self>) -> bool {
+        if !matches!(
+            frame,
+            WatchFrame::DocState { .. }
+                | WatchFrame::DocOps { .. }
+                | WatchFrame::DocAck { .. }
+                | WatchFrame::DocPresence { .. }
+                | WatchFrame::DocClosed { .. }
+        ) {
+            return false;
+        }
+        let Some((issue, (doc, _))) = self.live.iter_mut().find(|(_, (d, _))| d.concerns(frame)) else {
+            return true;
+        };
+        let issue = issue.clone();
+        let applied = doc.apply(frame);
+        if applied.diverged {
+            doc.diverged();
+        }
+        if let Some(outbox) = &self.outbox {
+            if applied.rejoin || applied.diverged {
+                outbox.send(doc.join());
+            }
+            while let Some(f) = doc.outgoing() {
+                outbox.send(f);
+            }
+        }
+        if let WatchFrame::DocClosed { reason, .. } = frame
+            && let Some(why) = closed_reason(*reason)
+        {
+            Toasts::push(StateTone::Failure, why, cx);
+        }
+        if self.saves.contains(&issue) && doc.settled() {
+            self.saves.retain(|i| *i != issue);
+            self.save_doc(&issue, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The live description of `issue`, if joined.
+    pub fn live_doc(&self, issue: &IssueId) -> Option<&LiveDoc> {
+        self.live.get(issue).map(|(d, _)| d)
+    }
+
+    /// Joins `issue`'s description for a view, starting from the text it shows now.
+    pub fn join_doc(&mut self, issue: &IssueId, prose: &str) {
+        if let Some((_, n)) = self.live.get_mut(issue) {
+            *n += 1;
+            return;
+        }
+        let doc = LiveDoc::new(circular_types::live::Target::IssueBody { issue: issue.clone() }, prose);
+        if let Some(outbox) = &self.outbox {
+            outbox.send(doc.join());
+        }
+        self.live.insert(issue.clone(), (doc, 1));
+    }
+
+    /// A view lets go of `issue`'s description; the last one leaves it.
+    pub fn leave_doc(&mut self, issue: &IssueId) {
+        let Some((doc, n)) = self.live.get_mut(issue) else {
+            return;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        // What wasn't sent yet goes first, so nothing typed is lost.
+        if let Some(outbox) = &self.outbox {
+            while let Some(f) = doc.outgoing() {
+                outbox.send(f);
+            }
+            if let Some(f) = doc.leave() {
+                outbox.send(f);
+            }
+        }
+        self.live.remove(issue);
+        self.saves.retain(|i| i != issue);
+    }
+
+    /// Applies the editor's edits to `issue`'s description and sends them.
+    pub fn live_edit(&mut self, issue: &IssueId, edits: &[(std::ops::Range<usize>, &str)], cx: &mut Context<Self>) {
+        let Some((doc, _)) = self.live.get_mut(issue) else {
+            return;
+        };
+        let now = u64::try_from(crate::platform::now().timestamp_millis()).unwrap_or_default();
+        doc.edit(edits, now);
+        if let Some(outbox) = &self.outbox {
+            while let Some(f) = doc.outgoing() {
+                outbox.send(f);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Undoes (or with `redo`, redoes) this client's latest step in `issue`'s description.
+    /// Returns whether there was one.
+    pub fn live_undo(&mut self, issue: &IssueId, redo: bool, cx: &mut Context<Self>) -> bool {
+        let Some((doc, _)) = self.live.get_mut(issue) else {
+            return false;
+        };
+        let done = match redo {
+            true => doc.redo(),
+            false => doc.undo(),
+        };
+        if done.is_none() {
+            return false;
+        }
+        if let Some(outbox) = &self.outbox {
+            while let Some(f) = doc.outgoing() {
+                outbox.send(f);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Ends the current undo step in `issue`'s description.
+    pub fn live_break(&mut self, issue: &IssueId) {
+        if let Some((doc, _)) = self.live.get_mut(issue) {
+            doc.break_group();
+        }
+    }
+
+    /// Saves `issue`'s draft to GitHub as this user (plan 13 §7.2), once the server has all of
+    /// it. The header row shows the save in flight; a failure is also a toast.
+    pub fn save_doc(&mut self, issue: &IssueId, cx: &mut Context<Self>) {
+        let Some((doc, _)) = self.live.get(issue) else {
+            return;
+        };
+        let (Some(id), Some(req)) = (doc.doc.clone(), doc.save_request()) else {
+            if !self.saves.contains(issue) {
+                self.saves.push(issue.clone());
+            }
+            return;
+        };
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |_, cx| {
+            let Err(e) = client.save_doc(&ws, &id, &req).await else {
+                return;
+            };
+            if cx.update(|cx| Session::expire(&e, cx)) {
+                return;
+            }
+            let message = match e.is(circular_types::codes::Code::DocChanged) {
+                true => "Merged changes from GitHub: check and save again".to_owned(),
+                false => format!("Couldn't save the description: {e}"),
+            };
+            cx.update(|cx| Toasts::push(StateTone::Failure, message, cx));
+        })
+        .detach();
+    }
+}
+
+/// What to tell the user when the server stops a description for them, if anything.
+fn closed_reason(reason: circular_types::live::DocClose) -> Option<&'static str> {
+    use circular_types::live::DocClose;
+    match reason {
+        DocClose::TooLarge => Some("The description is too long for GitHub; the last edit wasn't kept"),
+        DocClose::Forbidden => Some("You can't edit this description on GitHub"),
+        DocClose::Ended | DocClose::Snapshot | DocClose::Diverged => None,
     }
 }

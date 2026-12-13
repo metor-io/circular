@@ -229,6 +229,10 @@ local_id!(
     /// The id of a queued [`WriteJob`](crate::WriteJob).
     WriteJobId, "write job", "wj"
 );
+local_id!(
+    /// The id of a live [`Doc`](crate::live::Doc).
+    DocId, "doc", "doc"
+);
 
 #[cfg(test)]
 mod tests {

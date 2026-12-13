@@ -128,6 +128,10 @@ codes! {
     ModelInvalid = 3014, "model_invalid", -, "the embedding model directory must hold bge-small-en-v1.5's model.safetensors, tokenizer.json and config.json";
     ChartStale = 3015, "chart_stale", 409, "the chart changed since this edit started; apply the edit to the chart in the details and save again";
     ScheduleStale = 3016, "schedule_stale", 409, "dates or links changed since the preview; show the outcome in the details and confirm again";
+    DocTooLarge = 3017, "doc_too_large", 413, "the description would be longer than GitHub allows; shorten it";
+    DocChanged = 3018, "doc_changed", 409, "the description changed on GitHub and was merged into the draft; check it and save again";
+    SaveInProgress = 3019, "save_in_progress", 409, "someone is saving this draft; wait for it to finish";
+    DocNotLive = 3020, "doc_not_live", 409, "the draft has no session in that epoch; rejoin it";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";

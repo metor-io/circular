@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 /// Who made an op and when, in Lamport order: `value` first, `replica` breaking ties.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Lamport {
     pub value: u32,
     pub replica: u16,
@@ -242,6 +242,12 @@ impl Doc {
     /// The visible text.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// A hash of the visible text (FNV-1a), the same on every platform, which the server sends
+    /// so a client can tell its copy has diverged.
+    pub fn hash(&self) -> u64 {
+        self.text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
     }
 
     /// Everything applied so far.
@@ -690,7 +696,55 @@ impl Doc {
     }
 }
 
+/// The most token edits [`Change::hunks`] looks for before settling for one hunk.
+const MAX_HUNK_EDITS: usize = 2_000;
+
 impl Change {
+    /// The changes from `before` to `after` by word: words, runs of space and single other
+    /// characters, compared with Myers' algorithm. Ranges are in `before`, last first, so making
+    /// them in order leaves each one's range valid. Ingest uses these rather than
+    /// [`between`](Self::between) so text between two edits made on GitHub isn't deleted and
+    /// inserted again, which would undo a draft's edits there.
+    pub fn hunks(before: &str, after: &str) -> Vec<Change> {
+        let a = tokens(before);
+        let b = tokens(after);
+        let Some(script) = myers(&a, &b) else {
+            return Self::between(before, after);
+        };
+        let start = |t: &[(usize, &str)], i: usize, text: &str| t.get(i).map_or(text.len(), |(at, _)| *at);
+        let mut hunks = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        let mut pending: Option<(usize, usize)> = None;
+        let flush = |pending: &mut Option<(usize, usize)>, i: usize, j: usize, hunks: &mut Vec<Change>| {
+            if let Some((i0, j0)) = pending.take() {
+                hunks.push(Change {
+                    range: start(&a, i0, before)..start(&a, i, before),
+                    text: after[start(&b, j0, after)..start(&b, j, after)].to_string(),
+                });
+            }
+        };
+        for step in script {
+            match step {
+                Step::Same => {
+                    flush(&mut pending, i, j, &mut hunks);
+                    i += 1;
+                    j += 1;
+                }
+                Step::Delete => {
+                    pending.get_or_insert((i, j));
+                    i += 1;
+                }
+                Step::Insert => {
+                    pending.get_or_insert((i, j));
+                    j += 1;
+                }
+            }
+        }
+        flush(&mut pending, i, j, &mut hunks);
+        hunks.reverse();
+        hunks
+    }
+
     /// The change from `before` to `after`, as one replaced range between their common prefix
     /// and suffix, or nothing when they are equal.
     pub fn between(before: &str, after: &str) -> Vec<Change> {
@@ -721,6 +775,111 @@ impl Change {
             text: after[prefix..after.len() - suffix].to_string(),
         }]
     }
+}
+
+/// `text` as tokens with their byte offsets: runs of word characters, runs of whitespace, and
+/// single other characters.
+fn tokens(text: &str) -> Vec<(usize, &str)> {
+    #[derive(PartialEq)]
+    enum Class {
+        Word,
+        Space,
+        Other,
+    }
+    let class = |c: char| match c {
+        c if c.is_alphanumeric() || c == '_' => Class::Word,
+        c if c.is_whitespace() => Class::Space,
+        _ => Class::Other,
+    };
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let kind = class(c);
+        let mut end = start + c.len_utf8();
+        if kind != Class::Other {
+            while let Some((i, next)) = chars.peek().copied() {
+                if class(next) != kind {
+                    break;
+                }
+                end = i + next.len_utf8();
+                chars.next();
+            }
+        }
+        out.push((start, &text[start..end]));
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Same,
+    Delete,
+    Insert,
+}
+
+/// The shortest edit script from `a` to `b` (Myers, 1986), or `None` past
+/// [`MAX_HUNK_EDITS`].
+fn myers(a: &[(usize, &str)], b: &[(usize, &str)]) -> Option<Vec<Step>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = (n + m) as usize;
+    let offset = max as isize + 1;
+    let mut v = vec![0isize; 2 * max + 3];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut found = false;
+    for d in 0..=max.min(MAX_HUNK_EDITS) as isize {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let ix = (k + offset) as usize;
+            let mut x = if k == -d || (k != d && v[ix - 1] < v[ix + 1]) {
+                v[ix + 1]
+            } else {
+                v[ix - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize].1 == b[y as usize].1 {
+                x += 1;
+                y += 1;
+            }
+            v[ix] = x;
+            if x >= n && y >= m {
+                found = true;
+                break;
+            }
+            k += 2;
+        }
+        if found {
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (0..trace.len() as isize).rev() {
+        let v = &trace[d as usize];
+        let k = x - y;
+        let prev_k = if k == -d || (k != d && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = if d == 0 { 0 } else { v[(prev_k + offset) as usize] };
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            steps.push(Step::Same);
+            x -= 1;
+            y -= 1;
+        }
+        if d > 0 {
+            steps.push(if x == prev_x { Step::Insert } else { Step::Delete });
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+    steps.reverse();
+    Some(steps)
 }
 
 #[cfg(test)]

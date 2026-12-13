@@ -29,11 +29,12 @@ pub enum ObjectType {
     Session,
     UserToken,
     WriteJob,
+    Doc,
 }
 
 impl ObjectType {
     /// Every object type, in the order of the database enum.
-    pub const ALL: [ObjectType; 14] = [
+    pub const ALL: [ObjectType; 15] = [
         Self::Issue,
         Self::ProjectItem,
         Self::Comment,
@@ -48,6 +49,7 @@ impl ObjectType {
         Self::Session,
         Self::UserToken,
         Self::WriteJob,
+        Self::Doc,
     ];
 
     /// The database enum value, such as `"project_item"`.
@@ -68,6 +70,7 @@ impl ObjectType {
             Self::Session => "session",
             Self::UserToken => "user_token",
             Self::WriteJob => "write_job",
+            Self::Doc => "doc",
         }
     }
 

@@ -937,3 +937,54 @@ measured from screenshots.
 6. **Tests.** Convergence runs at 10,000 cases (2–5 replicas, 40 steps, random delivery,
    duplicates, undo and redo, against a causal-order reference), and the snapshot property
    at 2,000. The suite takes about 4 s.
+
+### Steps 3 and 4: relay, storage and GitHub (2026-12-13)
+
+Built together, since the save route needs ingest to answer `doc_changed`.
+
+- **Wire.** `Doc` gained `epochs` (the last epoch used, since `session: None` would lose it)
+  and `Session.replicas` (the last replica handed out). Replicas are never reused within an
+  epoch: a rejoin with a cursor keeps its replica if it was handed out, and anything else gets
+  the next one. `Doc.key` is `doc_key` on the wire, so the unique index can't collide with a
+  ProjectItem's `target`. The goldens are in `wire.rs` (`live_docs`).
+- **Migration** `m20261213_000008_live`. The unique index on `payload->>'doc_key'` has no
+  type predicate, because an enum value added in a transaction can't be used in it. Other
+  kinds have no `doc_key`, and nulls never collide.
+- **Server** (`crate::live`). `Live` is owned by the `Hub` and handed to each stream. A room
+  is this instance's view of a session. The log is the truth: ops are appended, under the
+  per-document advisory lock, before they are relayed or acknowledged. The room caches
+  contributors so only a first edit writes the object; saves and ingests refresh the cache.
+  `DocAck.hash` (FNV-1a of the text, `text::Doc::hash`) goes out every 100 ops.
+- **Writers.** Every workspace member may type for now. Step 5 adds `viewerCanUpdate`.
+- **Save.** `POST …/docs/{doc}/save` takes a 2-minute lease, then rebuilds the text at
+  `through` and GitHub's text at `synced_at` from the log. It writes through `sync.edit` with
+  that base. `EditConflict` merges GitHub's text in as replica 0 and answers `doc_changed`.
+- **Workers.** One `tick` (`[server.live] tick_ms`, 5 s) ingests changed prose, autosaves
+  (`autosave_idle_secs`, 30 min), and ends clean sessions (`linger_secs`, 10 min). The tests
+  run `tick` by hand.
+- **Ingest.** It compares `Issue.prose`'s sha256 with `synced`, and skips text a save in
+  flight is writing.
+- **Snapshots.** The last one out of a dirty draft snapshots it, and so does an epoch past
+  `snapshot_ops` (5,000).
+- **Client.** `LiveDoc` is pure. Before its first state it keeps typed text as text. Any full
+  state (a join, a new epoch, a recovery) is merged with `Doc::merge` from the acknowledged
+  text, so nothing typed is lost. A resumed state resends what wasn't acknowledged.
+- **Watch.** `Watch::outbox()` sends frames from the GUI. The watch remembers joins and
+  rejoins each document, with no cursor, on every connection.
+- **The description** joins when it opens with a session, or when editing starts. Every
+  keystroke goes to the draft, and ⌘Z / ⇧⌘Z undo this client's steps. Escape and blur leave
+  the editor without saving, and a task toggle is an edit to the draft. `BodyEditor`, its
+  base and the 409 panel are gone.
+- **The draft pill (user's decision, replacing §8's header row).** The user found a
+  full-width row with a Save button too prominent. Instead, a small pill sits in the issue
+  view's bottom-right corner:
+  - "Unsaved changes (⌘S)" while the draft is ahead of GitHub;
+  - "Saving as alice…" while a save is in flight;
+  - the error, with "⌘S to retry", after a failure.
+
+  A click saves, as ⌘S does, and the tooltip names the contributors.
+- **Left for later.**
+  - The autosave's `2^n` backoff. It retries each tick, three times per contributor.
+  - Refusing a `<!-- circular` line.
+  - The activity's Save entries.
+  - The "Open on GitHub" warning.

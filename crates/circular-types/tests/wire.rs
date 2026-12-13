@@ -554,3 +554,158 @@ fn text_ops() {
     assert_eq!(serde_json::to_value(&ops).unwrap(), want);
     assert_eq!(serde_json::from_value::<Vec<Op>>(want).unwrap(), ops);
 }
+
+#[test]
+fn live_docs() {
+    use circular_types::live::{Doc, DocClose, DocCursor, GithubVersion, Participant, Presence, SaveRequest, Session, Target};
+    use circular_types::api::{ClientFrame, WatchFrame};
+    use circular_types::text::{Anchor, Lamport, Version};
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z").unwrap().to_utc();
+    let issue = IssueId::from("I_1".to_owned());
+    let doc_id = DocId::from("doc_01".to_owned());
+    let alice = UserId::from("U_a".to_owned());
+    let mut version = Version::default();
+    version.observe(Lamport { value: 1, replica: 0 });
+    let mut doc = Doc::new(Target::IssueBody { issue: issue.clone() });
+    doc.epochs = 1;
+    doc.session = Some(Session {
+        epoch: 1,
+        synced: GithubVersion::IssueBody { prose_sha256: "ab".into() },
+        synced_at: version.clone(),
+        dirty_since: Some(at),
+        contributors: vec![alice.clone()],
+        left_at: None,
+        participants: vec![Participant { replica: 2, user: alice.clone(), writer: true, color: 0, instance: "i".into() }],
+        replicas: 2,
+        saving: None,
+        error: None,
+    });
+    let frames = (
+        WatchFrame::DocAck { doc: doc_id.clone(), epoch: 1, seq: 4, through: Lamport { value: 3, replica: 2 }, hash: Some(7) },
+        WatchFrame::DocPresence {
+            doc: doc_id.clone(),
+            replica: 2,
+            presence: Presence { focused: true, selections: vec![(Anchor::START, Anchor::END)], lamport: Lamport { value: 3, replica: 2 } },
+        },
+        WatchFrame::DocClosed { doc: doc_id.clone(), epoch: 1, reason: DocClose::Snapshot },
+        ClientFrame::DocJoin {
+            target: Target::IssueBody { issue },
+            since: Some(DocCursor { doc: doc_id.clone(), epoch: 1, seq: 4, replica: 2 }),
+        },
+        ClientFrame::DocLeave { doc: doc_id },
+        SaveRequest { epoch: 1, through: 4 },
+    );
+    let want = json!({
+      "doc": {
+        "doc_key": "issue_body:I_1",
+        "epochs": 1,
+        "saves": [],
+        "session": {
+          "contributors": [
+            "U_a"
+          ],
+          "dirty_since": "2026-12-13T10:00:00Z",
+          "epoch": 1,
+          "participants": [
+            {
+              "color": 0,
+              "instance": "i",
+              "replica": 2,
+              "user": "U_a",
+              "writer": true
+            }
+          ],
+          "replicas": 2,
+          "synced": {
+            "kind": "issue_body",
+            "prose_sha256": "ab"
+          },
+          "synced_at": [
+            [
+              0,
+              1
+            ]
+          ]
+        },
+        "target": {
+          "issue": "I_1",
+          "kind": "issue_body"
+        }
+      },
+      "frames": [
+        {
+          "doc": "doc_01",
+          "epoch": 1,
+          "frame": "doc_ack",
+          "hash": 7,
+          "seq": 4,
+          "through": {
+            "replica": 2,
+            "value": 3
+          }
+        },
+        {
+          "doc": "doc_01",
+          "frame": "doc_presence",
+          "presence": {
+            "focused": true,
+            "lamport": {
+              "replica": 2,
+              "value": 3
+            },
+            "selections": [
+              [
+                {
+                  "bias": "left",
+                  "insertion": {
+                    "replica": 0,
+                    "value": 0
+                  },
+                  "offset": 0
+                },
+                {
+                  "bias": "right",
+                  "insertion": {
+                    "replica": 65535,
+                    "value": 4_294_967_295u32
+                  },
+                  "offset": 0
+                }
+              ]
+            ]
+          },
+          "replica": 2
+        },
+        {
+          "doc": "doc_01",
+          "epoch": 1,
+          "frame": "doc_closed",
+          "reason": "snapshot"
+        },
+        {
+          "frame": "doc_join",
+          "since": {
+            "doc": "doc_01",
+            "epoch": 1,
+            "replica": 2,
+            "seq": 4
+          },
+          "target": {
+            "issue": "I_1",
+            "kind": "issue_body"
+          }
+        },
+        {
+          "doc": "doc_01",
+          "frame": "doc_leave"
+        },
+        {
+          "epoch": 1,
+          "through": 4
+        }
+      ]
+    }
+    );
+    let got = json!({"doc": doc, "frames": frames});
+    assert_eq!(got, want);
+}

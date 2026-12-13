@@ -12,7 +12,10 @@ use crate::ids::{
     CommentId, FieldId, IssueId, LabelId, MilestoneId, OptionId, RepoId, SessionId, UserId,
     WorkspaceId,
 };
+use crate::ids::DocId;
 use crate::issue::{Issue, IssueState};
+use crate::live::{Doc, DocClose, DocCursor, Presence, Target};
+use crate::text::{Lamport, Op};
 use crate::meta::MetaState;
 use crate::object::{Object, spec};
 use crate::project::ProjectItem;
@@ -170,6 +173,8 @@ pub enum SnapshotLine {
     WriteJob(Object<WriteJob>),
     /// A chart (plan 10 §3).
     Chart(Object<Chart>),
+    /// A live document of one of the replica's issues (plan 13 §6.1).
+    Doc(Object<Doc>),
     End {
         /// Object lines sent.
         count: u64,
@@ -195,6 +200,7 @@ pub enum AnyEvent {
     Milestone(Event<Milestone>),
     WriteJob(Event<WriteJob>),
     Chart(Event<Chart>),
+    Doc(Event<Doc>),
 }
 
 impl AnyEvent {
@@ -212,6 +218,7 @@ impl AnyEvent {
             Self::Milestone(e) => e.seq(),
             Self::WriteJob(e) => e.seq(),
             Self::Chart(e) => e.seq(),
+            Self::Doc(e) => e.seq(),
         }
     }
 }
@@ -234,6 +241,32 @@ pub enum WatchFrame {
     ResyncRequired { oldest_seq: i64 },
     /// Fatal; the server closes with [`CLOSE_ERROR`].
     Error { error: ApiError },
+    /// A joined document's current epoch (plan 13 §3.3): its ops from seq `from` through `seq`,
+    /// and the replica to edit as. `from` 0 is the whole epoch, to load afresh; otherwise the
+    /// ops continue the client's copy.
+    DocState {
+        doc: DocId,
+        target: Target,
+        epoch: u32,
+        replica: u16,
+        from: i64,
+        seq: i64,
+        ops: Vec<Op>,
+    },
+    /// Another replica's ops, the last at `seq`. These frames don't move the event cursor.
+    DocOps { doc: DocId, epoch: u32, seq: i64, ops: Vec<Op> },
+    /// The client's ops through `through` are stored, the last at `seq`. `hash` is the
+    /// server's text's hash every 100 ops, to catch divergence (§9).
+    DocAck {
+        doc: DocId,
+        epoch: u32,
+        seq: i64,
+        through: Lamport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<u64>,
+    },
+    DocPresence { doc: DocId, replica: u16, presence: Presence },
+    DocClosed { doc: DocId, epoch: u32, reason: DocClose },
 }
 
 /// Client-to-server watch frames.
@@ -243,6 +276,16 @@ pub enum ClientFrame {
     /// Deliver this issue's body and comments until `close`.
     Open { issue: IssueId },
     Close { issue: IssueId },
+    /// Join a target's document, or rejoin from where the client's copy stands.
+    DocJoin {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DocCursor>,
+    },
+    /// The client's ops, at most [`MAX_BATCH_BYTES`](crate::live::MAX_BATCH_BYTES).
+    DocOps { doc: DocId, epoch: u32, ops: Vec<Op> },
+    DocPresence { doc: DocId, epoch: u32, presence: Presence },
+    DocLeave { doc: DocId },
 }
 
 /// `?since=` on the watch route.

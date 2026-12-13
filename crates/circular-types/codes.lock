@@ -51,6 +51,10 @@
 3014 model_invalid
 3015 chart_stale
 3016 schedule_stale
+3017 doc_too_large
+3018 doc_changed
+3019 save_in_progress
+3020 doc_not_live
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited

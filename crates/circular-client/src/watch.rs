@@ -1,11 +1,16 @@
 //! [`Watch`]: a workspace's event stream, resumed across reconnects (plan 04 §5.2, §7).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 use std::time::Duration;
 
 use circular_types::api::{CLIENT_SILENCE_SECS, CLOSE_RESYNC, ClientFrame, MAX_OPEN, WatchFrame};
 use circular_types::codes::Code;
-use circular_types::{IssueId, WorkspaceId};
+use circular_types::{DocId, IssueId, WorkspaceId};
+use circular_types::live::Target;
+use futures_channel::mpsc;
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 
 use crate::backoff::Backoff;
 use crate::ws::{Frame, Socket};
@@ -35,6 +40,10 @@ pub struct Watch {
     socket: Option<Socket>,
     /// Whether the current socket has delivered a frame; the open set goes out on the first.
     heard: bool,
+    /// Frames the host sends through [`Outbox`]es: live documents' (plan 13 §3.2).
+    outbox: (mpsc::UnboundedSender<ClientFrame>, mpsc::UnboundedReceiver<ClientFrame>),
+    /// Documents joined, by target key, and the id once known: rejoined on each connection.
+    docs: BTreeMap<String, (Target, Option<DocId>)>,
     backoff: Backoff,
     done: bool,
 }
@@ -59,6 +68,8 @@ impl Watch {
             open: BTreeSet::new(),
             socket: None,
             heard: false,
+            outbox: mpsc::unbounded(),
+            docs: BTreeMap::new(),
             backoff: Backoff::default(),
             done: false,
         }
@@ -89,6 +100,25 @@ impl Watch {
             return Ok(());
         }
         self.send(&ClientFrame::Close { issue }).await
+    }
+
+    /// A handle that sends frames on this watch from elsewhere, such as live documents' ops.
+    /// Frames sent while the socket is down are dropped, except joins, which are remembered
+    /// and sent on every connection; a document resends what wasn't acknowledged when it
+    /// rejoins.
+    pub fn outbox(&self) -> Outbox {
+        Outbox(self.outbox.0.clone())
+    }
+
+    /// Notes a frame going out, so joins survive reconnects.
+    fn track(&mut self, f: &ClientFrame) {
+        match f {
+            ClientFrame::DocJoin { target, .. } => {
+                self.docs.entry(target.key()).or_insert((target.clone(), None));
+            }
+            ClientFrame::DocLeave { doc } => self.docs.retain(|_, (_, d)| d.as_ref() != Some(doc)),
+            _ => {}
+        }
     }
 
     async fn send(&mut self, f: &ClientFrame) -> Result<()> {
@@ -153,7 +183,24 @@ impl Watch {
             let Some(socket) = self.socket.as_mut() else {
                 continue;
             };
-            let frame = match time::timeout(SILENCE, socket.next()).await {
+            let picked = {
+                let read = pin!(time::timeout(SILENCE, socket.next()));
+                let queued = pin!(self.outbox.1.next());
+                match select(read, queued).await {
+                    Either::Left((read, _)) => Either::Left(read),
+                    Either::Right((f, _)) => Either::Right(f),
+                }
+            };
+            let read = match picked {
+                Either::Left(read) => read,
+                Either::Right(Some(f)) => {
+                    self.track(&f);
+                    self.send(&f).await?;
+                    continue;
+                }
+                Either::Right(None) => continue,
+            };
+            let frame = match read {
                 Err(time::Elapsed) => Frame::Closed {
                     code: None,
                     reason: format!("no frame for {CLIENT_SILENCE_SECS}s"),
@@ -175,6 +222,12 @@ impl Watch {
                         for issue in self.open.clone() {
                             self.send(&ClientFrame::Open { issue }).await?;
                         }
+                        // Joins with no cursor: the document merges the state it gets with what
+                        // it has, so the host never joins twice.
+                        let docs: Vec<Target> = self.docs.values().map(|(t, _)| t.clone()).collect();
+                        for target in docs {
+                            self.send(&ClientFrame::DocJoin { target, since: None }).await?;
+                        }
                     }
                     match &frame {
                         WatchFrame::CaughtUp { seq } | WatchFrame::Heartbeat { seq } => {
@@ -183,7 +236,16 @@ impl Watch {
                         WatchFrame::Event { event } => {
                             self.since = Some(self.since.map_or(event.seq(), |s| s.max(event.seq())));
                         }
-                        WatchFrame::Fill { .. } => {}
+                        WatchFrame::DocState { doc, target, .. } => {
+                            if let Some(entry) = self.docs.get_mut(&target.key()) {
+                                entry.1 = Some(doc.clone());
+                            }
+                        }
+                        WatchFrame::Fill { .. }
+                        | WatchFrame::DocOps { .. }
+                        | WatchFrame::DocAck { .. }
+                        | WatchFrame::DocPresence { .. }
+                        | WatchFrame::DocClosed { .. } => {}
                         WatchFrame::ResyncRequired { oldest_seq } => {
                             return Ok(WatchEvent::Resync {
                                 oldest_seq: *oldest_seq,
@@ -227,5 +289,16 @@ fn oldest(e: &Error) -> i64 {
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(0),
         _ => 0,
+    }
+}
+
+/// Sends frames on a [`Watch`] from elsewhere. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Outbox(mpsc::UnboundedSender<ClientFrame>);
+
+impl Outbox {
+    /// Queues `frame`. Returns `false` if the watch has gone.
+    pub fn send(&self, frame: ClientFrame) -> bool {
+        self.0.unbounded_send(frame).is_ok()
     }
 }

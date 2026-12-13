@@ -452,33 +452,39 @@ async fn db_ui_peek_edit_and_create(pool: PgPool) {
             .unwrap()
         });
 
-        // E edits the description. GitHub changes it meanwhile: the save keeps the text and
-        // shows GitHub's, and saving again over it goes through.
+        // E edits the live description (plan 13). Leaving the editor keeps the text in the
+        // shared draft without saving it to GitHub (D129).
         ui.keys(w, "e");
         ui.cx.simulate_input(w.into(), " and more");
-        // Enter starts a new line; Escape saves, as leaving the editor does.
+        // Enter starts a new line; Escape leaves.
         ui.keys(w, "enter");
         ui.cx.simulate_input(w.into(), "line two");
-        ui.env.gh.edit_issue(&i1, "First", "Changed on GitHub");
         ui.keys(w, "escape");
-        ui.wait("the conflict", |cx| {
+        assert!(!w.read_with(&ui.cx, |root, cx| root.peek().unwrap().read(cx).is_editing()).unwrap());
+        let description = |ui: &mut Ui| {
+            w.read_with(&ui.cx, |root, cx| root.peek().unwrap().read(cx).description(cx)).unwrap()
+        };
+        assert_eq!(description(ui).as_deref(), Some("Body and more\nline two"));
+        ui.wait("the unsaved draft", |cx| {
             w.read_with(cx, |root, cx| {
-                root.peek().unwrap().read(cx).conflict() == Some("Changed on GitHub")
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.doc_of(&key).is_some_and(|d| d.spec.dirty())
             })
             .unwrap()
         });
-        // The editor closes at once and shows the text (D103); GitHub gets it in the background.
-        ui.primary(w, "enter");
-        assert!(!w.read_with(&ui.cx, |root, cx| root.peek().unwrap().read(cx).is_editing()).unwrap());
-        let shown = w
-            .read_with(&ui.cx, |root, cx| {
-                let ws = root.workspace().unwrap().read(cx);
-                ws.pending.view(&ws.replica, &IssueId::from(i1.clone())).and_then(|v| v.prose)
-            })
-            .unwrap();
-        assert!(shown.is_some_and(|p| p.starts_with("Body and more\nline two")));
+        assert!(ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Body\n") || ui.env.gh.issue_json(&i1)["body"] == "Body");
+
+        // GitHub changes it meanwhile: Save merges GitHub's text in and asks to check it, and
+        // saving again writes both.
+        ui.env.gh.edit_issue(&i1, "First", "Changed on GitHub");
+        ui.primary(w, "s");
+        ui.wait("the merge", |cx| {
+            w.read_with(cx, |root, cx| root.peek().unwrap().read(cx).description(cx)).unwrap().as_deref()
+                == Some("Changed on GitHub and more\nline two")
+        });
+        ui.primary(w, "s");
         let deadline = Instant::now() + WAIT;
-        while !ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Body and more\nline two") {
+        while !ui.env.gh.issue_json(&i1)["body"].as_str().unwrap_or_default().starts_with("Changed on GitHub and more\nline two") {
             assert!(Instant::now() < deadline, "the description never reached GitHub");
             ui.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(10));

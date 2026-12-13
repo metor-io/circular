@@ -36,8 +36,12 @@ use crate::replica;
 
 const PAGE: i64 = 500;
 
+/// Numbers streams on this instance, for live documents.
+static STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) async fn start(
     inner: Arc<Inner>,
+    live: crate::live::Live,
     heartbeat: Duration,
     ws: WorkspaceId,
     caller: Principal,
@@ -71,6 +75,8 @@ pub(super) async fn start(
     let (control, ctl) = mpsc::channel(16);
     let issues = items.values().cloned().collect();
     let w = Watcher {
+        live,
+        stream: STREAMS.fetch_add(1, Ordering::Relaxed),
         last: since.unwrap_or(head),
         inner,
         ws,
@@ -125,6 +131,9 @@ impl From<ConvertError> for Stop {
 
 struct Watcher {
     inner: Arc<Inner>,
+    live: crate::live::Live,
+    /// This stream's number, which live documents know it by.
+    stream: u64,
     ws: WorkspaceId,
     caller: Principal,
     tx: mpsc::Sender<Out>,
@@ -152,7 +161,9 @@ impl Watcher {
         backfill_to: Option<i64>,
         heartbeat: Duration,
     ) {
-        let end = match self.serve(rx, ctl, backfill_to, heartbeat).await {
+        let served = self.serve(rx, ctl, backfill_to, heartbeat).await;
+        self.live.leave_all(self.stream).await;
+        let end = match served {
             Ok(()) => Out::Close(1001, "server shutting down".into()),
             Err(Stop::Gone) => return,
             Err(Stop::Resync(pruned)) => {
@@ -310,6 +321,35 @@ impl Watcher {
                 self.open.remove(id);
                 self.open_comments.retain(|_, i| i != id);
             }
+            ClientFrame::DocJoin { target, since } => {
+                let allowed = target.issue().is_some_and(|i| self.issues.contains(i.as_str()));
+                if !allowed {
+                    tracing::debug!(ws = %self.ws, "ignoring a join for a target outside the replica");
+                    return Ok(());
+                }
+                let member = crate::live::Member {
+                    stream: self.stream,
+                    tx: self.tx.clone(),
+                    user: self.caller.user.clone(),
+                    writer: true,
+                };
+                if let Err(e) = self.live.join(&member, target, since).await {
+                    tracing::warn!(error = %e, ws = %self.ws, "joining a document failed");
+                }
+            }
+            ClientFrame::DocOps { doc, epoch, ops } => {
+                if let Err(e) = self.live.ops(self.stream, &doc, epoch, ops).await {
+                    tracing::warn!(error = %e, %doc, "storing a document's ops failed");
+                }
+            }
+            ClientFrame::DocPresence { doc, epoch, presence } => {
+                self.live.presence(self.stream, &doc, epoch, presence).await;
+            }
+            ClientFrame::DocLeave { doc } => {
+                if let Err(e) = self.live.leave(self.stream, &doc).await {
+                    tracing::warn!(error = %e, %doc, "leaving a document failed");
+                }
+            }
         }
         Ok(())
     }
@@ -372,6 +412,13 @@ impl Watcher {
                 } else {
                     AnyEvent::Issue(typed::<IssueHead>(row)?)
                 }
+            }
+            ObjectType::Doc => {
+                let issue = payload.and_then(|p| p.get("target")?.get("issue")?.as_str());
+                if !issue.is_some_and(|i| self.issues.contains(i)) {
+                    return Ok(false);
+                }
+                AnyEvent::Doc(typed::<circular_types::live::Doc>(row)?)
             }
             ObjectType::Comment => {
                 let on_open = if deleted {
