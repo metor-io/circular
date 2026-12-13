@@ -10,7 +10,8 @@ use std::time::Duration;
 use circular_client::{Client, Pending, PendingId, Replica, WatchEvent};
 use circular_types::api::WatchFrame;
 use circular_types::history::FieldEvent;
-use circular_types::{BulkPatch, CreateIssue, IssueId, WriteResult, IssuePatch, JobState, UserId, WorkspaceId, WriteJobId};
+use circular_types::schedule::{Change, Outcome, Shift};
+use circular_types::{BulkPatch, CreateIssue, IssueId, IssuePatch, JobState, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_gpui::{StateTone, Toasts};
 
@@ -368,6 +369,36 @@ impl WorkspaceState {
             let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
         })
         .detach();
+    }
+
+    /// Writes a push (plan 10 §5.2): the change and every move show at once (D103), and one
+    /// job writes them, which a toast follows. When the server's push differs from `moves`, it
+    /// answers with its own, which the returned task gives back for the preview to show;
+    /// nothing is written then.
+    pub fn schedule(&mut self, change: Change, moves: Vec<Shift>, cx: &mut Context<Self>) -> Task<Option<Outcome>> {
+        let shown = self.pending.schedule(&self.replica, &change, &moves);
+        cx.notify();
+        let n = moves.len() + 1;
+        let (client, ws) = (self.client.clone(), self.id.clone());
+        cx.spawn(async move |this, cx| {
+            let request = ScheduleRequest { change, expect: moves };
+            let job = match client.schedule(&ws, &request).await {
+                Ok(job) => job.id,
+                Err(e) => {
+                    let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
+                    if let Some(outcome) = e.schedule_outcome() {
+                        return Some(outcome);
+                    }
+                    if !cx.update(|cx| Session::expire(&e, cx)) {
+                        cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't reschedule: {e}"), cx));
+                    }
+                    return None;
+                }
+            };
+            Self::follow(this.clone(), job, n, cx).await;
+            let _ = this.update(cx, |w, cx| w.discard(&shown, cx));
+            None
+        })
     }
 
     /// Drops pending edits `ids` from the view.

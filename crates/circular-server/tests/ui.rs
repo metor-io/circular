@@ -1129,6 +1129,18 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
         ui.wait_timeline(w, &rows("12-01..12-05", "12-06..12-08"));
         ui.keys(w, "enter");
         ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
+        // Apply queued one job for both; it runs when the test drains the queue.
+        ui.wait("the schedule job", |cx| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.jobs.values().any(|j| matches!(j.spec.task, circular_types::JobKind::Schedule { .. }))
+            })
+            .unwrap()
+        });
+        runtime.block_on(async {
+            let config = circular_server::sync::JobConfig { workers: 1, batch: 20, pause: Duration::ZERO };
+            ui.env.sync.drain_jobs(&ui.env.auth, config).await.unwrap();
+        });
         ui.wait_settled(w);
         ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
 
@@ -1146,6 +1158,17 @@ async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
         ui.keys(w, "escape");
         assert_eq!(ui.preview(w), None);
         ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
+
+        // A link from `i2` back to `i1` would close a loop: refused, and nothing changes.
+        w.update(&mut ui.cx, |root, _, cx| {
+            let t = root.shown_timeline().unwrap().clone();
+            t.update(cx, |t, cx| {
+                t.link(IssueId::from(i2.clone()), IssueId::from(i1.clone()), circular_types::meta::LinkKind::Fs, cx)
+            });
+        })
+        .unwrap();
+        ui.toast("Can't link");
+        assert_eq!(ui.preview(w), None);
     })
     .await;
 }

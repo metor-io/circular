@@ -383,6 +383,7 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
    query bar.
 17. **⌥←/⌥→ move the target a day**, not ⌥⇧ as §4.3 had it: the key table has one modifier per
    binding, and ⌥ alone is free in the Timeline scope.
-18. **Until step 3's endpoint lands, Apply writes through `move_cards`**: the change, then
-    each move, one edit at a time, shown at once. Swap it for the schedule job when the job
-    exists.
+18. **Apply sends one schedule job** (`WorkspaceState::schedule`), overlaid at once; a
+    `schedule_stale` answer replaces the preview with the server's moves and keeps the bar open.
+    New dates that move nothing else stay an ordinary inline edit, and a drawn link that moves
+    nothing is written through the job at once.

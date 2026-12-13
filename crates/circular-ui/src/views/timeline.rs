@@ -70,6 +70,17 @@ impl From<Scale> for TimeScale {
     }
 }
 
+/// The link kind a drawn link's ends name, as Circular stores it.
+fn meta_kind(k: PlanKind) -> circular_types::meta::LinkKind {
+    use circular_types::meta::LinkKind as K;
+    match k {
+        PlanKind::Fs => K::Fs,
+        PlanKind::Ss => K::Ss,
+        PlanKind::Ff => K::Ff,
+        PlanKind::Sf => K::Sf,
+    }
+}
+
 fn plan_kind(k: circular_types::meta::LinkKind) -> PlanKind {
     use circular_types::meta::LinkKind as K;
     match k {
@@ -250,23 +261,6 @@ impl PlanDelegate for Rows {
 pub struct Preview {
     pub change: Change,
     pub outcome: Outcome,
-}
-
-impl Preview {
-    /// Each write the push makes: the change's own dates, then every move in order.
-    fn patches(&self) -> Vec<(IssueId, IssuePatch)> {
-        let dates = |start: NaiveDate, target: NaiveDate| IssuePatch {
-            start: Some(Some(start)),
-            target: Some(Some(target)),
-            ..IssuePatch::default()
-        };
-        let mut out = Vec::new();
-        if let Change::Dates { issue, start, target } = &self.change {
-            out.push((issue.clone(), dates(*start, *target)));
-        }
-        out.extend(self.outcome.shifts.iter().map(|s| (s.issue.clone(), dates(s.to.start, s.to.target))));
-        out
-    }
 }
 
 enum Overlay {
@@ -500,18 +494,10 @@ impl TimelineView {
                 let Some(outcome) = self.push(&change, cx) else {
                     return;
                 };
-                let preview = Preview { change, outcome };
-                if preview.outcome.shifts.is_empty() {
-                    // Nothing else moves: an ordinary inline edit, shown at once.
-                    self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
-                    for (issue, patch) in preview.patches() {
-                        self.workspace.update(cx, |w, cx| w.edit(&issue, patch, cx));
-                    }
-                } else {
-                    self.ghosts(&preview, cx);
-                    self.preview = Some(preview);
-                }
-                cx.notify();
+                self.propose(Preview { change, outcome }, cx);
+            }
+            PlanEvent::Linked { from, from_end, to, to_end } => {
+                self.link(from.clone(), to.clone(), meta_kind(PlanKind::of(*from_end, *to_end)), cx);
             }
             PlanEvent::Canceled => {
                 if self.preview.is_none() {
@@ -543,19 +529,69 @@ impl TimelineView {
             }
             PlanEvent::ContextMenu { .. }
             | PlanEvent::Linking { .. }
-            | PlanEvent::Linked { .. }
             | PlanEvent::Reordered { .. } => {}
         }
     }
 
-    /// Writes the waiting push: its change and every move, shown at once (D103).
+    /// Links `successor` after `predecessor` (decision 5): refused with a toast when it would
+    /// close a loop, written at once when its dates already hold, and otherwise previewed with
+    /// the successors it pushes.
+    pub fn link(
+        &mut self,
+        predecessor: IssueId,
+        successor: IssueId,
+        kind: circular_types::meta::LinkKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+        let change = Change::Link { successor, predecessor, kind, lag_days: 0 };
+        if let Some(outcome) = self.push(&change, cx) {
+            self.propose(Preview { change, outcome }, cx);
+        }
+    }
+
+    /// Writes `preview` at once when it moves nothing else; otherwise shows it and waits for
+    /// Apply (D115).
+    fn propose(&mut self, preview: Preview, cx: &mut Context<Self>) {
+        if preview.outcome.shifts.is_empty() {
+            // New dates alone are an ordinary inline edit; a link still goes through the job,
+            // which knows how to write each kind.
+            if let Change::Dates { issue, start, target } = &preview.change {
+                self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
+                let patch = IssuePatch { start: Some(Some(*start)), target: Some(Some(*target)), ..IssuePatch::default() };
+                self.workspace.update(cx, |w, cx| w.edit(issue, patch, cx));
+                return;
+            }
+            self.preview = Some(preview);
+            self.apply(cx);
+        } else {
+            self.ghosts(&preview, cx);
+            self.preview = Some(preview);
+            cx.notify();
+        }
+    }
+
+    /// Writes the waiting push as one job: its change and every move, shown at once (D103).
+    /// When the server's push differs, its moves replace the preview and the bar stays open.
     pub fn apply(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = self.preview.take() else {
             return;
         };
         self.plan.update(cx, |p, cx| p.clear_ghosts(cx));
-        let patches = preview.patches();
-        self.workspace.update(cx, |w, cx| w.move_cards(patches, cx));
+        let (change, moves) = (preview.change.clone(), preview.outcome.shifts.clone());
+        let task = self.workspace.update(cx, |w, cx| w.schedule(change, moves, cx));
+        cx.spawn(async move |view, cx| {
+            let Some(outcome) = task.await else {
+                return;
+            };
+            let _ = view.update(cx, |v, cx| {
+                let preview = Preview { change: preview.change, outcome };
+                v.ghosts(&preview, cx);
+                v.preview = Some(preview);
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
