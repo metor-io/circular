@@ -218,15 +218,17 @@ impl Overlay {
 
     /// The overlay: a menu places itself; the date picker opens at its click, or where the
     /// palette does.
-    pub fn render(&self, window: &Window) -> AnyElement {
+    pub fn render(&self, window: &Window, cx: &App) -> AnyElement {
+        // The inspector fades itself; the date picker fades in as the menus do.
+        let date = |d: &Entity<DatePicker>| crate::views::common::fade_in(("date", d.entity_id()), div().child(d.clone()), cx);
         match self {
             Self::Menu(m) => m.clone().into_any_element(),
-            Self::Date(d, Some(at)) => deferred(anchored().position(*at).snap_to_window().child(d.clone()))
+            Self::Date(d, Some(at)) => deferred(anchored().position(*at).snap_to_window().child(date(d)))
                 .with_priority(1)
                 .into_any_element(),
             Self::Date(d, None) => {
                 let size = window.viewport_size();
-                let centered = div().w(size.width).h(size.height).flex().flex_col().items_center().pt(px(80.0)).child(d.clone());
+                let centered = div().w(size.width).h(size.height).flex().flex_col().items_center().pt(px(80.0)).child(date(d));
                 deferred(anchored().position(point(px(0.0), px(0.0))).child(centered))
                     .with_priority(1)
                     .into_any_element()

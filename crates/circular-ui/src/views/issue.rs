@@ -88,6 +88,8 @@ pub struct IssueView {
     /// The issue's version the history was read at, to read it again after a change.
     history_at: i64,
     overlay: Option<Overlay>,
+    /// The properties column sliding open or shut.
+    properties: crate::views::common::Ease,
     _load: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,6 +133,7 @@ impl IssueView {
             history_error: None,
             history_at,
             overlay: None,
+            properties: Default::default(),
             _load: load,
             _subscriptions: subscriptions,
         }
@@ -1071,8 +1074,10 @@ impl Render for IssueView {
             .flex_col()
             .items_center()
             .child(content);
-        let properties = (!collapsed).then(|| {
-            div()
+        // The column slides: it narrows over its contents, which keep their width.
+        let open = self.properties.amount(!collapsed, window, cx);
+        let properties = (open > 0.0).then(|| {
+            let inner = div()
                 .id("issue-properties")
                 .w(px(280.0))
                 .flex_none()
@@ -1082,9 +1087,10 @@ impl Render for IssueView {
                 .border_color(theme.border_primary)
                 .bg(theme.bg_secondary)
                 .p(px(12.0))
-                .child(self.render_properties(&values, cx))
+                .child(self.render_properties(&values, cx));
+            div().flex_none().h_full().w(px(280.0 * open)).overflow_hidden().child(inner)
         });
-        let overlay = self.overlay.as_ref().map(|o| o.render(window));
+        let overlay = self.overlay.as_ref().map(|o| o.render(window, cx));
         div()
             .relative()
             .size_full()

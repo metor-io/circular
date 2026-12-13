@@ -27,6 +27,7 @@ use crate::views::setup::SetupPage;
 use crate::views::workspace_settings::WorkspaceSettingsPage;
 use crate::views::create::{Closed, CreateModal};
 use crate::views::fields::Values;
+use crate::views::common::{Ease, Leaving, fade_in, fade_out};
 use crate::views::issue::{IssueEvent, IssueView, Mode};
 use crate::views::PageEvent;
 use crate::views::board::BoardView;
@@ -129,6 +130,12 @@ pub struct Root {
     chord: Option<Entity<Transient>>,
     /// Whether the `?` sheet is open.
     sheet: bool,
+    /// The peek, the create modal and the shortcut sheet, fading out once they close.
+    leaving_peek: Leaving<Entity<IssueView>>,
+    leaving_create: Leaving<Entity<CreateModal>>,
+    leaving_sheet: Leaving<()>,
+    /// The sidebar sliding between its full width and the rail.
+    sidebar_open: Ease,
     focus: FocusHandle,
     /// The workspace switcher, while open.
     switcher: Option<Entity<Inspector>>,
@@ -169,6 +176,10 @@ impl Root {
             palette: None,
             chord: None,
             sheet: false,
+            leaving_peek: Leaving::default(),
+            leaving_create: Leaving::default(),
+            leaving_sheet: Leaving::default(),
+            sidebar_open: Ease::default(),
             focus,
             switcher: None,
             resizing: None,
@@ -976,6 +987,17 @@ impl Focusable for Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
+        self.leaving_peek.track(self.peek.as_ref(), cx);
+        self.leaving_create.track(self.create.as_ref(), cx);
+        self.leaving_sheet.track(self.sheet.then_some(&()), cx);
+        // Each fills the window, so a wrapper that fills it too can fade it without moving it.
+        let layer = || div().absolute().inset_0();
+        let peek = self.peek.clone().map(|p| fade_in(("peek", p.entity_id()), layer().child(peek_popup(p, cx)), cx));
+        let peek_out = self.leaving_peek.leaving(window).map(|(p, fade)| fade_out(fade, layer().child(peek_popup(p, cx))));
+        let create = self.create.clone().map(|m| fade_in(("create", m.entity_id()), layer().child(m), cx));
+        let create_out = self.leaving_create.leaving(window).map(|(m, fade)| fade_out(fade, layer().child(m)));
+        let sheet = self.sheet.then(|| fade_in("sheet", layer().child(views::shortcuts(cx)), cx));
+        let sheet_out = self.leaving_sheet.leaving(window).map(|((), fade)| fade_out(fade, layer().child(views::shortcuts(cx))));
         let root = div()
             .id("root")
             .key_context("Root")
@@ -1021,11 +1043,12 @@ impl Render for Root {
         }
         let settings = Settings::get(cx);
         let collapsed = settings.sidebar_collapsed;
-        let width = if collapsed {
-            SIDE_RAIL_WIDTH
-        } else {
-            self.resizing.unwrap_or(settings.sidebar_width)
-        };
+        // The sidebar slides between the rail and its full width, drawn full over the slide
+        // and clipped, and turns into the rail once it is shut.
+        let full = self.resizing.unwrap_or(settings.sidebar_width);
+        let open = self.sidebar_open.amount(!collapsed, window, cx);
+        let compact = open == 0.0;
+        let width = SIDE_RAIL_WIDTH + (full - SIDE_RAIL_WIDTH) * open;
         let banner = self
             .workspace
             .as_ref()
@@ -1034,7 +1057,7 @@ impl Render for Root {
         let sidebar = views::sidebar::sidebar(
             &self.route,
             self.workspace.as_ref(),
-            collapsed,
+            compact,
             cx,
         );
         root.on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _, cx| {
@@ -1058,9 +1081,15 @@ impl Render for Root {
                 .flex_none()
                 .w(px(width))
                 .h_full()
-                .border_r_1()
-                .border_color(theme.border_primary)
-                .child(sidebar)
+                .child(
+                    div()
+                        .size_full()
+                        .overflow_hidden()
+                        .border_r_1()
+                        .border_color(theme.border_primary)
+                        // Less the border, as wide as the sidebar is when open.
+                        .child(div().h_full().w(px(if compact { SIDE_RAIL_WIDTH } else { full } - 1.0)).child(sidebar)),
+                )
                 .when(!collapsed, |column| {
                     column.child(
                         div()
@@ -1097,12 +1126,15 @@ impl Render for Root {
                         .child(self.page(cx)),
                 ),
         )
-        .when_some(self.peek.clone(), |root, peek| root.child(peek_popup(peek, cx)))
-        .children(self.create.clone())
+        .children(peek_out)
+        .children(peek)
+        .children(create_out)
+        .children(create)
         .children(self.palette.clone())
         .children(self.switcher.clone())
         .children(self.chord.clone())
-        .when(self.sheet, |root| root.child(views::shortcuts(cx)))
+        .children(sheet_out)
+        .children(sheet)
         .children(Toasts::render(window, cx))
     }
 }

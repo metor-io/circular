@@ -12,10 +12,10 @@ use circular_client::ChartEdit;
 use circular_types::meta::LinkKind;
 use circular_types::{Chart, ChartId, IssueId, IssuePatch, Slug};
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, Pixels, Point, Render, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
-use metor_gpui::menu::{floating, menu_card, menu_heading, menu_item, menu_separator};
+use metor_gpui::menu::{menu_card, menu_heading, menu_item, menu_separator};
 use metor_gpui::plan::{
     Ghost, LinkKind as PlanKind, LinkState as PlanState, MenuTarget, Plan, PlanDelegate, PlanEvent, PlanLink, PlanRow,
     RowTarget, Scale, Span,
@@ -31,7 +31,7 @@ use crate::settings::Settings;
 use crate::timeline::{Inputs, Row, Timeline, timeline};
 use crate::views::PageEvent;
 use crate::session::Session;
-use crate::views::common::{HEADING, SMALL, TEXT, fill, icon_action, option_color, release_outside, status_icon};
+use crate::views::common::{HEADING, Leaving, SMALL, TEXT, fill, float_menu, icon_action, option_color, release_outside, status_icon};
 use crate::views::fields::{Field, open_for_issues};
 use crate::views::list::{change_display, issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Pick};
@@ -311,6 +311,14 @@ enum Overlay {
     Chart(Point<Pixels>),
 }
 
+/// Which context menu is shown, to fade it out where it was once it closes.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Row(Point<Pixels>),
+    Link(u64, Point<Pixels>),
+    Chart(Point<Pixels>),
+}
+
 /// The timeline page.
 pub struct TimelineView {
     pub workspace: Entity<WorkspaceState>,
@@ -330,6 +338,7 @@ pub struct TimelineView {
     plan: Entity<Plan<Rows>>,
     sel: Selection,
     overlay: Option<Overlay>,
+    menus: Leaving<Shown>,
     preview: Option<Preview>,
     _subscriptions: Vec<Subscription>,
 }
@@ -405,6 +414,7 @@ impl TimelineView {
             plan,
             sel: Selection::default(),
             overlay: None,
+            menus: Leaving::default(),
             preview: None,
             _subscriptions: subscriptions,
         };
@@ -478,10 +488,13 @@ impl TimelineView {
             folded.insert(key);
         }
         let view = self.settings_key();
+        // The rows below slide to their new places rather than jump.
+        let before: Vec<_> = self.plan.read(cx).delegate().rows().iter().map(|r| r.id.clone()).collect();
         Settings::update(cx, |s| {
             s.folded.insert(view, folded);
         });
         self.relayout(cx);
+        self.plan.update(cx, |p, _| p.slide_from(&before));
     }
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
@@ -837,7 +850,7 @@ impl TimelineView {
     }
 
     /// A link's menu: its four kinds, its lag in days (negative for a lead), and Remove.
-    fn link_menu(&self, link: u64, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn link_menu(&self, link: u64, at: Point<Pixels>, leaving: Option<ElementId>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let Some(l) = self.timeline(cx).links.get(link as usize).cloned() else {
             return div().into_any_element();
@@ -900,7 +913,7 @@ impl TimelineView {
             .child(lag_row)
             .child(menu_separator(cx))
             .child(menu_item(4, "Remove link", false, cx).on_click(cx.listener(move |t, _, window, cx| t.unlink(link, window, cx))));
-        floating("link-menu", Some(at), Anchor::TopLeft, card, cx)
+        float_menu("link-menu", at, card, leaving, cx)
     }
 
     /// Opens "Add to chart…" for the marked or focused issues.
@@ -968,7 +981,7 @@ impl TimelineView {
     }
 
     /// The chart's "…" menu: rename and delete.
-    fn chart_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn chart_menu(&self, at: Point<Pixels>, leaving: Option<ElementId>, cx: &mut Context<Self>) -> AnyElement {
         let card = menu_card(cx)
             .id("chart-menu")
             .occlude()
@@ -983,7 +996,7 @@ impl TimelineView {
                 t.close_menu(window, cx);
                 t.delete_chart(cx);
             })));
-        floating("chart-menu", Some(at), Anchor::TopLeft, card, cx)
+        float_menu("chart-menu", at, card, leaving, cx)
     }
 
     /// The chart's header: its name, edited in place, and its menu.
@@ -1215,7 +1228,7 @@ impl TimelineView {
     }
 
     /// The right-click menu: the issue's properties, its dates, and its links out.
-    fn menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn menu(&self, at: Point<Pixels>, leaving: Option<ElementId>, cx: &mut Context<Self>) -> AnyElement {
         let Some(issue) = self.sel.focused.clone() else {
             return div().into_any_element();
         };
@@ -1279,7 +1292,7 @@ impl TimelineView {
                     t.close_menu(window, cx);
                 }),
             ));
-        floating("timeline-menu", Some(at), Anchor::TopLeft, card, cx)
+        float_menu("timeline-menu", at, card, leaving, cx)
     }
 
     /// The confirm bar (D115): what the push moves, with Apply and Cancel.
@@ -1427,12 +1440,24 @@ impl Render for TimelineView {
         let note = self.bar.read(cx).note(cx);
         let empty = self.timeline(cx).rows.is_empty();
         let overlay = match &self.overlay {
-            Some(Overlay::Picker(o)) => Some(o.render(window)),
-            Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
-            Some(Overlay::Link(link, at)) => Some(self.link_menu(*link, *at, cx)),
-            Some(Overlay::Chart(at)) => Some(self.chart_menu(*at, cx)),
+            Some(Overlay::Picker(o)) => Some(o.render(window, cx)),
+            Some(Overlay::Menu(at)) => Some(self.menu(*at, None, cx)),
+            Some(Overlay::Link(link, at)) => Some(self.link_menu(*link, *at, None, cx)),
+            Some(Overlay::Chart(at)) => Some(self.chart_menu(*at, None, cx)),
             None => None,
         };
+        let shown = match &self.overlay {
+            Some(Overlay::Menu(at)) => Some(Shown::Row(*at)),
+            Some(Overlay::Link(link, at)) => Some(Shown::Link(*link, *at)),
+            Some(Overlay::Chart(at)) => Some(Shown::Chart(*at)),
+            _ => None,
+        };
+        self.menus.track(shown.as_ref(), cx);
+        let leaving = self.menus.leaving(window).map(|(menu, fade)| match menu {
+            Shown::Row(at) => self.menu(at, Some(fade), cx),
+            Shown::Link(link, at) => self.link_menu(link, at, Some(fade), cx),
+            Shown::Chart(at) => self.chart_menu(at, Some(fade), cx),
+        });
         let confirm = self.preview.clone().map(|p| self.confirm_bar(&p, cx));
         let body = if loading {
             crate::views::message("Loading…", cx)
@@ -1452,10 +1477,11 @@ impl Render for TimelineView {
             None => div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .pr(px(12.0))
                 .child(div().flex_1().min_w_0().child(self.bar.clone()))
-                .child(tools),
+                // Level with the query bar, which sits 12px down and is 32px tall.
+                .child(div().mt(px(12.0)).h(px(32.0)).flex().items_center().child(tools)),
         };
         div()
             .relative()
@@ -1469,6 +1495,7 @@ impl Render for TimelineView {
             })
             .child(body)
             .children(confirm)
+            .children(leaving)
             .children(overlay)
     }
 }

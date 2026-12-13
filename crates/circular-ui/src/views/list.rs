@@ -12,18 +12,18 @@ use circular_types::{
     IssueId, IssueState, Slug,
 };
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render,
     Subscription, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
-use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
+use metor_gpui::menu::{menu_card, menu_item, menu_separator};
 use metor_gpui::{
     Avatar, CONTROL_RADIUS, Icon, Table,
     StateTone, Theme, theme,
 };
 
-use crate::views::common::{SMALL, TEXT};
+use crate::views::common::{Leaving, SMALL, TEXT, float_menu};
 use crate::app::{History, navigate, navigate_with};
 use crate::layout::{
     Display, GroupValue, Grouping, Inputs, ListStyle, Order, Prop, Row, Scope, layout, ordered_statuses,
@@ -73,11 +73,15 @@ pub struct IssueList {
     key_chars: usize,
     sel: Selection,
     scroll: UniformListScrollHandle,
+    /// Rows sliding to their places after a group or parent folds, keyed by [`slide_key`].
+    slide: metor_gpui::Slide<String>,
     /// The rows as metor-ci's table, for the Table style.
     table: Entity<Table<IssueRows>>,
     /// Whether the focus last moved by key, so the focused row is lit (see [`Self::lit`]).
     keyboard: bool,
     overlay: Option<Overlay>,
+    /// The context menu fading out once it closes.
+    menus: Leaving<Point<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -115,9 +119,11 @@ impl IssueList {
             key_chars: 0,
             sel: Selection::default(),
             scroll: UniformListScrollHandle::new(),
+            slide: metor_gpui::Slide::default(),
             table: cx.new(|_| Table::new(IssueRows::new(weak))),
             keyboard: false,
             overlay: None,
+            menus: Leaving::default(),
             _subscriptions: subscriptions,
         };
         list.relayout(cx);
@@ -253,6 +259,7 @@ impl IssueList {
 
     fn fold(&mut self, key: String, cx: &mut Context<Self>) {
         let view = self.view_key();
+        let before: Vec<String> = self.rows.iter().map(slide_key).collect();
         Settings::update(cx, |s| {
             let folded = s.folded.entry(view).or_default();
             if !folded.remove(&key) {
@@ -260,6 +267,8 @@ impl IssueList {
             }
         });
         self.relayout(cx);
+        let after: Vec<String> = self.rows.iter().map(slide_key).collect();
+        self.slide.start(&before, &after);
     }
 
     fn click(&mut self, issue: IssueId, mods: Modifiers, cx: &mut Context<Self>) {
@@ -405,7 +414,7 @@ impl IssueList {
         cx.notify();
     }
 
-    fn menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn menu(&self, at: Point<Pixels>, leaving: Option<ElementId>, cx: &mut Context<Self>) -> AnyElement {
         let Some(issue) = self.sel.focused.clone() else {
             return div().into_any_element();
         };
@@ -477,7 +486,7 @@ impl IssueList {
                     list.close_menu(window, cx);
                 }),
             ));
-        floating("row-menu", Some(at), Anchor::TopLeft, card, cx)
+        float_menu("row-menu", at, card, leaving, cx)
     }
 
     /// The columns a row shows, in order, by the display options. The title always shows; the
@@ -749,7 +758,20 @@ impl IssueList {
 
     /// A row of the card list: a group header, or an issue as metor-ci's list card, tinted with
     /// its status's color, the lit one's border in the full color.
+    /// Row `ix`, where it is sliding to after a fold.
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.render_line(ix, cx);
+        let Some(key) = self.rows.get(ix).map(slide_key) else {
+            return row;
+        };
+        let (offset, opacity) = (self.slide.offset(&key), self.slide.opacity(&key));
+        if offset == 0.0 && opacity >= 1.0 {
+            return row;
+        }
+        div().relative().top(px(offset * ROW_HEIGHT)).opacity(opacity).child(row).into_any_element()
+    }
+
+    fn render_line(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         if let Some(header) = self.group_header(ix, cx) {
             // Plain muted text, as metor-ci heads a list's sections: no fill or rule.
@@ -989,6 +1011,7 @@ impl Focusable for IssueList {
 
 impl Render for IssueList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.slide.tick(window, cx);
         let theme = theme(cx);
         let w = self.workspace.read(cx);
         let loading = w.status == Status::Loading;
@@ -1021,10 +1044,16 @@ impl Render for IssueList {
         };
         let marked = self.sel.marked.len();
         let overlay = match &self.overlay {
-            Some(Overlay::Picker(o)) => Some(o.render(window)),
-            Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
+            Some(Overlay::Picker(o)) => Some(o.render(window, cx)),
+            Some(Overlay::Menu(at)) => Some(self.menu(*at, None, cx)),
             None => None,
         };
+        let shown = match &self.overlay {
+            Some(Overlay::Menu(at)) => Some(*at),
+            _ => None,
+        };
+        self.menus.track(shown.as_ref(), cx);
+        let leaving = self.menus.leaving(window).map(|(at, fade)| self.menu(at, Some(fade), cx));
         div()
             .relative()
             .size_full()
@@ -1048,7 +1077,16 @@ impl Render for IssueList {
                 )
             })
             .child(div().mt(px(8.0)).flex_1().min_h_0().child(body))
+            .children(leaving)
             .children(overlay)
+    }
+}
+
+/// What a row slides by: its group or its issue.
+fn slide_key(row: &Row) -> String {
+    match row {
+        Row::Header { key, .. } => format!("group:{key}"),
+        Row::Item { issue, .. } => issue.as_str().to_string(),
     }
 }
 

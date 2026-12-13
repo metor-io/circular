@@ -515,7 +515,7 @@ impl CreateModal {
             }))
             .child(div().flex().h(px(Self::COMPACT_LINE)).line_height(px(Self::COMPACT_LINE)).overflow_hidden().child(title))
             .child(div().flex().flex_row().flex_none().gap(px(6.0)).overflow_hidden().children(chips));
-        let overlay = self.render_overlay(window);
+        let overlay = self.render_overlay(window, cx);
         div().relative().child(card).children(overlay).into_any_element()
     }
 
@@ -555,7 +555,7 @@ impl CreateModal {
                     .child(Self::button("composer-create", "Create", true, &theme).on_click(cx.listener(|m, _, _, cx| m.create(cx)))),
             );
         // The card's pickers open where they were clicked, which places them in the window.
-        let overlay = self.render_overlay(window);
+        let overlay = self.render_overlay(window, cx);
         div().relative().child(card).children(overlay).into_any_element()
     }
 
@@ -645,13 +645,13 @@ impl CreateModal {
                 }),
             )
             .child(card);
-        let overlay = self.render_overlay(window);
+        let overlay = self.render_overlay(window, cx);
         div().absolute().inset_0().child(scrim).children(overlay).into_any_element()
     }
 
     /// The picker open over the draft, if any.
-    fn render_overlay(&self, window: &Window) -> Option<AnyElement> {
-        self.overlay.as_ref().map(|o| o.render(window))
+    fn render_overlay(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        self.overlay.as_ref().map(|o| o.render(window, cx))
     }
 }
 

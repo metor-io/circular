@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 
 use circular_types::{IssueId, IssueState, Slug, StatusCategory};
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, ClipboardItem, Context, ElementId, Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, Pixels, Point, Render, Stateful, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use metor_gpui::board::{Board, BoardDelegate, BoardEvent};
-use metor_gpui::menu::{floating, menu_card, menu_item, menu_separator};
+use metor_gpui::menu::{menu_card, menu_item, menu_separator};
 use metor_gpui::{Avatar, ClampedText, CONTROL_HEIGHT, Icon, StateTone, Theme, TooltipText, theme};
 
 use crate::app::{History, navigate, navigate_with};
@@ -30,6 +30,7 @@ use crate::views::query::{OpenDisplay, QueryBar, QueryEvent};
 use crate::views::select::Selection;
 use crate::platform;
 use crate::views::common::{
+    Leaving, float_menu,
     SMALL, TEXT, icon_action, label_pill, option_color, priority_icon, progress_pill, short_date, status_icon,
 };
 use crate::workspace::{Status, WorkspaceState};
@@ -568,6 +569,8 @@ pub struct BoardView {
     sel: Selection,
     keyboard: bool,
     overlay: Option<Overlay>,
+    /// The context menu fading out once it closes.
+    menus: Leaving<Point<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -613,6 +616,7 @@ impl BoardView {
             sel: Selection::default(),
             keyboard: false,
             overlay: None,
+            menus: Leaving::default(),
             _subscriptions: subscriptions,
         };
         view.relayout(cx);
@@ -1015,7 +1019,7 @@ impl BoardView {
     }
 
     /// The right-click menu (§10.2): the list's, plus moving to the cell's top or bottom.
-    fn menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn menu(&self, at: Point<Pixels>, leaving: Option<ElementId>, cx: &mut Context<Self>) -> AnyElement {
         let Some(issue) = self.sel.focused.clone() else {
             return div().into_any_element();
         };
@@ -1094,7 +1098,7 @@ impl BoardView {
                     b.close_menu(window, cx);
                 }),
             ));
-        floating("card-menu", Some(at), Anchor::TopLeft, card, cx)
+        float_menu("card-menu", at, card, leaving, cx)
     }
 }
 
@@ -1137,10 +1141,16 @@ impl Render for BoardView {
         let note = self.bar.read(cx).note(cx);
         let marked = self.sel.marked.len();
         let overlay = match &self.overlay {
-            Some(Overlay::Picker(o)) => Some(o.render(window)),
-            Some(Overlay::Menu(at)) => Some(self.menu(*at, cx)),
+            Some(Overlay::Picker(o)) => Some(o.render(window, cx)),
+            Some(Overlay::Menu(at)) => Some(self.menu(*at, None, cx)),
             None => None,
         };
+        let shown = match &self.overlay {
+            Some(Overlay::Menu(at)) => Some(*at),
+            _ => None,
+        };
+        self.menus.track(shown.as_ref(), cx);
+        let leaving = self.menus.leaving(window).map(|(at, fade)| self.menu(at, Some(fade), cx));
         let body = if loading {
             crate::views::message("Loading…", cx)
         } else {
@@ -1167,6 +1177,7 @@ impl Render for BoardView {
                 )
             })
             .child(body)
+            .children(leaving)
             .children(overlay)
     }
 }

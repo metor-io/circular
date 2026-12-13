@@ -6,7 +6,7 @@ use circular_types::{Priority, StatusCategory};
 use gpui::{Div, Hsla, IntoElement, Styled, div, prelude::*, px};
 use std::rc::Rc;
 
-use gpui::{App, ElementId, InteractiveElement, SharedString, Stateful, Window};
+use gpui::{Animation, AnimationExt, AnyElement, App, ElementId, InteractiveElement, SharedString, Stateful, Window};
 use metor_gpui::button::{icon_button, pressable};
 use metor_gpui::row::{PILL_RADIUS, accent_pill};
 use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, theme};
@@ -300,3 +300,116 @@ pub const TITLE: f32 = 20.0;
 /// The title's line height: what metor's `TextField::font_size` gives it, so the title reads the
 /// same shown and edited.
 pub const TITLE_LINE: f32 = TITLE * 20.0 / 12.0;
+
+/// A popup that has closed, still drawn where it was while it fades out.
+///
+/// The owner notes what it shows each frame with [`track`](Self::track), so every way of
+/// closing a popup fades it, and draws [`leaving`](Self::leaving) with [`fade_out`].
+pub struct Leaving<T> {
+    shown: Option<T>,
+    leaving: Option<(T, web_time::Instant, usize)>,
+    count: usize,
+}
+
+impl<T> Default for Leaving<T> {
+    fn default() -> Self {
+        Self { shown: None, leaving: None, count: 0 }
+    }
+}
+
+impl<T: Clone + PartialEq> Leaving<T> {
+    /// Notes the popup shown this frame. One shown last frame that isn't now starts fading.
+    pub fn track(&mut self, now: Option<&T>, cx: &App) {
+        if self.shown.as_ref() == now {
+            return;
+        }
+        if let Some(prev) = self.shown.take()
+            && metor_gpui::motion::enabled(cx)
+        {
+            self.count += 1;
+            self.leaving = Some((prev, web_time::Instant::now() + metor_gpui::motion::MENU_EXIT, self.count));
+        }
+        self.shown = now.cloned();
+    }
+
+    /// The popup fading out and the id its fade is keyed by, asking for frames until it's gone.
+    pub fn leaving(&mut self, window: &Window) -> Option<(T, ElementId)> {
+        let (item, until, count) = self.leaving.as_ref()?;
+        if web_time::Instant::now() >= *until {
+            self.leaving = None;
+            return None;
+        }
+        window.request_animation_frame();
+        Some((item.clone(), ("leaving", *count).into()))
+    }
+}
+
+/// `popup` fading in as it opens. `id` keys the fade: give each opening its own.
+pub fn fade_in<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, popup: E, cx: &App) -> AnyElement {
+    if !metor_gpui::motion::enabled(cx) {
+        return popup.into_any_element();
+    }
+    popup
+        .with_animation(
+            id,
+            Animation::new(metor_gpui::motion::PALETTE_ENTER).with_easing(gpui::ease_out_quint()),
+            |p, t| p.opacity(t),
+        )
+        .into_any_element()
+}
+
+/// `popup` fading out after it has closed, keyed by the id [`Leaving::leaving`] gives.
+pub fn fade_out<E: Styled + IntoElement + 'static>(id: ElementId, popup: E) -> AnyElement {
+    popup
+        .with_animation(id, Animation::new(metor_gpui::motion::MENU_EXIT), |p, t| p.opacity(1.0 - t))
+        .into_any_element()
+}
+
+/// A context menu's `card` at `at`, fading in as metor's `floating` draws it, or fading out
+/// where it was when `leaving` gives the fade's id.
+pub fn float_menu(
+    id: &'static str,
+    at: gpui::Point<gpui::Pixels>,
+    card: impl IntoElement,
+    leaving: Option<ElementId>,
+    cx: &App,
+) -> AnyElement {
+    let Some(fade) = leaving else {
+        return metor_gpui::menu::floating(id, Some(at), gpui::Anchor::TopLeft, card, cx);
+    };
+    gpui::deferred(
+        gpui::anchored()
+            .position(at)
+            .anchor(gpui::Anchor::TopLeft)
+            .snap_to_window_with_margin(px(8.0))
+            .child(fade_out(fade, div().child(card))),
+    )
+    .with_priority(1)
+    .into_any_element()
+}
+
+/// A panel's openness, easing from shut (0) to open (1) and back as the setting behind it
+/// changes, so the panel slides rather than jumps.
+#[derive(Default)]
+pub struct Ease {
+    fade: Option<metor_gpui::Fade>,
+    open: bool,
+}
+
+impl Ease {
+    /// How open the panel is this frame, now that the setting says `open`. The first frame
+    /// settles where the setting is, so nothing slides as a page loads.
+    pub fn amount(&mut self, open: bool, window: &Window, cx: &App) -> f32 {
+        let target = if open { 1.0 } else { 0.0 };
+        let fade = self.fade.get_or_insert_with(|| metor_gpui::Fade::settled(target));
+        if open != self.open {
+            if open {
+                fade.enter(metor_gpui::motion::SECTION_SLIDE);
+            } else {
+                fade.exit(metor_gpui::motion::SECTION_SLIDE);
+            }
+        }
+        self.open = open;
+        fade.opacity(window, cx)
+    }
+}
