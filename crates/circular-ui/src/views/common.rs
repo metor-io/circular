@@ -297,6 +297,16 @@ pub const SMALL: f32 = 11.0;
 pub const HEADING: f32 = 14.0;
 /// An issue's title on its page or peek, and other page titles.
 pub const TITLE: f32 = 20.0;
+/// A level-one heading in a description, Markdown's `#` (D134).
+pub const H1: f32 = 18.0;
+/// A level-two heading in a description (D134).
+pub const H2: f32 = 16.0;
+/// The sizes a description's lines are laid out at: body text, and headings from `H1` down to
+/// `TEXT` at level four.
+pub const PROSE: metor_gpui::editor::Scale = metor_gpui::editor::Scale {
+    text: gpui::px(TEXT),
+    headings: [gpui::px(H1), gpui::px(H2), gpui::px(HEADING), gpui::px(TEXT), gpui::px(TEXT), gpui::px(TEXT)],
+};
 /// The title's line height: what metor's `TextField::font_size` gives it, so the title reads the
 /// same shown and edited.
 pub const TITLE_LINE: f32 = TITLE * 20.0 / 12.0;

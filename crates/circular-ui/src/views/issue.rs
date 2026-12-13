@@ -18,11 +18,11 @@ use gpui::{
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Icon, Markdown, StateTone,
+    Avatar, CONTROL_RADIUS, Editor, Icon, Markdown, StateTone,
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, theme,
 };
 
-use crate::views::common::{HEADING, SMALL, TEXT, TITLE, TITLE_LINE};
+use crate::views::common::{HEADING, PROSE, SMALL, TEXT, TITLE, TITLE_LINE};
 use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{IssuePath, Route};
@@ -60,7 +60,7 @@ enum Editing {
 
 /// The description editor's state (D23: in one place, for a richer editor to replace).
 struct BodyEditor {
-    field: TextField,
+    editor: Editor,
     /// The prose the edit started from, sent as the base so the server can tell whether GitHub
     /// changed it meanwhile.
     base: String,
@@ -78,6 +78,8 @@ pub struct IssueView {
     /// The root's focus, where keys go back to when editing ends.
     home: FocusHandle,
     editing: Option<Editing>,
+    /// The description while nobody edits it: the same layout the editor draws (D123).
+    reader: Editor,
     edit_focus: FocusHandle,
     /// Saves the edit when the editor loses focus, while one is open.
     blur: Option<Subscription>,
@@ -126,6 +128,7 @@ impl IssueView {
             mode,
             home,
             editing: None,
+            reader: Editor::new("Add description…", cx).with_scale(PROSE),
             edit_focus: cx.focus_handle(),
             blur: None,
             composer: None,
@@ -282,20 +285,56 @@ impl IssueView {
         self.start(Editing::Title(field), window, cx);
     }
 
-    /// Opens the description editor over the prose, once it has loaded.
+    /// Opens the description editor over the prose, once it has loaded, with the cursor at
+    /// the end.
     pub fn edit_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_body_at(None, window, cx);
+    }
+
+    /// Opens the description editor with the cursor at `at`, where the idle description was
+    /// pressed, or at the end.
+    fn edit_body_at(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let w = self.workspace.read(cx);
         let Some(prose) = w.pending.view(&w.replica, &self.issue).and_then(|v| v.prose) else {
             return;
         };
-        let mut field = TextField::new("Add description…", cx).multiline();
-        fill(&mut field, &prose);
         let editor = BodyEditor {
-            field,
+            editor: Self::body_editor(&prose, at, cx),
             base: prose,
             theirs: None,
         };
         self.start(Editing::Body(editor), window, cx);
+    }
+
+    /// An editor over `text` with the cursor at `at`, or at the end.
+    fn body_editor(text: &str, at: Option<usize>, cx: &gpui::App) -> Editor {
+        let mut editor = Editor::new("Add description…", cx).with_scale(PROSE);
+        editor.field.set_text(text);
+        let at = at.unwrap_or(text.len()).min(text.len());
+        editor.field.press(at, 1, false);
+        editor.field.release();
+        editor
+    }
+
+    /// A press on the idle description: a task's box toggles and saves at once, and anywhere
+    /// else starts editing there.
+    fn press_description(&mut self, offset: usize, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.reader.highlight().task_at(offset).filter(|_| click_count == 1).cloned();
+        let Some(task) = task else {
+            self.edit_body_at(Some(offset), window, cx);
+            return;
+        };
+        let base = self.reader.field.text.clone();
+        let (range, with) = task.toggle();
+        let mut prose = base.clone();
+        prose.replace_range(range, with);
+        self.save(
+            IssuePatch {
+                body: Some(BodyEdit { base, prose }),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// Opens the sub-issue composer, in the parent's repo.
@@ -327,7 +366,7 @@ impl IssueView {
         let Some(Editing::Body(editor)) = &self.editing else {
             return;
         };
-        let mine = editor.field.text.clone();
+        let mine = editor.editor.field.text.clone();
         let patch = IssuePatch {
             body: Some(BodyEdit {
                 base: editor.base.clone(),
@@ -347,10 +386,8 @@ impl IssueView {
                 {
                     let theirs = error.details["prose"].as_str().unwrap_or_default().to_owned();
                     Toasts::push(StateTone::Queued, "The description changed on GitHub: merge and save again", cx);
-                    let mut field = TextField::new("Add description…", cx).multiline();
-                    fill(&mut field, &mine);
                     let editor = BodyEditor {
-                        field,
+                        editor: Self::body_editor(&mine, None, cx),
                         base: theirs.clone(),
                         theirs: Some(theirs),
                                             };
@@ -382,7 +419,7 @@ impl IssueView {
                     );
                 }
             }
-            Some(Editing::Body(e)) if e.field.text == e.base && e.theirs.is_none() => self.stop(window, cx),
+            Some(Editing::Body(e)) if e.editor.field.text == e.base && e.theirs.is_none() => self.stop(window, cx),
             Some(Editing::Body(_)) => self.save_body(window, cx),
             None => {}
         }
@@ -395,14 +432,15 @@ impl IssueView {
         match (&mut self.editing, ks.key.as_str()) {
             (Some(Editing::Title(_)), "enter") => self.commit(window, cx),
             (Some(Editing::Title(_)), "escape") => self.stop(window, cx),
-            (Some(Editing::Body(_)), "enter") if primary => self.commit(window, cx),
+            (Some(Editing::Body(_)), "enter" | "s") if primary => self.commit(window, cx),
             (Some(Editing::Body(_)), "escape") => self.commit(window, cx),
-            (Some(editing), _) => {
-                let field = match editing {
-                    Editing::Title(f) => f,
-                    Editing::Body(e) => &mut e.field,
-                };
+            (Some(Editing::Title(field)), _) => {
                 if field.handle_key_down(event, cx) {
+                    cx.notify();
+                }
+            }
+            (Some(Editing::Body(e)), _) => {
+                if e.editor.handle_key_down(event, cx) {
                     cx.notify();
                 }
             }
@@ -687,28 +725,22 @@ impl IssueView {
                         .cursor_text()
                         .track_focus(&self.edit_focus)
                         .on_key_down(cx.listener(Self::on_edit_key))
-                        .child(editor.field.input_element(&self.edit_focus, cx.entity().downgrade())),
+                        .child(editor.editor.input_element(&self.edit_focus, cx.entity().downgrade())),
                 )
                 .into_any_element();
         }
-        let body: AnyElement = match prose {
-            None => div().text_color(theme.text_tertiary).child("Loading the description…").into_any_element(),
-            Some(p) if p.trim().is_empty() => div()
-                .id("empty-description")
-                .text_color(theme.text_tertiary)
-                .cursor_text()
-                .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
-                .child("Add description…")
-                .into_any_element(),
-            // A click anywhere in the prose edits it (E does too).
-            Some(p) => div()
-                .id("description")
-                .cursor_text()
-                .on_click(cx.listener(|view, _, window, cx| view.edit_body(window, cx)))
-                .child(Markdown::parse(p).render(format!("description-{}", self.issue), cx))
-                .into_any_element(),
-        };
-        body
+        if prose.is_none() {
+            return div().text_color(theme.text_tertiary).child("Loading the description…").into_any_element();
+        }
+        // A press anywhere in the prose edits it there (E does too), in the same layout.
+        let view = cx.entity().downgrade();
+        div()
+            .id("description")
+            .child(self.reader.idle_element(move |offset, event, window, cx| {
+                let clicks = event.click_count;
+                let _ = view.update(cx, |view, cx| view.press_description(offset, clicks, window, cx));
+            }))
+            .into_any_element()
     }
 
     fn section(title: &str, theme: &Theme) -> gpui::Div {
@@ -982,7 +1014,7 @@ impl TextFieldHost for IssueView {
     fn text_field(&mut self) -> Option<&mut TextField> {
         match self.editing.as_mut()? {
             Editing::Title(f) => Some(f),
-            Editing::Body(e) => Some(&mut e.field),
+            Editing::Body(e) => Some(&mut e.editor.field),
         }
     }
 
@@ -1034,6 +1066,11 @@ impl Render for IssueView {
                 .child(SharedString::from(issue_title.clone()))
                 .into_any_element(),
         };
+        if let Some(p) = prose.as_deref()
+            && self.reader.field.text != p
+        {
+            self.reader.field.set_text(p);
+        }
         let description = self.render_description(prose.as_deref(), cx);
         let sub_issues = self.render_sub_issues(cx);
         let relations = self.render_relations(cx);

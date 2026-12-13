@@ -878,3 +878,40 @@ measured from screenshots.
 5. **gpui text APIs.** Hanging indents and per-block line heights still need checking on the
    pinned rev (D97).
 6. **The bundle** is 23.8 MB today. `similar` is server-only.
+
+## Implementation notes
+
+### Step 1: the single-user editor (2026-12-13)
+
+1. **`markdown::Highlight`, not `Highlighter`.** `Highlight::new(&str)` gives `lines`, `runs`,
+   `links` and `tasks`. A type with one function that builds a value is a constructor (CLAUDE.md).
+2. **Markers are what no text event covers.** Every byte starts as a marker, and each
+   `Text` event and the inside of each code span clears it. Delimiters, fences, info strings,
+   pipes, quote `>`s, escapes' backslashes, HTML and images all fall out of that one rule,
+   with no per-construct marker tables. Containers then add their styles over their whole
+   source. Styles are kept per byte and run-length encoded: a description is at most 64 KiB.
+3. **Gutters.** A list item's first line hangs everything before its first child: the
+   bullet or number, but not a task's `[ ]`, which a click toggles. Its other lines hang their
+   indentation up to that column. Quote lines hang their `>`s, and inner items override outer
+   ones.
+4. **`\r\n`.** GitHub's web editor saves CRLF. A line's range leaves out its `\r`, so nothing
+   draws it. The text is never normalized, which would change what is saved.
+5. **`Editor` wraps a `TextField`.** `Editor.field` is a recording multiline field. Every
+   change goes through one `splice`, which logs an `Edit { range, text }` when recording.
+   `TextField::replace` makes a recorded edit that moves the selection with it, and `apply`
+   makes unrecorded edits that came from elsewhere. Typing, selection, input methods and the
+   blink stay in one place. The editor adds the layout, ⌘B, ⌘I and ⌘K (which unwrap when
+   already wrapped), list and quote continuation on Enter, Tab and ⇧Tab in lists, and Up and
+   Down by visual line through the last paint's layout.
+6. **One element, three modes.** `static_element`, `idle_element(on_press)` and
+   `input_element(focus, view)` draw the same `Layout`, and only the mode differs. Heights
+   come from a measured layout at the available width, so the first frame is the right height.
+   ⌘-click opens a safe link in the idle and input modes.
+7. **The description.** `IssueView` keeps a second `Editor`, `reader`, for the idle
+   description. A press on it opens the editor with the cursor at the pressed offset. A press
+   on a task's box toggles it and saves through `IssuePatch.body` at once (D103). ⌘S saves,
+   as do ⌘Enter, Escape and a click elsewhere. The conflict panel still renders GitHub's text
+   with `Markdown` until D132's merge replaces it.
+8. **Not yet.** Undo waits for the CRDT (step 2), since the editor keeps no history.
+   Comments are not shown in the GUI yet, so they get the editor with plan 11. Remote
+   selections belong to presence (step 5).
