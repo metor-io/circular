@@ -432,3 +432,8 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
     Target date…, since the date picker takes one day) and the "show stubs" toggle (a stub
     link's predecessor isn't in the Project, so it has no row to draw from). The browser pass
     (a 200-issue chain, a 2,000-row chart) is the user's.
+30. **Motion.** Every relayout slides rows to their new places (metor's `Slide`), unless
+    most rows changed, as a new query changes them; a fold always slides. A row moving more
+    than 20 rows starts 20 away. Bars whose days change outside a drag glide there from
+    where they were drawn (`Glide`): an Apply, a preview pushing successors, a Cancel, or
+    another user's edit. A bar held by a gesture follows the pointer without easing.

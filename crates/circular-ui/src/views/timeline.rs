@@ -327,6 +327,8 @@ pub struct TimelineView {
     chart: Option<ChartId>,
     /// Whether a relayout is already queued for the workspace's latest change.
     relayout_due: bool,
+    /// Whether the next relayout comes from a fold, which slides however many rows it moves.
+    folding: bool,
     /// Whether to start editing the name once shown, as a new chart does.
     pub rename_on_open: bool,
     /// The chart's name, while it is edited in place.
@@ -406,6 +408,7 @@ impl TimelineView {
             chart,
             rename_on_open: false,
             relayout_due: false,
+            folding: false,
             name: None,
             name_focus: cx.focus_handle(),
             name_blur: None,
@@ -488,16 +491,18 @@ impl TimelineView {
             folded.insert(key);
         }
         let view = self.settings_key();
-        // The rows below slide to their new places rather than jump.
-        let before: Vec<_> = self.plan.read(cx).delegate().rows().iter().map(|r| r.id.clone()).collect();
         Settings::update(cx, |s| {
             s.folded.insert(view, folded);
         });
+        self.folding = true;
         self.relayout(cx);
-        self.plan.update(cx, |p, _| p.slide_from(&before));
     }
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
+        // Rows slide to their new places rather than jump, unless most of them changed, as a new
+        // query changes them. A fold always slides: it opens or shuts under its parent.
+        let folding = std::mem::take(&mut self.folding);
+        let before: Vec<_> = self.plan.read(cx).delegate().rows().iter().map(|r| r.id.clone()).collect();
         let display = self.display(cx);
         let folded = self.folded(cx);
         let laid = {
@@ -527,6 +532,10 @@ impl TimelineView {
             let d = p.delegate_mut();
             d.set(laid, &display, cx);
             d.sel = sel;
+            let after: Vec<_> = p.delegate().rows().iter().map(|r| r.id.clone()).collect();
+            if folding || !metor_gpui::Slide::replaces_most(&before, &after) {
+                p.slide_from(&before);
+            }
             cx.notify();
         });
         self.push_selection(cx);
