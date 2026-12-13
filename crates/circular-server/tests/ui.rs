@@ -1034,3 +1034,118 @@ impl Ui {
         vcx.simulate_mouse_up(over, gpui::MouseButton::Left, mods);
     }
 }
+
+impl Ui {
+    /// The timeline's rows as `id MM-DD..MM-DD`, depth shown by `>`.
+    fn timeline_rows(&mut self, w: WindowHandle<Root>) -> Vec<String> {
+        w.read_with(&self.cx, |root, cx| {
+            let Some(t) = root.shown_timeline() else {
+                return Vec::new();
+            };
+            t.read(cx)
+                .timeline(cx)
+                .rows
+                .iter()
+                .map(|r| {
+                    let days = r.days().map(|(s, e)| format!(" {}..{}", s.format("%m-%d"), e.format("%m-%d"))).unwrap_or_default();
+                    format!("{}{}{days}", ">".repeat(r.depth as usize), r.issue)
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn wait_timeline(&mut self, w: WindowHandle<Root>, want: &[String]) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            let last = self.timeline_rows(w);
+            if last == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timeline stayed {last:?}, wanted {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
+    /// The waiting push's moves, as `id MM-DD..MM-DD`.
+    fn preview(&mut self, w: WindowHandle<Root>) -> Option<Vec<String>> {
+        w.read_with(&self.cx, |root, cx| {
+            let t = root.shown_timeline()?.read(cx);
+            t.preview().map(|p| {
+                p.outcome
+                    .shifts
+                    .iter()
+                    .map(|s| format!("{} {}..{}", s.issue, s.to.start.format("%m-%d"), s.to.target.format("%m-%d")))
+                    .collect()
+            })
+        })
+        .unwrap()
+    }
+}
+
+/// Dated issues show on the timeline with their link; a nudge that pushes a successor waits
+/// for Apply, one that doesn't writes at once, and Escape drops a waiting push.
+#[sqlx::test(migrations = false)]
+async fn db_ui_timeline_push_and_confirm(pool: PgPool) {
+    use circular_types::{CreateFields, IssuePatch, SetEdit, api::FieldRole};
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let day = |s: &str| -> chrono::NaiveDate { s.parse().unwrap() };
+        // The Project gains date fields; `i1` runs Dec 1–5 and blocks `i2`, Dec 6–8.
+        let runtime = ui.runtime.clone();
+        runtime.block_on(async {
+            let roles = vec![FieldRole::Start, FieldRole::Target];
+            ui.env.root.create_fields(&ui.env.ws, &CreateFields { roles }).await.unwrap();
+            let config = circular_server::sync::JobConfig { workers: 1, batch: 20, pause: Duration::ZERO };
+            ui.env.sync.drain_jobs(&ui.env.auth, config).await.unwrap();
+            let dates = |s: &str, t: &str| IssuePatch {
+                start: Some(Some(day(s))),
+                target: Some(Some(day(t))),
+                ..IssuePatch::default()
+            };
+            ui.env.alice.edit_issue(&ui.env.ws, &IssueId::from(i1.clone()), &dates("2026-12-01", "2026-12-05")).await.unwrap();
+            let blocked = IssuePatch {
+                blocked_by: Some(SetEdit::Change { add: vec![IssueId::from(i1.clone())], remove: Vec::new() }),
+                ..dates("2026-12-06", "2026-12-08")
+            };
+            ui.env.alice.edit_issue(&ui.env.ws, &IssueId::from(i2.clone()), &blocked).await.unwrap();
+        });
+        let w = ui.open();
+        ui.live(w);
+        ui.keys(w, "g t");
+        assert!(matches!(ui.route(w), Route::Timeline { .. }));
+        let rows = |a: &str, b: &str| vec![format!("{i1} {a}"), format!("{i2} {b}")];
+        ui.wait_timeline(w, &rows("12-01..12-05", "12-06..12-08"));
+        let links = w
+            .read_with(&ui.cx, |root, cx| root.shown_timeline().unwrap().read(cx).timeline(cx).links.len())
+            .unwrap();
+        assert_eq!(links, 1);
+
+        // ⇧→ on `i1`, focused first, would push `i2` a day: it waits for Apply.
+        ui.keys(w, "shift-right");
+        assert_eq!(ui.preview(w), Some(vec![format!("{i2} 12-07..12-09")]));
+        ui.wait_timeline(w, &rows("12-01..12-05", "12-06..12-08"));
+        ui.keys(w, "enter");
+        ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
+        ui.wait_settled(w);
+        ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
+
+        // Earlier moves nothing else, so it writes at once.
+        ui.keys(w, "shift-left");
+        assert_eq!(ui.preview(w), None);
+        ui.wait_timeline(w, &rows("12-01..12-05", "12-07..12-09"));
+        ui.wait_settled(w);
+
+        // Two days later would push `i2`; Escape drops it and nothing moves.
+        ui.keys(w, "shift-right");
+        ui.wait_settled(w);
+        ui.keys(w, "shift-right");
+        assert_eq!(ui.preview(w), Some(vec![format!("{i2} 12-08..12-10")]));
+        ui.keys(w, "escape");
+        assert_eq!(ui.preview(w), None);
+        ui.wait_timeline(w, &rows("12-02..12-06", "12-07..12-09"));
+    })
+    .await;
+}

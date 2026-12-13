@@ -30,6 +30,7 @@ use crate::views::fields::Values;
 use crate::views::issue::{IssueEvent, IssueView, Mode};
 use crate::views::PageEvent;
 use crate::views::board::BoardView;
+use crate::views::timeline::TimelineView;
 use crate::views::list::{IssueList, find_issue, scope_of};
 use crate::workspace::WorkspaceState;
 
@@ -110,6 +111,8 @@ pub struct Root {
     /// The board, kept while the workspace is, so Back returns to its focus and scroll
     /// (plan 08 gap-fill 1).
     board: Option<Entity<BoardView>>,
+    /// The timeline, kept while the workspace is, as the board is.
+    timeline: Option<Entity<TimelineView>>,
     /// The issue over the list, while peeked.
     peek: Option<Entity<IssueView>>,
     /// The issue page, while the route is one.
@@ -155,6 +158,7 @@ impl Root {
             workspace: None,
             list: None,
             board: None,
+            timeline: None,
             peek: None,
             issue: None,
             create: None,
@@ -199,6 +203,11 @@ impl Root {
 
     pub fn board(&self) -> Option<&Entity<BoardView>> {
         self.board.as_ref()
+    }
+
+    /// The timeline, while the route shows it.
+    pub fn shown_timeline(&self) -> Option<&Entity<TimelineView>> {
+        self.timeline.as_ref().filter(|_| matches!(self.route, Route::Timeline { .. }))
     }
 
     /// The board, while the route shows it.
@@ -250,6 +259,7 @@ impl Root {
             self.workspace = None;
             self.list = None;
             self.board = None;
+            self.timeline = None;
             self.me_task = None;
             self.switcher = None;
         } else if session.me.is_none() && self.me_task.is_none() {
@@ -362,6 +372,7 @@ impl Root {
             self.workspace = None;
             self.list = None;
             self.board = None;
+            self.timeline = None;
             self.peek = None;
             self.issue = None;
             return;
@@ -369,6 +380,7 @@ impl Root {
         if self.workspace.as_ref().is_some_and(|w| w.read(cx).id == id) {
             self.sync_list(cx);
             self.sync_board(cx);
+            self.sync_timeline(cx);
             self.sync_issue(cx);
             return;
         }
@@ -384,10 +396,12 @@ impl Root {
         self.workspace = Some(workspace);
         self.list = None;
         self.board = None;
+        self.timeline = None;
         self.peek = None;
         self.issue = None;
         self.sync_list(cx);
         self.sync_board(cx);
+        self.sync_timeline(cx);
         self.sync_issue(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
     }
@@ -557,6 +571,28 @@ impl Root {
         self.board = Some(board);
     }
 
+    /// Keeps the timeline in step with the route, as [`sync_board`](Self::sync_board) does the
+    /// board.
+    fn sync_timeline(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Timeline { ws, q }) = (self.workspace.clone(), &self.route) else {
+            return;
+        };
+        if let Some(timeline) = &self.timeline
+            && timeline.read(cx).slug() == ws
+        {
+            let q = q.clone();
+            timeline.update(cx, |t, cx| t.set_query(&q, cx));
+            return;
+        }
+        let (slug, q, home) = (ws.clone(), q.clone(), self.focus.clone());
+        let timeline = cx.new(|cx| TimelineView::new(workspace, slug, &q, home, cx));
+        cx.subscribe(&timeline, |root, _, event: &PageEvent, cx| match event {
+            PageEvent::Peek(issue) => root.open_peek(issue.clone(), cx),
+        })
+        .detach();
+        self.timeline = Some(timeline);
+    }
+
     /// Opens the workspace switcher at `at`, as metor-panel's right-click menus.
     pub fn open_switcher(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let session = Session::get(cx);
@@ -646,6 +682,11 @@ impl Root {
         {
             cx.stop_propagation();
             self.follow_list(cx);
+        } else if let Some(timeline) = self.shown_timeline().cloned()
+            && timeline.update(cx, |t, cx| t.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            self.follow_list(cx);
         }
     }
 
@@ -654,6 +695,7 @@ impl Root {
         let focused = match (&self.list, &self.board) {
             (Some(list), _) => list.read(cx).focused().cloned(),
             (None, Some(board)) if matches!(self.route, Route::Board { .. }) => board.read(cx).focused().cloned(),
+            _ if let Some(t) = self.shown_timeline() => t.read(cx).focused().cloned(),
             _ => return,
         };
         if let (Some(peek), Some(focused)) = (&self.peek, focused)
@@ -668,7 +710,8 @@ impl Root {
         let has_target = self.peek.is_some()
             || self.issue.is_some()
             || self.list.as_ref().is_some_and(|l| !l.read(cx).targets().is_empty())
-            || self.shown_board().is_some_and(|b| !b.read(cx).targets().is_empty());
+            || self.shown_board().is_some_and(|b| !b.read(cx).targets().is_empty())
+            || self.shown_timeline().is_some_and(|t| !t.read(cx).targets().is_empty());
         let root = cx.weak_entity();
         let run: palette::Run = Arc::new(move |command, window, cx| {
             root.update(cx, |root, cx| root.run(command, window, cx)).ok();
@@ -712,6 +755,8 @@ impl Root {
                     list.update(cx, |l, cx| l.act(action, window, cx));
                 } else if let Some(board) = self.shown_board().cloned() {
                     board.update(cx, |b, cx| b.act(action, window, cx));
+                } else if let Some(timeline) = self.shown_timeline().cloned() {
+                    timeline.update(cx, |t, cx| t.act(action, window, cx));
                 }
             }
             Command::EditDescription => {
@@ -751,6 +796,14 @@ impl Root {
                 "b",
                 "Board",
                 Route::Board {
+                    ws: slug.clone(),
+                    q: String::new(),
+                },
+            ),
+            go(
+                "t",
+                "Timeline",
+                Route::Timeline {
                     ws: slug.clone(),
                     q: String::new(),
                 },
@@ -834,6 +887,7 @@ impl Root {
         let body = match &self.route {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
             Route::Board { .. } => self.board.clone().map(IntoElement::into_any_element),
+            Route::Timeline { .. } => self.timeline.clone().map(IntoElement::into_any_element),
             Route::Account | Route::Setup | Route::WorkspaceSettings { .. } => {
                 self.form_page.as_ref().map(FormPage::element)
             }

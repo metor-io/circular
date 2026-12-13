@@ -133,6 +133,11 @@ pub enum Route {
         ws: Slug,
         q: String,
     },
+    /// The workspace timeline (plan 10, D113): dated issues on a calendar.
+    Timeline {
+        ws: Slug,
+        q: String,
+    },
     Issue {
         ws: Slug,
         issue: IssuePath,
@@ -151,6 +156,7 @@ pub enum Section {
     MyIssues,
     Issues,
     Board,
+    Timeline,
     Settings,
     Account,
     None,
@@ -172,6 +178,7 @@ impl Route {
             Self::Issues { ws, .. }
             | Self::MyIssues { ws, .. }
             | Self::Board { ws, .. }
+            | Self::Timeline { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => Some(ws),
             _ => None,
@@ -185,6 +192,7 @@ impl Route {
             Self::Issues { ws, .. }
             | Self::MyIssues { ws, .. }
             | Self::Board { ws, .. }
+            | Self::Timeline { ws, .. }
             | Self::Issue { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => *ws = slug,
             _ => {}
@@ -197,6 +205,7 @@ impl Route {
             Self::Issues { .. } | Self::Issue { .. } => Section::Issues,
             Self::MyIssues { .. } => Section::MyIssues,
             Self::Board { .. } => Section::Board,
+            Self::Timeline { .. } => Section::Timeline,
             Self::WorkspaceSettings { .. } => Section::Settings,
             Self::Account => Section::Account,
             _ => Section::None,
@@ -213,6 +222,7 @@ impl Route {
             Self::Issues { .. } => "Issues".into(),
             Self::MyIssues { .. } => "My issues".into(),
             Self::Board { .. } => "Board".into(),
+            Self::Timeline { .. } => "Timeline".into(),
             Self::Issue { issue, .. } => format!("{}#{}", issue.repo, issue.number),
             Self::WorkspaceSettings { tab, .. } => format!("{} settings", tab.label()),
             Self::NotFound(_) => "Not found".into(),
@@ -255,6 +265,10 @@ impl Route {
                 tab: param("tab").and_then(MyTab::parse).unwrap_or_default(),
             },
             ["board"] => Self::Board {
+                ws,
+                q: param("q").unwrap_or_default().to_string(),
+            },
+            ["timeline"] => Self::Timeline {
                 ws,
                 q: param("q").unwrap_or_default().to_string(),
             },
@@ -320,6 +334,11 @@ impl fmt::Display for Route {
                 let query = form_urlencoded::Serializer::new(String::new()).append_pair("q", q).finish();
                 write!(f, "/{ws}/board?{query}")
             }
+            Self::Timeline { ws, q } if q.is_empty() => write!(f, "/{ws}/timeline"),
+            Self::Timeline { ws, q } => {
+                let query = form_urlencoded::Serializer::new(String::new()).append_pair("q", q).finish();
+                write!(f, "/{ws}/timeline?{query}")
+            }
             Self::Issue { ws, issue } => write!(
                 f,
                 "/{ws}/issue/{}/{}/{}",
@@ -371,6 +390,14 @@ mod tests {
             Route::Board {
                 ws: ws.clone(),
                 q: "assignee:@me & more".into(),
+            },
+            Route::Timeline {
+                ws: ws.clone(),
+                q: String::new(),
+            },
+            Route::Timeline {
+                ws: ws.clone(),
+                q: "label:ui".into(),
             },
             Route::Issue {
                 ws: ws.clone(),

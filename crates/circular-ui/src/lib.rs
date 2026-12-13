@@ -16,6 +16,7 @@ pub mod platform;
 pub mod route;
 pub mod session;
 pub mod settings;
+pub mod timeline;
 pub mod views;
 pub mod workspace;
 

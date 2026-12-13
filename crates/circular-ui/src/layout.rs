@@ -153,6 +153,22 @@ pub struct Display {
     pub lanes: Lanes,
     /// How far back the board's done and canceled columns reach. The list ignores it.
     pub completed: Completed,
+    /// The timeline's scale (plan 10 §4.2). Other pages ignore it.
+    pub scale: TimeScale,
+    /// The timeline draws links between rows.
+    pub links: bool,
+}
+
+/// How many days the timeline fits across (plan 09 decision 2): metor-gpui's `plan::Scale`,
+/// kept here so the saved display doesn't depend on the widget's types.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeScale {
+    Week,
+    #[default]
+    Month,
+    Quarter,
+    Year,
 }
 
 /// What the board's swimlanes split cards by (D24).
@@ -247,6 +263,8 @@ impl Default for Display {
             style: ListStyle::Table,
             lanes: Lanes::None,
             completed: Completed::Days14,
+            scale: TimeScale::Month,
+            links: true,
         }
     }
 }
@@ -260,6 +278,11 @@ impl Display {
             hidden: BTreeSet::from([Prop::Status]),
             ..Self::default()
         }
+    }
+
+    /// The timeline's defaults: closed issues within the completed window show, faint.
+    pub fn timeline() -> Self {
+        Self { show_closed: true, ..Self::default() }
     }
 
     pub fn shows(&self, prop: Prop) -> bool {
@@ -737,6 +760,11 @@ pub(crate) mod tests {
         pub updated: u32,
         /// The hour of 2026-12-12 it closed, if it did.
         pub closed: Option<u32>,
+        /// The Project's start and target dates, as `YYYY-MM-DD`.
+        pub start: Option<&'static str>,
+        pub target: Option<&'static str>,
+        /// Native "blocked by" dependencies, by id.
+        pub blocked_by: Vec<&'static str>,
     }
 
     pub(crate) fn issue(id: &'static str, status: Option<&'static str>, position: &'static str) -> Issue_ {
@@ -749,6 +777,9 @@ pub(crate) mod tests {
             parent: None,
             updated: 0,
             closed: None,
+            start: None,
+            target: None,
+            blocked_by: Vec::new(),
         }
     }
 
@@ -794,6 +825,7 @@ pub(crate) mod tests {
                 "assignees": x.assignee.map(|a| vec![format!("U_{a}")]).unwrap_or_default(),
                 "parent": x.parent,
                 "sub_issues": subs,
+                "blocked_by": x.blocked_by,
                 "github_created_at": t(0),
                 "github_updated_at": t(x.updated),
                 "comment_count": 0,
@@ -808,8 +840,8 @@ pub(crate) mod tests {
                     status: x.status.map(|s| OptionId::from(s.to_owned())),
                     priority: x.priority,
                     estimate: None,
-                    start: None,
-                    target: None,
+                    start: x.start.map(|d| d.parse().unwrap()),
+                    target: x.target.map(|d| d.parse().unwrap()),
                     cycle: None,
                     position: x.position.into(),
                     fields: Default::default(),

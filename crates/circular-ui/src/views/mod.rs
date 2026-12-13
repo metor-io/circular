@@ -16,6 +16,7 @@ pub mod select;
 pub mod setup;
 pub mod sidebar;
 pub mod table;
+pub mod timeline;
 pub mod workspace_settings;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
@@ -114,6 +115,7 @@ pub fn page(
             with_header("Issues", Some(tabs.into_any_element()), vec![style], body(), cx)
         }
         Route::Board { .. } => with_header("Board", None, Vec::new(), body(), cx),
+        Route::Timeline { .. } => with_header("Timeline", None, Vec::new(), body(), cx),
         Route::MyIssues { ws, tab } => {
             let tabs = common::selector(
                 "my-issues-tab",

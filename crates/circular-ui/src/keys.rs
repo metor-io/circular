@@ -16,18 +16,21 @@ pub enum Scope {
     List,
     /// The board (plan 08 §10.1).
     Board,
+    /// The timeline (plan 10 §4.3).
+    Timeline,
     /// The peek or the issue page.
     Issue,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Self::Global, Self::List, Self::Board, Self::Issue];
+    pub const ALL: [Scope; 5] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Global => "Anywhere",
             Self::List => "Issue list",
             Self::Board => "Board",
+            Self::Timeline => "Timeline",
             Self::Issue => "Issue",
         }
     }
@@ -62,6 +65,13 @@ pub enum Action {
     Edit(Field),
     EditDescription,
     Close,
+    /// Moves the focused bar's start and target by these days.
+    Nudge { start: i8, end: i8 },
+    /// Scrolls the timeline to today.
+    Today,
+    /// A wider or a narrower timeline scale.
+    ScaleOut,
+    ScaleIn,
 }
 
 /// A modifier a binding needs.
@@ -138,7 +148,7 @@ impl Binding {
 
 use Action as A;
 use Mod::{Alt as O, None as N, Primary as P, Shift as S};
-use Scope::{Board as B, Global as G, Issue as I, List as L};
+use Scope::{Board as B, Global as G, Issue as I, List as L, Timeline as T};
 
 /// Every binding, in the order the sheet lists them.
 pub const BINDINGS: &[Binding] = &[
@@ -188,6 +198,29 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["c"], S, B, "Cycle", A::Edit(Field::Cycle)),
     Binding::new(&["d"], S, B, "Target date", A::Edit(Field::Target)),
     Binding::new(&["s"], S, B, "Start date", A::Edit(Field::Start)),
+    Binding::new(&["/"], N, T, "Filter or search", A::FocusQuery),
+    Binding::new(&["j", "down"], N, T, "Next issue", A::Next),
+    Binding::new(&["k", "up"], N, T, "Previous issue", A::Previous),
+    Binding::new(&["x"], N, T, "Select", A::Mark),
+    Binding::new(&["a"], P, T, "Select all", A::MarkAll),
+    Binding::new(&["escape"], N, T, "Clear the selection", A::ClearMarks),
+    Binding::new(&["space"], N, T, "Peek", A::Peek),
+    Binding::new(&["enter"], N, T, "Open", A::Open),
+    Binding::new(&["left"], S, T, "Move the bar a day earlier", A::Nudge { start: -1, end: -1 }),
+    Binding::new(&["right"], S, T, "Move the bar a day later", A::Nudge { start: 1, end: 1 }),
+    Binding::new(&["left"], O, T, "Target a day earlier", A::Nudge { start: 0, end: -1 }),
+    Binding::new(&["right"], O, T, "Target a day later", A::Nudge { start: 0, end: 1 }),
+    Binding::new(&["t"], N, T, "Today", A::Today),
+    Binding::new(&["-"], N, T, "Zoom out", A::ScaleOut),
+    Binding::new(&["="], N, T, "Zoom in", A::ScaleIn),
+    Binding::new(&["s"], N, T, "Status", A::Edit(Field::Status)),
+    Binding::new(&["p"], N, T, "Priority", A::Edit(Field::Priority)),
+    Binding::new(&["a"], N, T, "Assignees", A::Edit(Field::Assignees)),
+    Binding::new(&["l"], N, T, "Labels", A::Edit(Field::Labels)),
+    Binding::new(&["e"], N, T, "Estimate", A::Edit(Field::Estimate)),
+    Binding::new(&["c"], S, T, "Cycle", A::Edit(Field::Cycle)),
+    Binding::new(&["d"], S, T, "Target date", A::Edit(Field::Target)),
+    Binding::new(&["s"], S, T, "Start date", A::Edit(Field::Start)),
     Binding::new(&["e"], N, I, "Edit the description", A::EditDescription),
     Binding::new(&["s"], N, I, "Status", A::Edit(Field::Status)),
     Binding::new(&["p"], N, I, "Priority", A::Edit(Field::Priority)),
@@ -229,6 +262,9 @@ mod tests {
         assert_eq!(action(Scope::Board, &ks("alt-down")), Some(Action::MoveDown));
         assert_eq!(action(Scope::Board, &ks("down")), Some(Action::Next));
         assert_eq!(action(Scope::Board, &ks("right")), Some(Action::Right));
+        assert_eq!(action(Scope::Timeline, &ks("shift-right")), Some(Action::Nudge { start: 1, end: 1 }));
+        assert_eq!(action(Scope::Timeline, &ks("alt-left")), Some(Action::Nudge { start: 0, end: -1 }));
+        assert_eq!(action(Scope::Timeline, &ks("t")), Some(Action::Today));
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

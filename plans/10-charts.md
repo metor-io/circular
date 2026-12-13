@@ -341,3 +341,17 @@ writes a meta entry, and the reverse; a meta entry is written only on a valid bl
    breaks them at the lowest-indexed waiting issue. `Cycle`'s path runs from the new link's
    successor to its predecessor along existing links.
 6. **`state` and `links`** call a link `Met` when a date it needs is missing.
+7. **The workspace timeline (step 4)** is `timeline` (pure: rows, brackets, links, the graph)
+   and `views::timeline::TimelineView`, at `/{ws}/timeline`. A matched issue's ancestors show
+   for its sake, as brackets over their shown descendants, even when they have no dates or
+   don't match. Siblings sort by first day, then last day, then number. The graph holds every
+   Project issue, so a push reaches issues off the view, which the plot's corner counts.
+8. **The scale, links and closed issues** join `Display` as `scale` (`TimeScale`, a copy of
+   metor-gpui's `Scale` so saved settings don't depend on the widget) and `links`; closed
+   issues reuse `show_closed` and `completed`. The scale switch and Today sit right of the
+   query bar.
+9. **⌥←/⌥→ move the target a day**, not ⌥⇧ as §4.3 had it: the key table has one modifier per
+   binding, and ⌥ alone is free in the Timeline scope.
+10. **Until step 3's endpoint lands, Apply writes through `move_cards`**: the change, then
+    each move, one edit at a time, shown at once. Swap it for the schedule job when the job
+    exists.

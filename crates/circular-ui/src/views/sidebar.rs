@@ -109,9 +109,15 @@ pub fn sidebar(
             section == Section::Board,
             ws_route(|ws| Route::Board { ws, q: String::new() }),
         ))
+        .child(page(
+            "timeline",
+            "Timeline",
+            Icon::Chart,
+            section == Section::Timeline,
+            ws_route(|ws| Route::Timeline { ws, q: String::new() }),
+        ))
         // Later plans' views, shown so the shape of the app is clear.
         .child(page("cycles", "Cycles", Icon::Loop, false, None))
-        .child(page("timeline", "Timeline", Icon::Chart, false, None))
         .child(div().flex_1())
         .child(page(
             "settings",
