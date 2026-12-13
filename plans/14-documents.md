@@ -660,7 +660,6 @@ Each step ships on its own.
    Browsing and editing are for every member who is a writer on GitHub.
 6. **The browser shows the default branch,** plus each document's review branch when it has
    one open. Other branches aren't browsable.
-
 7. **The search index keeps document text.** `search_sections.body` stores what was embedded,
    since `objects` holds no document text. It stays derived: a rebuild rereads blobs from
    GitHub. This is the one place outside a live session that holds a file's text.
