@@ -119,6 +119,57 @@ impl PriorityField {
             .iter()
             .find_map(|(p, o)| (o == option).then_some(*p))
     }
+
+    /// Guesses which of a field's options, `(id, name)`, is which level, for setup.
+    ///
+    /// A name matches a level when one of its words is the level's name or a synonym, so
+    /// `🔥 Urgent` and `High priority` match, ignoring case. Failing that, `P0`–`P3` (or `P1`–`P4`
+    /// when there is no `P0`) run from Urgent to Low. Each level takes the first option that
+    /// matches it, and an option is used once.
+    pub fn detect<'a>(options: impl IntoIterator<Item = (&'a OptionId, &'a str)>) -> BTreeMap<Priority, OptionId> {
+        let options: Vec<(&OptionId, Vec<String>)> = options
+            .into_iter()
+            .map(|(id, name)| {
+                let words = name
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_lowercase)
+                    .collect();
+                (id, words)
+            })
+            .collect();
+        let synonyms = |p: Priority| -> &[&str] {
+            match p {
+                Priority::Urgent => &["urgent", "critical", "blocker", "highest"],
+                Priority::High => &["high"],
+                Priority::Medium => &["medium", "med", "normal", "moderate"],
+                Priority::Low => &["low", "lowest", "minor"],
+            }
+        };
+        let numbered = options.iter().any(|(_, w)| w.iter().any(|w| w == "p0"));
+        let code = |p: Priority| {
+            let rank = Priority::ALL.iter().position(|l| *l == p).unwrap_or(0);
+            format!("p{}", rank + usize::from(!numbered))
+        };
+        let mut out = BTreeMap::new();
+        let mut used: Vec<&OptionId> = Vec::new();
+        // Names first, so a numbered option only fills a level no name claimed.
+        let test = |by_number: bool, p: Priority, words: &[String]| {
+            words.iter().any(|w| if by_number { *w == code(p) } else { synonyms(p).contains(&w.as_str()) })
+        };
+        for by_number in [false, true] {
+            for p in Priority::ALL {
+                if out.contains_key(&p) {
+                    continue;
+                }
+                if let Some((id, _)) = options.iter().find(|(id, words)| !used.contains(id) && test(by_number, p, words)) {
+                    used.push(id);
+                    out.insert(p, (*id).clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// One option of the Status field.
@@ -315,5 +366,29 @@ mod tests {
         assert!(StatusCategory::Done.is_closed());
         assert!(StatusCategory::Canceled.is_closed());
         assert!(!StatusCategory::Started.is_closed());
+    }
+
+    fn detect(names: &[&str]) -> Vec<(Priority, String)> {
+        let ids: Vec<OptionId> = names.iter().map(|n| OptionId::from((*n).to_owned())).collect();
+        let found = PriorityField::detect(ids.iter().zip(names.iter().copied()));
+        found.into_iter().map(|(p, o)| (p, o.to_string())).collect()
+    }
+
+    #[test]
+    fn priority_options_are_detected_by_word_or_number() {
+        use Priority::*;
+        assert_eq!(
+            detect(&["🔥 Urgent", "High priority", "Normal", "low"]),
+            [(Urgent, "🔥 Urgent".into()), (High, "High priority".into()), (Medium, "Normal".into()), (Low, "low".into())]
+        );
+        assert_eq!(
+            detect(&["P0", "P1", "P2", "P3"]),
+            [(Urgent, "P0".into()), (High, "P1".into()), (Medium, "P2".into()), (Low, "P3".into())]
+        );
+        assert_eq!(
+            detect(&["P1 - Critical", "P2", "P3", "P4"]),
+            [(Urgent, "P1 - Critical".into()), (High, "P2".into()), (Medium, "P3".into()), (Low, "P4".into())]
+        );
+        assert_eq!(detect(&["Someday", "Now"]), []);
     }
 }

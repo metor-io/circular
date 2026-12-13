@@ -9,7 +9,7 @@ use circular_github::queries::{
 use circular_types::api::{FieldRole, ProjectCandidate, ProjectField, ProjectFieldOption};
 use circular_types::codes::Code;
 use circular_types::{
-    EstimateScale, FieldId, FieldMapping, OptionId, Priority, PriorityField, ProjectId,
+    EstimateScale, FieldId, FieldMapping, OptionId, PriorityField, ProjectId,
     ProjectRef, StatusCategory, StatusOption, Workspace,
 };
 
@@ -93,8 +93,13 @@ impl FoundProject {
     }
 
     /// The Project's fields with suggestions for every role (plan 04 §6).
+    /// The Project's fields, as setup and settings show them.
+    pub fn fields(&self) -> Vec<ProjectField> {
+        self.project.fields.items().filter_map(field).collect()
+    }
+
     pub fn candidate(&self, owner: &str) -> ProjectCandidate {
-        let fields: Vec<ProjectField> = self.project.fields.items().filter_map(field).collect();
+        let fields: Vec<ProjectField> = self.fields();
         let named = |types: &[&str], names: &[&str]| {
             fields
                 .iter()
@@ -106,17 +111,7 @@ impl FoundProject {
             let options = fields
                 .iter()
                 .find(|f| f.id == id)
-                .map(|f| {
-                    Priority::ALL
-                        .into_iter()
-                        .filter_map(|p| {
-                            let o = f.options.iter().find(|o| {
-                                o.name.eq_ignore_ascii_case(&format!("{p:?}"))
-                            })?;
-                            Some((p, o.id.clone()))
-                        })
-                        .collect()
-                })
+                .map(|f| PriorityField::detect(f.options.iter().map(|o| (&o.id, o.name.as_str()))))
                 .unwrap_or_default();
             PriorityField { field: id, options }
         });

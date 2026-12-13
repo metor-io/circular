@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use circular_auth::Operation;
-use circular_types::api::{CreateWorkspace, FindProject, Invite, ProjectCandidate, SetTeams, UpdateWorkspace};
+use circular_types::api::{CreateWorkspace, FindProject, Invite, ProjectCandidate, ProjectField, SetTeams, UpdateWorkspace};
 use circular_types::codes::Code;
 use circular_types::{
     Chart, FieldSource, Member, Object, ProjectItem, Provenance, Slug, Spec, UserId, View, Workspace,
@@ -359,4 +359,32 @@ pub async fn backfill_slugs(pool: &sqlx::PgPool) -> Result<()> {
         tracing::info!(%ws, %slug, "gave a workspace a slug");
     }
     Ok(())
+}
+
+/// `GET /api/v1/workspaces/{ws}/fields`: the Project's fields with their options, read live,
+/// for remapping them in settings.
+pub(super) async fn fields(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path(ws): Path<WorkspaceId>,
+) -> Result<Json<Vec<ProjectField>>> {
+    caller.check(&s, Operation::Configure, &ws)?;
+    let spec = {
+        let mut conn = s.pool.acquire().await?;
+        store::find::<Workspace>(&mut conn, &ws).await?
+    }
+    .ok_or_else(|| ServerError::NotFound {
+        what: format!("workspace {ws}"),
+    })?
+    .spec;
+    let project = s
+        .sync
+        .project_definition(spec.installation_id, spec.project.id.as_str())
+        .await?
+        .ok_or_else(|| ServerError::api(Code::ProjectNotFound, "the Project is gone"))?;
+    let found = crate::sync::FoundProject {
+        installation: spec.installation_id,
+        project,
+    };
+    Ok(Json(found.fields()))
 }

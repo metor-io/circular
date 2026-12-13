@@ -281,8 +281,14 @@ pub fn picker_items(field: Field, replica: &Replica, values: &[Values]) -> Vec<C
                     .checked(checked)
             })
             .collect(),
+        // Only the levels the Project's field has an option for: the server refuses the rest.
         Field::Priority => std::iter::once(None)
-            .chain(Priority::ALL.into_iter().map(Some))
+            .chain(
+                Priority::ALL
+                    .into_iter()
+                    .filter(|p| ws.and_then(|w| w.mapping.priority.as_ref()).is_some_and(|f| f.options.contains_key(p)))
+                    .map(Some),
+            )
             .map(|p| {
                 let id = p.map_or("none".to_string(), |p| priority_label(p).to_lowercase());
                 let label = p.map_or("No priority", priority_label);

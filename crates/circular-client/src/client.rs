@@ -5,7 +5,7 @@ use std::sync::Arc;
 use circular_types::api::{
     CreateWorkspace, Exchange, FindProject, Invite, LoginParams, Me, ProjectCandidate,
     FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser, SearchResults, SessionInfo,
-    SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
+    ProjectField, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
 use circular_types::{
     BulkPatch, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
@@ -365,6 +365,11 @@ impl Client {
     }
 
     /// The Project's workflows, for settings (D43).
+    /// The Project's fields with their options, read live, for remapping them in settings.
+    pub async fn project_fields(&self, ws: &WorkspaceId) -> Result<Vec<ProjectField>> {
+        self.get(&format!("api/v1/workspaces/{ws}/fields")).await
+    }
+
     pub async fn workflows(&self, ws: &WorkspaceId) -> Result<Vec<Workflow>> {
         self.get(&format!("api/v1/workspaces/{ws}/workflows")).await
     }

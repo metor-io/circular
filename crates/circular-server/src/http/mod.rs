@@ -212,7 +212,7 @@ pub fn router(state: AppState) -> Router {
             get(writes::job).delete(writes::cancel_job),
         )
         .route("/workspaces/{ws}/jobs/{id}/retry", post(writes::retry_job))
-        .route("/workspaces/{ws}/fields", post(writes::create_fields))
+        .route("/workspaces/{ws}/fields", get(setup::fields).post(writes::create_fields))
         .route("/workspaces/{ws}/workflows", get(writes::workflows))
         .route("/workspaces/{ws}/issues/{id}/history", get(workspaces::history))
         .route("/workspaces/{ws}/teams", put(setup::set_teams))

@@ -473,6 +473,13 @@ async fn db_api_write_fields(pool: PgPool) -> R {
     assert!(m.estimate.is_some() && m.start.is_some() && m.target.is_some() && m.cycle.is_some());
     assert!(!ws.iterations.is_empty());
 
+    // Admins read the Project's fields with their options, to remap priority levels; members
+    // can't.
+    let fields = env.root.project_fields(&env.ws).await?;
+    let priority = fields.iter().find(|f| Some(&f.id) == m.priority.as_ref().map(|p| &p.field)).expect("priority");
+    assert_eq!(priority.options.len(), 4);
+    assert!(env.alice.project_fields(&env.ws).await.is_err());
+
     // The new fields take edits.
     let patch = IssuePatch {
         priority: Some(Some(Priority::High)),

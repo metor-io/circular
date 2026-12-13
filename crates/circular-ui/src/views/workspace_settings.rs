@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use circular_types::api::{FieldRole, Invite, SetTeams, UpdateWorkspace};
+use circular_types::api::{FieldRole, Invite, ProjectField, SetTeams, UpdateWorkspace};
 use circular_types::write::{CreateFields, Workflow};
 use circular_types::{
-    EstimateScale, MemberSources, OptionId, RepoId, Role, Slug, StatusCategory, StatusOption,
-    UserId, Workspace,
+    EstimateScale, MemberSources, OptionId, Priority, PriorityField, RepoId, Role, Slug, StatusCategory,
+    StatusOption, UserId, Workspace,
 };
 use gpui::{
     App, Context, Entity, IntoElement, KeyDownEvent, Render, SharedString, Task, Window, div,
@@ -70,6 +70,11 @@ pub struct WorkspaceSettingsPage {
     draft: Option<Draft>,
     invite_role: Role,
     workflows: Option<Result<Vec<Workflow>, String>>,
+    /// The Project's fields, read live on the Fields tab, for the priority levels.
+    project_fields: Option<Result<Vec<ProjectField>, String>>,
+    /// Which Priority option is which level, being edited. Filled from the mapping, or from
+    /// the option names when the mapping has none.
+    levels: Option<std::collections::BTreeMap<Priority, OptionId>>,
     busy: bool,
     error: Option<String>,
     _load: Option<Task<()>>,
@@ -94,6 +99,8 @@ impl WorkspaceSettingsPage {
             draft: None,
             invite_role: Role::Member,
             workflows: None,
+            project_fields: None,
+            levels: None,
             busy: false,
             error: None,
             _load: None,
@@ -129,8 +136,11 @@ impl WorkspaceSettingsPage {
             };
             self._load = Some(cx.spawn(async move |page, cx| {
                 let result = client.workflows(&ws).await;
+                let fields = client.project_fields(&ws).await;
                 let _ = page.update(cx, |page, cx| {
                     page.workflows = Some(result.map_err(|e| e.to_string()));
+                    page.project_fields = Some(fields.map_err(|e| e.to_string()));
+                    page.fill_levels(cx);
                     cx.notify();
                 });
             }));
@@ -311,6 +321,103 @@ impl WorkspaceSettingsPage {
             async move |client, ws| client.uninvite(&ws, &user).await,
             |_, _, _| {},
         );
+    }
+
+    /// The mapped Priority field as the Project has it, with its options' names.
+    fn priority_field(&self, cx: &App) -> Option<ProjectField> {
+        let mapped = self.workspace.read(cx).replica.workspace.as_ref()?.spec.mapping.priority.clone()?;
+        let Some(Ok(fields)) = &self.project_fields else {
+            return None;
+        };
+        fields.iter().find(|f| f.id == mapped.field).cloned()
+    }
+
+    /// Starts the level editor from the mapping, or, when it maps no option, from what the
+    /// option names suggest.
+    fn fill_levels(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.priority_field(cx) else {
+            return;
+        };
+        let mapped = self
+            .workspace
+            .read(cx)
+            .replica
+            .workspace
+            .as_ref()
+            .and_then(|w| w.spec.mapping.priority.as_ref())
+            .map(|p| p.options.clone())
+            .unwrap_or_default();
+        self.levels = Some(if mapped.is_empty() {
+            PriorityField::detect(field.options.iter().map(|o| (&o.id, o.name.as_str())))
+        } else {
+            mapped
+        });
+    }
+
+    fn save_levels(&mut self, cx: &mut Context<Self>) {
+        let (Some(levels), Some(w)) = (self.levels.clone(), self.workspace.read(cx).replica.workspace.clone()) else {
+            return;
+        };
+        let mut mapping = w.spec.mapping.clone();
+        let Some(priority) = &mut mapping.priority else {
+            return;
+        };
+        priority.options = levels;
+        let update = UpdateWorkspace { mapping: Some(mapping), ..Default::default() };
+        self.request(
+            "Saved the priority levels",
+            cx,
+            async move |client, ws| client.update_workspace(&ws, &update).await,
+            |_, _, _| {},
+        );
+    }
+
+    /// Which Priority option is which level: one row per level, choosing among the options.
+    fn levels(&self, admin: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let field = self.priority_field(cx)?;
+        let levels = self.levels.as_ref()?;
+        let names: Vec<String> =
+            std::iter::once("None".to_string()).chain(field.options.iter().map(|o| o.name.clone())).collect();
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let rows = Priority::ALL.map(|level| {
+            let chosen = levels.get(&level).and_then(|o| field.options.iter().position(|f| &f.id == o)).map_or(0, |i| i + 1);
+            let this = cx.entity().downgrade();
+            let options: Vec<OptionId> = field.options.iter().map(|o| o.id.clone()).collect();
+            let pick = choice("priority-level", &labels, Some(chosen), admin, cx, move |ix, _, cx| {
+                let option = ix.checked_sub(1).and_then(|i| options.get(i)).cloned();
+                let _ = this.update(cx, |page, cx| {
+                    if let Some(levels) = &mut page.levels {
+                        // An option is one level: choosing it here takes it from another.
+                        if let Some(o) = &option {
+                            levels.retain(|_, v| v != o);
+                        }
+                        match option {
+                            Some(o) => levels.insert(level, o),
+                            None => levels.remove(&level),
+                        };
+                    }
+                    cx.notify();
+                });
+            });
+            row(format!("{level:?}"), pick, cx).into_any_element()
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(heading("Priority levels", cx))
+                .child(note("Which of the Project's Priority options is each of Circular's levels (D36).", cx))
+                .children(rows)
+                .when(admin, |col| {
+                    col.child(
+                        div().mt(px(8.0)).child(
+                            button("save-levels", "Save", true, !self.busy, cx)
+                                .on_click(cx.listener(|page, _, _, cx| page.save_levels(cx))),
+                        ),
+                    )
+                }),
+        )
     }
 
     fn create_fields(&mut self, roles: Vec<FieldRole>, cx: &mut Context<Self>) {
@@ -560,6 +667,7 @@ impl WorkspaceSettingsPage {
             (FieldRole::Cycle, "Cycle", m.cycle.is_some()),
         ];
         let missing: Vec<FieldRole> = roles.iter().filter(|r| !r.2).map(|r| r.0).collect();
+        let levels = self.levels(admin, cx);
         let rows = roles.iter().map(|(_, label, mapped)| {
             row(
                 *label,
@@ -606,6 +714,7 @@ impl WorkspaceSettingsPage {
                     ),
                 )
             })
+            .children(levels)
             .child(heading("GitHub workflows", cx))
             .child(workflows)
     }
