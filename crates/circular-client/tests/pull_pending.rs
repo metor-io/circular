@@ -231,7 +231,7 @@ fn viewed_marks_and_drafts_show_in_the_viewer() {
     assert_eq!(pending.threads.len(), 1);
     assert_eq!(pending.threads[0].body, "Why?");
     assert_eq!(pending.replies.len(), 1);
-    assert_eq!(p.replies(&id("PRRT_1")), ["Posted"]);
+    assert_eq!(p.replies(&r, &id("PRRT_1")), ["Posted"]);
     assert!(p.undo_pull(b).is_none(), "a draft isn't undone by another edit");
 
     // The answer's viewer holds the draft; once the replica has it, the stand-in goes.
@@ -248,8 +248,13 @@ fn viewed_marks_and_drafts_show_in_the_viewer() {
         }],
         replies: Vec::new(),
     });
-    p.resolve_pull(b, Ok::<_, ()>(&answer(2, Some(held.clone()))));
-    r.put_pull_write(answer(2, Some(held)));
+    // The watch brings GitHub's copy before the answer: it shows once, not beside the
+    // stand-in.
+    r.put_pull_write(answer(2, Some(held.clone())));
+    let early = p.viewer(&r, &pr).unwrap().pending.unwrap();
+    assert_eq!(early.threads.len(), 1, "the draft shows once before the answer");
+    assert_eq!(early.threads[0].id, "PRRC_9");
+    p.resolve_pull(b, Ok::<_, ()>(&answer(2, Some(held))));
     let pending = p.viewer(&r, &pr).unwrap().pending.unwrap();
     assert_eq!(pending.id, "PRR_9");
     assert_eq!(pending.threads.len(), 1, "the draft shows once, not twice");

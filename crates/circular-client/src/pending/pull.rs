@@ -246,6 +246,19 @@ impl Pending {
             },
             (None, None) => return None,
         };
+        // The watch can bring GitHub's copy of a draft before the write's answer does. A draft
+        // in flight that the replica's viewer already holds (same place and text, not yet
+        // matched to another) shows once, as GitHub's, so nothing appears twice and then goes.
+        let landed = viewer.pending.clone();
+        let mut threads_seen = vec![false; landed.as_ref().map_or(0, |p| p.threads.len())];
+        let mut replies_seen = vec![false; landed.as_ref().map_or(0, |p| p.replies.len())];
+        let claim = |seen: &mut Vec<bool>, at: Option<usize>| match at {
+            Some(i) => {
+                seen[i] = true;
+                true
+            }
+            None => false,
+        };
         for e in entries {
             match &e.edit {
                 PullEdit::Viewed(m) => {
@@ -256,6 +269,14 @@ impl Pending {
                 }
                 // Once GitHub answers, the viewer it answered holds the draft.
                 PullEdit::DraftThread(t) if !e.in_replica(replica) => {
+                    let at = landed.as_ref().and_then(|p| {
+                        p.threads.iter().enumerate().position(|(i, l)| {
+                            !threads_seen[i] && l.path == t.path && l.subject == t.subject && l.body == t.body
+                        })
+                    });
+                    if claim(&mut threads_seen, at) {
+                        continue;
+                    }
                     draft(&mut viewer, e.id).threads.push(PendingThread {
                         id: format!("pending_{}", e.id.0),
                         path: t.path.clone(),
@@ -264,6 +285,14 @@ impl Pending {
                     });
                 }
                 PullEdit::Reply { thread, reply } if reply.pending && !e.in_replica(replica) => {
+                    let at = landed.as_ref().and_then(|p| {
+                        p.replies.iter().enumerate().position(|(i, l)| {
+                            !replies_seen[i] && l.thread == *thread && l.body == reply.body
+                        })
+                    });
+                    if claim(&mut replies_seen, at) {
+                        continue;
+                    }
                     draft(&mut viewer, e.id).replies.push(PendingReply {
                         id: format!("pending_{}", e.id.0),
                         thread: thread.clone(),
@@ -319,12 +348,34 @@ impl Pending {
     }
 
     /// Replies posted at once in thread `id` that the replica doesn't hold yet, oldest first.
-    pub fn replies(&self, id: &ThreadId) -> Vec<&str> {
+    pub fn replies(&self, replica: &Replica, id: &ThreadId) -> Vec<&str> {
+        // As with drafts, the watch can bring the posted reply before the answer does: one the
+        // thread already holds, by the same person with the same text and written since the
+        // edit began, shows once. A minute of slack covers clocks that disagree.
+        let posted: Vec<(&UserId, &str, DateTime<Utc>)> = replica
+            .threads
+            .get(id)
+            .into_iter()
+            .flat_map(|t| t.spec.comments.iter())
+            .filter_map(|c| replica.review_comments.get(c))
+            .filter_map(|c| Some((c.spec.author.as_ref()?, c.spec.body.as_str(), c.spec.github_created_at)))
+            .collect();
+        let mut seen = vec![false; posted.len()];
         self.pull_entries
             .iter()
             .filter_map(|e| match &e.edit {
                 PullEdit::Reply { thread, reply } if thread == id && !reply.pending && e.landed.is_none() => {
-                    Some(reply.body.as_str())
+                    let since = e.at - chrono::Duration::minutes(1);
+                    let at = posted.iter().enumerate().position(|(i, (who, body, when))| {
+                        !seen[i] && **who == e.me && *body == reply.body && *when >= since
+                    });
+                    match at {
+                        Some(i) => {
+                            seen[i] = true;
+                            None
+                        }
+                        None => Some(reply.body.as_str()),
+                    }
                 }
                 _ => None,
             })

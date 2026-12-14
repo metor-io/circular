@@ -394,7 +394,7 @@ pub fn cards(
             kind: ReviewerKind::Human,
             minimized: None,
         }));
-        comments.extend(pending.replies(&t.id).into_iter().enumerate().map(|(i, body)| CardComment {
+        comments.extend(pending.replies(replica, &t.id).into_iter().enumerate().map(|(i, body)| CardComment {
             id: format!("sending_{}_{i}", t.id),
             author: Some(me.clone()),
             body: body.to_owned(),
