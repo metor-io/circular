@@ -60,6 +60,12 @@ pub struct Settings {
     pub changes_tree_collapsed: bool,
     /// The properties column is folded away on Changes, apart from Overview's (plan 17 §5.2).
     pub changes_properties_collapsed: bool,
+    /// Threads and activity from bots and AI reviewers show in full rather than folded to
+    /// one line (plan 17 decision 13, D176).
+    pub ai_expanded: bool,
+    /// The merge method last used in each repository, which the merge button offers first
+    /// (plan 17 gap-fill 7).
+    pub merge_methods: BTreeMap<RepoId, circular_types::pull::MergeMethod>,
 }
 
 impl Default for Settings {
@@ -85,6 +91,8 @@ impl Default for Settings {
             diff_moves: true,
             changes_tree_collapsed: false,
             changes_properties_collapsed: true,
+            ai_expanded: false,
+            merge_methods: BTreeMap::new(),
         }
     }
 }

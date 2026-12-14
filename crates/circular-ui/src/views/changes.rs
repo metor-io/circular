@@ -148,6 +148,10 @@ pub struct Rows {
     /// The composer, wherever it is: a new thread's row, a card's reply or an edit.
     composer: Option<Entity<Composer>>,
     host: WeakEntity<Changes>,
+    /// Threads by bots and AI reviewers show in full (D176).
+    ai_expanded: bool,
+    /// Outdated threads' original lines, numbered, read from the commit they were written on.
+    originals: HashMap<ThreadId, Vec<(u32, String)>>,
 }
 
 impl Rows {
@@ -190,7 +194,10 @@ impl Rows {
         };
         let theme = theme(cx);
         let resolved = card.thread.resolved;
-        let open = !resolved || self.open.contains(id);
+        // Resolved threads, and those a bot or an AI reviewer started or GitHub hides, fold to
+        // one line until clicked (D176).
+        let fold = rt::Fold::of(&card.comments, self.ai_expanded);
+        let open = (!resolved && fold.is_open()) || self.open.contains(id);
         let editing = self.composer.as_ref().map(|c| (c.clone(), c.read(cx).what.clone()));
         let toggle = {
             let id = id.clone();
@@ -219,16 +226,32 @@ impl Rows {
                 .child(pill("Outdated", theme.text_secondary, &theme));
             has_head = true;
         }
-        if resolved {
-            let by = self.person(card.thread.resolved_by.as_ref()).0;
-            let n = card.comments.len();
-            let words = format!("Resolved by {by} · {n} comment{}", if n == 1 { "" } else { "s" });
-            head = head.child(div().flex_1().child(words)).child(
+        let folds = resolved || !fold.is_open();
+        if folds {
+            let first = card.comments.first();
+            let words = if resolved {
+                let by = self.person(card.thread.resolved_by.as_ref()).0;
+                let n = card.comments.len();
+                format!("Resolved by {by} · {n} comment{}", if n == 1 { "" } else { "s" })
+            } else {
+                fold.line(&self.person(first.and_then(|c| c.author.as_ref())).0, &card.comments)
+            };
+            let tag = first.and_then(rt::CardComment::pill).filter(|_| !resolved);
+            // The whole line unfolds it, as Linear's folded rows do.
+            head = head.child(
                 div()
                     .id(("thread-fold", ix))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .cursor_pointer()
-                    .child(if open { Icon::ChevronUp } else { Icon::ChevronDown }.svg(11.0, theme.text_secondary))
-                    .on_click(toggle),
+                    .on_click(toggle)
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(words))
+                    .children(tag.map(|t| pill(t, theme.text_secondary, &theme)))
+                    .child(if open { Icon::ChevronUp } else { Icon::ChevronDown }.svg(11.0, theme.text_secondary)),
             );
             has_head = true;
         }
@@ -237,6 +260,12 @@ impl Rows {
         }
         if !open {
             return col.into_any_element();
+        }
+        // An outdated thread shows the lines it was written on, read from its commit (§5.7).
+        if card.thread.outdated
+            && let Some(lines) = self.originals.get(id)
+        {
+            col = col.child(original_lines(lines, &theme));
         }
         let host = self.host.clone();
         for (k, c) in card.comments.iter().enumerate() {
@@ -258,6 +287,7 @@ impl Rows {
                 .gap(px(6.0))
                 .child(Avatar::new(login.clone()).url(avatar).size(16.0))
                 .child(div().text_color(theme.text_primary).child(login))
+                .children(c.pill().map(|t| pill(t, theme.text_secondary, &theme)))
                 .when(c.pending, |r| r.child(pill("Pending", theme.state_color(StateTone::Queued), &theme)))
                 .when(c.sending, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Sending…")))
                 .children(when.map(|w| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(w)))
@@ -433,6 +463,31 @@ fn pill(text: &'static str, color: Hsla, theme: &metor_gpui::Theme) -> gpui::Div
         .child(text)
 }
 
+/// An outdated thread's original lines, numbered, in the diff's code font: what the comment
+/// was written on.
+fn original_lines(lines: &[(u32, String)], theme: &metor_gpui::Theme) -> gpui::Div {
+    let width = lines.iter().map(|(n, _)| n.to_string().len()).max().unwrap_or(1);
+    div()
+        .flex()
+        .flex_col()
+        .p(px(6.0))
+        .rounded(px(metor_gpui::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border_primary)
+        .bg(theme.bg_primary)
+        .text_size(px(SMALL))
+        .children(lines.iter().map(|(n, text)| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(div().flex_none().text_color(theme.text_tertiary).child(format!("{n:>width$}")))
+                .child(div().text_color(theme.text_secondary).child(core::Tabs::new(text).text(text)))
+        }))
+}
+
 /// One file of the tree.
 #[derive(Clone, Default)]
 struct TreeFile {
@@ -537,6 +592,8 @@ pub struct Changes {
     diffs: HashMap<String, Rc<Computed>>,
     /// The cards as last built, to notice a change.
     cards: Vec<(ThreadId, Card)>,
+    /// Outdated threads whose original lines have been asked for.
+    originals_asked: HashSet<ThreadId>,
     /// The viewed marks as last shown, to notice a change.
     viewed_seen: Option<std::collections::BTreeMap<String, ViewedState>>,
     /// Whether files viewed when the range showed have been folded, once the viewer is known.
@@ -607,6 +664,8 @@ impl Changes {
             me: me.clone(),
             composer: None,
             host: cx.weak_entity(),
+            ai_expanded: Settings::get(cx).ai_expanded,
+            originals: HashMap::new(),
         };
         let settings = Settings::get(cx).clone();
         let diff = cx.new(|cx| {
@@ -625,6 +684,13 @@ impl Changes {
             cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| this.on_diff(event, cx)),
             cx.subscribe(&tree, |this, _, event: &PathTreeEvent, cx| this.on_tree(event, cx)),
             cx.subscribe(&find, |this, _, event: &FindEvent, cx| this.on_find(event, cx)),
+            // Overview's "Show AI comments expanded" reaches the cards here too.
+            cx.observe_global::<Settings>(|this, cx| {
+                let on = Settings::get(cx).ai_expanded;
+                if this.diff.read(cx).delegate().ai_expanded != on {
+                    this.set_ai_expanded(on, cx);
+                }
+            }),
         ];
         let mut view = Self {
             workspace,
@@ -647,6 +713,7 @@ impl Changes {
             spans: HashMap::new(),
             diffs: HashMap::new(),
             cards: Vec::new(),
+            originals_asked: HashSet::new(),
             viewed_seen: None,
             folded_viewed: false,
             composer: None,
@@ -1315,7 +1382,48 @@ impl Changes {
         });
         let files = self.tree_files(cx);
         self.tree.update(cx, |t, cx| t.delegate_mut(cx).files = files);
+        self.read_originals(cx);
         true
+    }
+
+    /// Reads the lines outdated threads were written on, from their commits, once each.
+    fn read_originals(&mut self, cx: &mut Context<Self>) {
+        let want: Vec<(ThreadId, String, String, ThreadSubject)> = self
+            .cards
+            .iter()
+            .filter(|(id, c)| c.thread.outdated && !self.originals_asked.contains(id))
+            .filter_map(|(id, c)| Some((id.clone(), c.thread.original_commit.clone()?, c.path.clone(), c.thread.original.clone())))
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        self.originals_asked.extend(want.iter().map(|w| w.0.clone()));
+        let (client, ws, repo) = {
+            let w = self.workspace.read(cx);
+            (w.client.clone(), w.id.clone(), self.repo.clone())
+        };
+        cx.spawn(async move |this, cx| {
+            for (id, commit, path, subject) in want {
+                let Ok(at) = client.blob_at(&ws, &repo, &commit, &path).await else {
+                    continue;
+                };
+                let mut text = None;
+                if at.binary || client.blobs_each(&ws, &repo, std::slice::from_ref(&at.oid), |b| text = b.text).await.is_err() {
+                    continue;
+                }
+                let lines = rt::original_lines(&subject, text.as_deref().unwrap_or_default());
+                if lines.is_empty() {
+                    continue;
+                }
+                let _ = this.update(cx, |v, cx| {
+                    v.diff.update(cx, |d, _| d.delegate_mut().originals.insert(id, lines));
+                    if let Some(f) = v.slots.iter().position(|s| s.file.path == path) {
+                        v.apply(f..f + 1, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Follows the caller's viewed marks: the headers' boxes, the tree's and the progress.
@@ -1894,6 +2002,7 @@ impl Changes {
         let choices = vec![
             Choice::new("wrap", "Wrap lines").checked(s.diff_wrap),
             Choice::new("moves", "Show moved code").checked(s.diff_moves),
+            Choice::new("ai", "Show AI comments expanded").checked(s.ai_expanded),
         ];
         let spec = menu::Spec { kind: Kind::Several, placeholder: "", at: Some(at) };
         self.menu = Some(menu::open(
@@ -1913,6 +2022,7 @@ impl Changes {
                         let n = this.slots.len();
                         this.apply(0..n, cx);
                     }
+                    "ai" => this.set_ai_expanded(on, cx),
                     _ => {}
                 }
             },
@@ -1921,6 +2031,14 @@ impl Changes {
             cx,
         ));
         cx.notify();
+    }
+
+    /// "Show AI comments expanded" (D176): remembered, and every card measured again.
+    pub fn set_ai_expanded(&mut self, on: bool, cx: &mut Context<Self>) {
+        Settings::update(cx, |s| s.ai_expanded = on);
+        self.diff.update(cx, |d, _| d.delegate_mut().ai_expanded = on);
+        let n = self.slots.len();
+        self.apply(0..n, cx);
     }
 
     /// A file header's menu.
@@ -2426,10 +2544,35 @@ impl Changes {
 
     /// Opens a reply in `thread`'s card.
     fn open_reply(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
-        let draft = self.cards.iter().any(|(id, c)| *id == thread && c.draft);
-        if !draft {
-            self.open_composer(ComposerFor::Reply { thread }, None, String::new(), None, cx);
+        let Some(card) = self.cards.iter().find(|(id, _)| *id == thread).map(|(_, c)| c.clone()) else {
+            return;
+        };
+        if card.draft {
+            return;
         }
+        // Suggest in a reply fences the thread's lines, as in a new thread.
+        let lines = self.head_lines(&card.thread);
+        self.open_composer_with(ComposerFor::Reply { thread }, None, String::new(), None, lines, cx);
+    }
+
+    /// The head's text of the lines `thread` is on, when the diff shows the head and the
+    /// thread is on its side: what a suggestion in it replaces.
+    fn head_lines(&self, thread: &ReviewThread) -> Vec<String> {
+        let ThreadSubject::Line { side: Side::Right, line, start } = &thread.subject else {
+            return Vec::new();
+        };
+        if thread.outdated || !self.mapping().right_is_head {
+            return Vec::new();
+        }
+        let Some(state) = self.slots.iter().find(|s| s.file.path == thread.path).and_then(|s| s.state.as_ref()) else {
+            return Vec::new();
+        };
+        let text = Text::new(&state.computed.new);
+        let first = start.filter(|s| s.side == Side::Right).map_or(*line, |s| s.line);
+        (first..=*line)
+            .filter_map(|n| (n as usize).checked_sub(1).filter(|&i| i < text.len()))
+            .map(|i| text.line(i).to_owned())
+            .collect()
     }
 
     /// A click on "Reply…".

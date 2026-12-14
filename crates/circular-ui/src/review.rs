@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, NaiveDate, Utc};
 use circular_client::Replica;
 use circular_types::pull::{
-    Mergeable, MergeState, PullHead, PullState, ReviewDecision, ReviewState, Reviewer, RevisionKind,
+    Mergeable, MergeState, PullHead, PullState, ReviewDecision, ReviewState, Reviewer, ReviewerKind, RevisionKind,
 };
 use circular_types::query::{Query, Resolved};
 use circular_types::{CommentId, IssueId, Object, PullId, PullReviewId, Slug, UserId};
@@ -710,6 +710,30 @@ pub fn reviewers(pull: &PullHead) -> Vec<(Reviewer, ReviewerState)> {
         }
     }
     out
+}
+
+/// [`reviewers`] split for the properties column (plan 17 §4.1): people and teams, then bots
+/// and AI reviewers, which sit under their own subheading. Each carries its kind (D158).
+pub fn reviewer_groups(replica: &Replica, pull: &PullHead) -> (Vec<(Reviewer, ReviewerState, ReviewerKind)>, Vec<(Reviewer, ReviewerState, ReviewerKind)>) {
+    reviewers(pull)
+        .into_iter()
+        .map(|(who, state)| {
+            let kind = match &who {
+                Reviewer::User(u) => replica.reviewer_kind(u),
+                Reviewer::Team { .. } => ReviewerKind::Human,
+            };
+            (who, state, kind)
+        })
+        .partition(|(_, _, kind)| kind.is_human())
+}
+
+/// How many review comments `user` left on `pull` in what the replica holds of it.
+pub fn comments_by(replica: &Replica, pull: &PullId, user: &UserId) -> usize {
+    replica
+        .review_comments
+        .values()
+        .filter(|c| c.spec.pull == *pull && c.spec.author.as_ref() == Some(user))
+        .count()
 }
 
 /// One line of the merge-status card.

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use circular_client::{Pending, Replica};
 use circular_types::diff::{Commentable, Side};
-use circular_types::pull::{LineRef, PullViewer, ReviewThread, ThreadSubject, ViewedState};
+use circular_types::pull::{LineRef, PullViewer, ReviewThread, ReviewerKind, ThreadSubject, ViewedState};
 use circular_types::{PullId, ThreadId, UserId};
 use metor_gpui::diff::{DiffLine, LineKind};
 
@@ -218,6 +218,117 @@ pub struct CardComment {
     pub sending: bool,
     /// Edited on GitHub since it was written.
     pub edited: bool,
+    /// Whether a person, a bot or an AI reviewer wrote it (D158).
+    pub kind: ReviewerKind,
+    /// GitHub's reason when the comment is hidden (minimized), such as `outdated`.
+    pub minimized: Option<String>,
+}
+
+impl CardComment {
+    /// The pill beside the author: "AI" or "bot" for a classified reviewer (plan 17 §6.1).
+    pub fn pill(&self) -> Option<&'static str> {
+        kind_pill(self.kind)
+    }
+}
+
+/// The pill a reviewer of `kind` carries beside their name.
+pub fn kind_pill(kind: ReviewerKind) -> Option<&'static str> {
+    match kind {
+        ReviewerKind::Human => None,
+        ReviewerKind::Bot => Some("bot"),
+        ReviewerKind::Ai => Some("AI"),
+    }
+}
+
+/// How a thread card, or an entry of Overview's activity, draws (D176).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fold {
+    /// In full.
+    Open,
+    /// Folded to one line: a bot or an AI reviewer started it and no person has replied.
+    Machine(ReviewerKind),
+    /// Folded with GitHub's reason: its first comment is hidden (minimized) on GitHub.
+    Minimized(String),
+}
+
+impl Fold {
+    /// How `comments`, a thread's in order, draw. A hidden first comment folds the thread
+    /// whoever replied. One a bot or an AI reviewer started folds until a person replies,
+    /// unless `expanded` ("Show AI comments expanded") is on.
+    pub fn of(comments: &[CardComment], expanded: bool) -> Self {
+        let Some(first) = comments.first() else {
+            return Self::Open;
+        };
+        let human_replied = comments[1..].iter().any(|c| c.kind.is_human());
+        match Self::of_one(first.kind, first.minimized.as_deref(), expanded) {
+            Self::Machine(_) if human_replied => Self::Open,
+            fold => fold,
+        }
+    }
+
+    /// How one comment or review by a reviewer of `kind` draws, hidden on GitHub for
+    /// `minimized` when it is: Overview's activity folds as threads do.
+    pub fn of_one(kind: ReviewerKind, minimized: Option<&str>, expanded: bool) -> Self {
+        if let Some(why) = minimized {
+            return Self::Minimized(why.to_owned());
+        }
+        if kind.is_human() || expanded {
+            return Self::Open;
+        }
+        Self::Machine(kind)
+    }
+
+    pub fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+
+    /// The folded line (plan 17 decision 13): "coderabbitai · 2 comments · Nitpick: …", or
+    /// "Hidden as outdated · alice · 1 comment"; `login` is the first comment's author.
+    pub fn line(&self, login: &str, comments: &[CardComment]) -> String {
+        let n = comments.len();
+        let count = format!("{n} comment{}", if n == 1 { "" } else { "s" });
+        match self {
+            Self::Open => format!("{login} · {count}"),
+            Self::Minimized(why) => format!("Hidden as {} · {login} · {count}", why.replace('_', " ").to_lowercase()),
+            Self::Machine(_) => {
+                let words = comments.first().map(|c| first_words(&c.body)).unwrap_or_default();
+                if words.is_empty() { format!("{login} · {count}") } else { format!("{login} · {count} · {words}") }
+            }
+        }
+    }
+}
+
+/// Lines of context an outdated card shows above a one-line thread's line.
+pub const ORIGINAL_CONTEXT: u32 = 3;
+
+/// What an outdated thread's card shows of `text`, the file at the commit it was written on
+/// (plan 17 §5.7): the lines `subject` names, with a little context above a single line, each
+/// with its 1-based number. Nothing for a file comment or lines the text doesn't hold.
+pub fn original_lines(subject: &ThreadSubject, text: &str) -> Vec<(u32, String)> {
+    let ThreadSubject::Line { line, start, .. } = subject else {
+        return Vec::new();
+    };
+    let first = match start {
+        Some(s) if s.line < *line => s.line,
+        _ => line.saturating_sub(ORIGINAL_CONTEXT).max(1),
+    };
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| (i as u32 + 1, l))
+        .filter(|(n, _)| (first..=*line).contains(n))
+        .map(|(n, l)| (n, l.to_owned()))
+        .collect()
+}
+
+/// The first line of `body` with text, cut to 60 characters, with Markdown's heading, quote
+/// and emphasis marks dropped.
+pub fn first_words(body: &str) -> String {
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let first = first.trim_start_matches(['#', '>', '-', '*', ' ']).replace("**", "").replace('`', "");
+    match first.char_indices().nth(60) {
+        Some((at, _)) => format!("{}…", &first[..at]),
+        None => first,
+    }
 }
 
 /// A thread's card, as the diff draws it (plan 17 §6.1).
@@ -267,6 +378,8 @@ pub fn cards(
                 pending: false,
                 sending: false,
                 edited: c.spec.github_updated_at > c.spec.github_created_at + chrono::Duration::seconds(1),
+                kind: c.spec.author.as_ref().map_or(ReviewerKind::Human, |a| replica.reviewer_kind(a)),
+                minimized: c.spec.minimized.clone(),
             })
             .collect();
         let replies = drafts.into_iter().flat_map(|p| p.replies.iter()).filter(|r| r.thread == t.id);
@@ -278,6 +391,8 @@ pub fn cards(
             pending: true,
             sending: r.id.starts_with("pending_"),
             edited: false,
+            kind: ReviewerKind::Human,
+            minimized: None,
         }));
         comments.extend(pending.replies(&t.id).into_iter().enumerate().map(|(i, body)| CardComment {
             id: format!("sending_{}_{i}", t.id),
@@ -287,6 +402,8 @@ pub fn cards(
             pending: false,
             sending: true,
             edited: false,
+            kind: ReviewerKind::Human,
+            minimized: None,
         }));
         if comments.is_empty() {
             continue;
@@ -316,6 +433,8 @@ pub fn cards(
             pending: true,
             sending: d.id.starts_with("pending_"),
             edited: false,
+            kind: ReviewerKind::Human,
+            minimized: None,
         };
         out.push((ThreadId::from(format!("{DRAFT_PREFIX}{}", d.id)), Card { path: d.path.clone(), thread, draft: true, comments: vec![comment] }));
     }
@@ -521,6 +640,66 @@ mod tests {
         assert_eq!(Send::of(&thread, "Looks off", true), Send::Now);
         let edit = ComposerFor::Edit { card: ThreadId::from("t".to_owned()), comment: "c".into() };
         assert_eq!(Send::of(&edit, "", false), Send::Edit);
+    }
+
+    fn comment(kind: ReviewerKind, body: &str) -> CardComment {
+        CardComment {
+            id: body.to_owned(),
+            author: None,
+            body: body.to_owned(),
+            at: None,
+            pending: false,
+            sending: false,
+            edited: false,
+            kind,
+            minimized: None,
+        }
+    }
+
+    #[test]
+    fn ai_and_bot_threads_fold_until_a_person_replies() {
+        let ai = comment(ReviewerKind::Ai, "**Nitpick:** rename `x`\n\nMore detail.");
+        let bot = comment(ReviewerKind::Bot, "Coverage dropped");
+        let human = comment(ReviewerKind::Human, "Done");
+        assert_eq!(Fold::of(std::slice::from_ref(&ai), false), Fold::Machine(ReviewerKind::Ai));
+        assert_eq!(Fold::of(&[bot.clone(), bot.clone()], false), Fold::Machine(ReviewerKind::Bot));
+        // A person's reply unfolds it; so does the display toggle.
+        assert_eq!(Fold::of(&[ai.clone(), human.clone()], false), Fold::Open);
+        assert_eq!(Fold::of(std::slice::from_ref(&ai), true), Fold::Open);
+        // A person's thread with a bot's reply stays open.
+        assert_eq!(Fold::of(&[human, bot.clone()], false), Fold::Open);
+        assert_eq!(Fold::of(&[], false), Fold::Open);
+        let comments = [ai.clone(), bot];
+        let line = Fold::of(&comments, false).line("coderabbitai", &comments);
+        assert_eq!(line, "coderabbitai · 2 comments · Nitpick: rename x");
+    }
+
+    #[test]
+    fn outdated_cards_show_their_original_lines() {
+        let text = "a\nb\nc\nd\ne\nf\n";
+        let one = ThreadSubject::Line { side: Side::Right, line: 5, start: None };
+        let lines: Vec<u32> = original_lines(&one, text).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(lines, [2, 3, 4, 5]);
+        let range = ThreadSubject::Line { side: Side::Right, line: 3, start: Some(LineRef { side: Side::Right, line: 2 }) };
+        assert_eq!(original_lines(&range, text), [(2, "b".to_owned()), (3, "c".to_owned())]);
+        let top = ThreadSubject::Line { side: Side::Left, line: 1, start: None };
+        assert_eq!(original_lines(&top, text), [(1, "a".to_owned())]);
+        assert!(original_lines(&ThreadSubject::File, text).is_empty());
+        let past = ThreadSubject::Line { side: Side::Right, line: 40, start: None };
+        assert!(original_lines(&past, text).is_empty());
+    }
+
+    #[test]
+    fn minimized_threads_fold_with_their_reason() {
+        let mut hidden = comment(ReviewerKind::Human, "spam");
+        hidden.minimized = Some("off_topic".into());
+        let reply = comment(ReviewerKind::Human, "agreed");
+        let comments = [hidden, reply];
+        let fold = Fold::of(&comments, true);
+        assert_eq!(fold, Fold::Minimized("off_topic".into()));
+        assert_eq!(fold.line("bo", &comments), "Hidden as off topic · bo · 2 comments");
+        assert_eq!(kind_pill(ReviewerKind::Ai), Some("AI"));
+        assert_eq!(kind_pill(ReviewerKind::Human), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! review has its pill and submit card. Opening the view opens the pull request on the watch and reads its
 //! detail; closing it lets both go.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use circular_client::{PullEdit, Replica};
@@ -16,7 +16,7 @@ use circular_types::write::{BodyEdit, SetEdit};
 use circular_types::{LabelId, MilestoneId, TeamId};
 use circular_types::api::PullChecks;
 use circular_types::live::CheckState;
-use circular_types::pull::{CheckSummary, PullHead, PullState, ReviewState, Reviewer};
+use circular_types::pull::{CheckSummary, PullHead, PullState, ReviewState, Reviewer, ReviewerKind};
 use circular_types::{IssueId, IssueState, Object, PullId, Slug, UserId};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Hsla, IntoElement,
@@ -30,6 +30,7 @@ use metor_gpui::{
 use crate::app::{History, navigate, navigate_with};
 use crate::keys::{self, Action};
 use crate::platform;
+use crate::review::thread::{self as rt, Fold};
 use crate::review::{self, Activity, ReviewerState};
 use crate::route::{PullView, Route};
 use crate::settings::Settings;
@@ -106,6 +107,8 @@ pub struct PullPage {
     sending: Vec<String>,
     /// The review threads' list is unfolded.
     threads_open: bool,
+    /// Folded activity (D176) the reader opened, by review or comment id.
+    unfolded: HashSet<String>,
     /// Changes, once shown: kept while the page is, so its blobs and diffs stay read.
     changes: Option<Entity<Changes>>,
     changes_properties: Ease,
@@ -163,6 +166,7 @@ impl PullPage {
             blur: None,
             sending: Vec::new(),
             threads_open: false,
+            unfolded: HashSet::new(),
             changes: None,
             changes_properties: Ease::default(),
             properties: Ease::default(),
@@ -712,6 +716,7 @@ impl PullPage {
             for (ix, t) in threads.iter().enumerate() {
                 let first = t.spec.comments.first().and_then(|c| replica.review_comments.get(c));
                 let (who, url) = person(replica, first.and_then(|c| c.spec.author.as_ref()));
+                let kind = first.and_then(|c| c.spec.author.as_ref()).map_or(ReviewerKind::Human, |a| replica.reviewer_kind(a));
                 let line = match &t.spec.subject {
                     circular_types::pull::ThreadSubject::Line { line, .. } => format!("{}:{line}", t.spec.path),
                     circular_types::pull::ThreadSubject::File => t.spec.path.clone(),
@@ -758,6 +763,7 @@ impl PullPage {
                                 .gap(px(6.0))
                                 .child(Avatar::new(who.clone()).url(url).size(16.0))
                                 .child(div().flex_none().text_color(theme.text_primary).child(who))
+                                .children(rt::kind_pill(kind).map(|t| tag(t, &theme)))
                                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme.text_secondary).child(words)),
                         )
                         .into_any_element(),
@@ -788,6 +794,7 @@ impl PullPage {
                 .child(div().flex_1().min_w_0().text_color(theme.text_secondary).child(what))
                 .child(div().flex_none().text_color(theme.text_tertiary).child(when))
         };
+        let expanded = Settings::get(cx).ai_expanded;
         for entry in entries {
             let when = AccountPage::when(entry.at(), cx);
             let replica = &self.workspace.read(cx).replica;
@@ -830,12 +837,23 @@ impl PullPage {
                         n => format!(" · {n} comments on files"),
                     };
                     let tone = ReviewerState::from(r.spec.state).tone();
-                    let header = line(l, u, format!("{verb}{files}"), when).child(state_badge(tone, 14.0, &theme));
-                    if r.spec.body.trim().is_empty() {
-                        header.into_any_element()
+                    let kind = r.spec.author.as_ref().map_or(ReviewerKind::Human, |a| replica.reviewer_kind(a));
+                    let fold = Fold::of_one(kind, None, expanded);
+                    let key = id.to_string();
+                    if !fold.is_open() && !self.unfolded.contains(&key) {
+                        let words = rt::first_words(&r.spec.body);
+                        let what = if words.is_empty() { format!("{verb}{files}") } else { format!("{verb}{files} · {words}") };
+                        self.folded_entry(key, (l, u), what, kind, false, cx)
                     } else {
-                        let text = reader(&mut self.readers, &self.links, id.as_str(), &r.spec.body, cx);
-                        card(&theme).child(header).child(text).into_any_element()
+                        let header = line(l, u, format!("{verb}{files}"), when)
+                            .children(rt::kind_pill(kind).map(|t| tag(t, &theme)))
+                            .child(state_badge(tone, 14.0, &theme));
+                        if r.spec.body.trim().is_empty() {
+                            header.into_any_element()
+                        } else {
+                            let text = reader(&mut self.readers, &self.links, id.as_str(), &r.spec.body, cx);
+                            card(&theme).child(header).child(text).into_any_element()
+                        }
                     }
                 }
                 Activity::Comment { id, .. } => {
@@ -843,8 +861,29 @@ impl PullPage {
                         continue;
                     };
                     let (l, u) = person(replica, c.spec.author.as_ref());
-                    let text = reader(&mut self.readers, &self.links, id.as_str(), &c.spec.body, cx);
-                    card(&theme).child(line(l, u, "commented".into(), when)).child(text).into_any_element()
+                    let kind = c.spec.author.as_ref().map_or(ReviewerKind::Human, |a| replica.reviewer_kind(a));
+                    let fold = Fold::of_one(kind, c.spec.minimized.as_deref(), expanded);
+                    let key = id.to_string();
+                    if !fold.is_open() && !self.unfolded.contains(&key) {
+                        let what = match &fold {
+                            Fold::Minimized(why) => format!("commented · hidden as {}", why.replace('_', " ").to_lowercase()),
+                            _ => format!("commented · {}", rt::first_words(&c.spec.body)),
+                        };
+                        self.folded_entry(key, (l, u), what, kind, true, cx)
+                    } else {
+                        let text = reader(&mut self.readers, &self.links, id.as_str(), &c.spec.body, cx);
+                        let header = line(l, u, "commented".into(), when).children(rt::kind_pill(kind).map(|t| tag(t, &theme)));
+                        let unfold = (!fold.is_open()).then(|| {
+                            let key = key.clone();
+                            icon_action(SharedString::from(format!("fold-{key}")), Icon::ChevronUp, "Fold", cx).on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.unfolded.remove(&key);
+                                    cx.notify();
+                                },
+                            ))
+                        });
+                        card(&theme).child(header.children(unfold)).child(text).into_any_element()
+                    }
                 }
             };
             col = col.child(el);
@@ -863,6 +902,33 @@ impl PullPage {
             );
         }
         col.into_any_element()
+    }
+
+    /// A review or comment by a bot or an AI reviewer, or one GitHub hides, folded to one line
+    /// (D176) that unfolds on a click.
+    fn folded_entry(&self, key: String, (login, url): (String, String), what: String, kind: ReviewerKind, comment: bool, cx: &Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        div()
+            .id(SharedString::from(format!("folded-{key}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(if comment { 10.0 } else { 0.0 }))
+            .text_size(px(TEXT))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.selection_bg))
+            .rounded(px(CONTROL_RADIUS))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.unfolded.insert(key.clone());
+                cx.notify();
+            }))
+            .child(Avatar::new(login.clone()).url(url).size(16.0))
+            .child(div().flex_none().text_color(theme.text_secondary).child(login))
+            .children(rt::kind_pill(kind).map(|t| tag(t, &theme)))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme.text_tertiary).child(what))
+            .child(Icon::ChevronDown.svg(11.0, theme.text_tertiary))
+            .into_any_element()
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -911,16 +977,32 @@ impl PullPage {
         let mut col = div().flex().flex_col().gap(px(2.0)).text_size(px(TEXT));
 
         col = col.child(h_reviewers);
-        let reviewers = review::reviewers(head);
-        if reviewers.is_empty() {
+        // People first; bots and AI reviewers under their own subheading, muted (§4.1).
+        let (people, machines) = review::reviewer_groups(replica, head);
+        if people.is_empty() && machines.is_empty() {
             col = col.child(muted_row("No reviewers", &theme));
         }
-        for (ix, (who, state)) in reviewers.into_iter().enumerate() {
-            let (name, url) = match &who {
-                Reviewer::User(u) => person(replica, Some(u)),
-                Reviewer::Team { slug, .. } => (format!("@{slug}"), String::new()),
-            };
-            col = col.child(
+        let ai_heading = (!machines.is_empty()).then(|| {
+            div().mt(px(6.0)).px(px(8.0)).text_size(px(SMALL)).text_color(theme.text_tertiary).child("AI")
+        });
+        let humans = people.len();
+        let rows: Vec<AnyElement> = people
+            .into_iter()
+            .chain(machines)
+            .enumerate()
+            .map(|(ix, (who, state, kind))| {
+                let (name, url) = match &who {
+                    Reviewer::User(u) => person(replica, Some(u)),
+                    Reviewer::Team { slug, .. } => (format!("@{slug}"), String::new()),
+                };
+                let machine = !kind.is_human();
+                let words = match &who {
+                    Reviewer::User(u) if machine => match review::comments_by(replica, &self.pull, u) {
+                        0 => state.label().to_owned(),
+                        n => format!("{n} comment{}", if n == 1 { "" } else { "s" }),
+                    },
+                    _ => state.label().to_owned(),
+                };
                 div()
                     .id(("reviewer", ix))
                     .h(px(28.0))
@@ -930,11 +1012,24 @@ impl PullPage {
                     .items_center()
                     .gap(px(8.0))
                     .child(Avatar::new(name.clone()).url(url).size(16.0))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme.text_primary).child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(if machine { theme.text_secondary } else { theme.text_primary })
+                            .child(name),
+                    )
+                    .children((kind == ReviewerKind::Bot).then(|| tag("bot", &theme)))
                     .child(state_badge(state.tone(), 14.0, &theme))
-                    .child(div().flex_none().text_size(px(SMALL)).text_color(theme.text_tertiary).child(state.label())),
-            );
-        }
+                    .child(div().flex_none().text_size(px(SMALL)).text_color(theme.text_tertiary).child(words))
+                    .into_any_element()
+            })
+            .collect();
+        let mut rows = rows.into_iter();
+        col = col.children(rows.by_ref().take(humans)).children(ai_heading).children(rows);
 
         col = col.child(heading("Checks", &theme).mt(px(12.0)));
         col = col.child(
@@ -1634,6 +1729,7 @@ impl PullPage {
         }
         choices.push(Choice::new("branch", "Copy branch name"));
         choices.push(Choice::new("github", "Open on GitHub"));
+        choices.push(Choice::new("ai", "Show AI comments expanded").checked(Settings::get(cx).ai_expanded));
         let spec = menu::Spec { kind: Kind::One, placeholder: "", at };
         let branch = head.head.name.clone();
         self.menu = Some(menu::open(
@@ -1652,6 +1748,10 @@ impl PullPage {
                     "branch" => {
                         cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
                         Toasts::push(StateTone::Success, "Copied the branch name", cx);
+                        (None, "")
+                    }
+                    "ai" => {
+                        Settings::update(cx, |s| s.ai_expanded = !s.ai_expanded);
                         (None, "")
                     }
                     "github" => {
@@ -1976,4 +2076,17 @@ impl PullPage {
             }
         })))
     }
+}
+
+/// A small tag beside a name, such as "AI" or "bot" (plan 17 §6.1).
+fn tag(text: &'static str, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .rounded(px(metor_gpui::row::PILL_RADIUS))
+        .border_1()
+        .border_color(theme.border_primary)
+        .text_size(px(SMALL))
+        .text_color(theme.text_secondary)
+        .child(text)
 }

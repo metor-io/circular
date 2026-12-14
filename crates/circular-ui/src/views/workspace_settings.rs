@@ -26,6 +26,8 @@ const SLUG: usize = 1;
 const MEMBERS_TEAM: usize = 2;
 const ADMINS_TEAM: usize = 3;
 const INVITE: usize = 4;
+const CLOSED_DAYS: usize = 5;
+const AI_REVIEWERS: usize = 6;
 
 const SCALES: [(EstimateScale, &str); 4] = [
     (EstimateScale::Exponential, "Exponential"),
@@ -51,6 +53,9 @@ struct Draft {
     /// Documents (plan 14): whether they're on, and which repos hold them. Folders are pinned
     /// from the Docs section.
     docs: circular_types::DocsConfig,
+    /// Pull-request review (plan 16 §2.5): whether it is on and which repos it covers. The
+    /// closed days and AI reviewers are read from their fields on save.
+    reviews: circular_types::pull::ReviewConfig,
 }
 
 impl Draft {
@@ -61,8 +66,22 @@ impl Draft {
             statuses: w.statuses.clone(),
             default_done: w.default_done.clone(),
             docs: w.docs.clone().unwrap_or_default(),
+            reviews: w.reviews.clone().unwrap_or_default(),
         }
     }
+}
+
+/// The AI reviewer logins typed into their field: split on commas and spaces, without `@` or
+/// GitHub's `[bot]` suffix, each once.
+fn ai_logins(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for login in text.split([',', ' ', '\n']).map(|l| l.trim().trim_start_matches('@')) {
+        let login = login.strip_suffix("[bot]").unwrap_or(login);
+        if !login.is_empty() && !out.iter().any(|l| l.eq_ignore_ascii_case(login)) {
+            out.push(login.to_owned());
+        }
+    }
+    out
 }
 
 /// The workspace settings page.
@@ -87,7 +106,7 @@ pub struct WorkspaceSettingsPage {
 impl WorkspaceSettingsPage {
     pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, tab: SettingsTab, cx: &mut Context<Self>) -> Self {
         let form = Form::new(
-            &["Workspace name", "url-name", "members team slug", "admins team slug", "GitHub login"],
+            &["Workspace name", "url-name", "members team slug", "admins team slug", "GitHub login", "days", "coderabbitai, my-review-bot"],
             cx,
         );
         cx.observe(&workspace, |page, _, cx| {
@@ -165,6 +184,9 @@ impl WorkspaceSettingsPage {
         let team = |t: &Option<circular_types::TeamRef>| t.as_ref().map(|t| t.slug.clone()).unwrap_or_default();
         self.form.set(MEMBERS_TEAM, &team(&w.spec.access.members_team));
         self.form.set(ADMINS_TEAM, &team(&w.spec.access.admins_team));
+        let reviews = w.spec.reviews.clone().unwrap_or_default();
+        self.form.set(CLOSED_DAYS, &reviews.closed_days.to_string());
+        self.form.set(AI_REVIEWERS, &reviews.ai_reviewers.join(", "));
         self.draft = Some(Draft::of(&w.spec));
     }
 
@@ -238,12 +260,23 @@ impl WorkspaceSettingsPage {
                 }
             }
         };
+        let mut reviews = draft.reviews.clone();
+        match self.form.text(CLOSED_DAYS).trim().parse::<u32>() {
+            Ok(days) => reviews.closed_days = days,
+            Err(_) => {
+                self.error = Some("closed pull requests stay for a whole number of days".to_owned());
+                cx.notify();
+                return;
+            }
+        }
+        reviews.ai_reviewers = ai_logins(self.form.text(AI_REVIEWERS));
         let update = UpdateWorkspace {
             name: (name != current.spec.name && !name.is_empty()).then_some(name),
             slug: slug.clone(),
             estimate_scale: Some(draft.estimate_scale),
             auto_add_repos: Some(draft.auto_add.iter().cloned().collect()),
             docs: (current.spec.docs.clone().unwrap_or_default() != draft.docs).then(|| draft.docs.clone()),
+            reviews: (current.spec.reviews.clone().unwrap_or_default() != reviews).then_some(reviews),
             ..Default::default()
         };
         self.request(
@@ -463,6 +496,7 @@ impl WorkspaceSettingsPage {
             .collect();
         repos.sort_by(|a, b| a.1.cmp(&b.1));
         let doc_repos = repos.clone();
+        let review_repos = repos.clone();
         let chosen = SCALES.iter().position(|(s, _)| *s == draft.estimate_scale);
         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
         let this = cx.entity().downgrade();
@@ -519,6 +553,41 @@ impl WorkspaceSettingsPage {
             })
             .collect::<Vec<_>>()
         });
+        let this = cx.entity().downgrade();
+        let reviews_on = choice("reviews-on", &["Off", "On"], Some(usize::from(draft.reviews.enabled)), admin, cx, move |ix, _, cx| {
+            let _ = this.update(cx, |page, cx| {
+                if let Some(d) = &mut page.draft {
+                    d.reviews.enabled = ix == 1;
+                }
+                cx.notify();
+            });
+        });
+        let review_repos = draft.reviews.enabled.then(|| {
+            review_repos
+                .into_iter()
+                .map(|(id, name)| {
+                    let on = draft.reviews.repos.contains(&id);
+                    let this = cx.entity().downgrade();
+                    choice("review-repo", &[&name], on.then_some(0), admin, cx, move |_, _, cx| {
+                        let id = id.clone();
+                        let _ = this.update(cx, |page, cx| {
+                            if let Some(d) = &mut page.draft {
+                                match d.reviews.repos.iter().position(|r| *r == id) {
+                                    Some(at) => {
+                                        d.reviews.repos.remove(at);
+                                    }
+                                    None => d.reviews.repos.push(id),
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        });
+        let reviews_shown = draft.reviews.enabled;
+        let (closed, ai) = (self.input(CLOSED_DAYS, admin, window, cx), self.input(AI_REVIEWERS, admin, window, cx));
         let (name, slug) = (self.input(NAME, admin, window, cx), self.input(SLUG, admin, window, cx));
         div()
             .flex()
@@ -537,6 +606,16 @@ impl WorkspaceSettingsPage {
             .when_some(docs_repos, |col, repos| {
                 col.child(note("Pin folders from Docs, with a folder's menu. Turning documents on pins each repository's docs folder.", cx))
                     .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos))
+            })
+            .child(heading("Pull-request review", cx))
+            .child(note("Pull requests in these repositories sync into the Pull requests view, as do those that close the workspace's issues.", cx))
+            .child(row("Review", reviews_on, cx))
+            .when_some(review_repos, |col, repos| col.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos)))
+            .when(reviews_shown, |col| {
+                col.child(row("Closed for", div().flex().flex_row().items_center().gap(px(8.0)).child(closed).child("days"), cx))
+                    .child(note("Closed and merged pull requests stay this long after they end.", cx))
+                    .child(row("AI reviewers", ai, cx))
+                    .child(note("Logins whose reviews fold like AI reviewers', beside the known ones (Copilot, CodeRabbit, Gemini and others).", cx))
             })
             .when(admin, |col| {
                 col.child(
@@ -803,5 +882,16 @@ impl Render for WorkspaceSettingsPage {
             })
             .when(loading, |col| col.child(note("Loading…", cx)))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_logins;
+
+    #[test]
+    fn ai_reviewer_logins_split_and_lose_bot_suffixes() {
+        assert_eq!(ai_logins("coderabbitai, @my-bot[bot]\nmy-bot  other"), ["coderabbitai", "my-bot", "other"]);
+        assert!(ai_logins(" , ").is_empty());
     }
 }
