@@ -1353,6 +1353,49 @@ async fn db_ui_docs_page_opens_from_a_pasted_url(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn db_ui_docs_page_draws_code_tables_and_diagrams(pool: PgPool) {
+    use circular_types::DocsConfig;
+    use metor_gpui::Token;
+
+    // Plan 15: one page with each rich block. The test platform doesn't shape real text, so
+    // where cells and diagrams land is metor-gpui's to test; this checks the page parses them
+    // and paints them without failing.
+    const PAGE: &str = "# Rich\n\n```rust\nfn main() {}\n```\n\n| a | b |\n| - | -: |\n| 1 | 2 |\n\n```mermaid\nflowchart LR\nA[Start] --> B[Done]\n```\n";
+    Ui::run(pool, "/metor/docs/metor-io/ci/docs/rich.md", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/rich.md", PAGE);
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let w = ui.open();
+        ui.wait_doc(w, "docs/rich.md", |t| t == PAGE.trim_end() || t == PAGE);
+        ui.wait("the page to be drawn", |cx| {
+            w.read_with(cx, |root, cx| {
+                let docs = root.docs().unwrap().read(cx);
+                let reader = &docs.live_text().unwrap().reader;
+                reader.point_of(0).is_some()
+            })
+            .unwrap()
+        });
+        w.read_with(&ui.cx, |root, cx| {
+            let docs = root.docs().unwrap().read(cx);
+            let highlight = docs.live_text().unwrap().reader.highlight();
+            let languages: Vec<&str> = highlight.fences.iter().map(|f| f.language.as_str()).collect();
+            assert_eq!(languages, ["rust", "mermaid"]);
+            let fn_keyword = highlight.runs.iter().find(|r| r.style.token == Some(Token::Keyword));
+            assert_eq!(fn_keyword.map(|r| &PAGE[r.range.clone()]), Some("fn"), "Rust is highlighted");
+        })
+        .unwrap();
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
 async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
     use circular_types::live::{ReviewState, Target};
     use circular_types::{DocsConfig, RepoId};

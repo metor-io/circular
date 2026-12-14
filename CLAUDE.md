@@ -52,7 +52,8 @@ cargo nextest run -E 'test(/^live_/)'   # live GitHub suite; skips unless CIRCUL
 ```
 
 The dev shell sets `CIRCULAR_MODEL_DIR` to the pinned bge-small model (D93), which
-`db_api_search_bge` uses. Other tests use the hash embedder (D95).
+`db_api_search_bge` uses. Other tests use the hash embedder (D95). It also sets
+`CC_wasm32_unknown_unknown` to an unwrapped clang: the editor's syntax grammars are C (plan 15).
 
 Postgres tests use `#[sqlx::test(migrations = false)]` and call `db::migrate`. Their names start
 with `db_`, which `.config/nextest.toml` limits to 4 at a time; `db_api_` tests run one at a time.

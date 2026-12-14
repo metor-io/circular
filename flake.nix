@@ -41,12 +41,20 @@
           ./docs/errors.md
         ];
       };
-      commonArgs = {
-        inherit src;
-        strictDeps = true;
-        # reqwest loads the platform's CA roots, and the build sandbox has none.
-        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      # The C compiler for wasm32: syntax highlighting's tree-sitter grammars are C (plan 15).
+      # Unwrapped, since the cc-wrapper adds hardening flags clang rejects for wasm32.
+      wasmCc = {
+        CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+        AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";
       };
+      commonArgs =
+        wasmCc
+        // {
+          inherit src;
+          strictDeps = true;
+          # reqwest loads the platform's CA roots, and the build sandbox has none.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        };
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
       # pgvector ships with the dev Postgres so search (plan 06) needs no tooling change.
       postgres = pkgs.postgresql_17.withPackages (p: [p.pgvector]);
@@ -149,7 +157,7 @@
           });
       };
 
-      devShells.default = pkgs.mkShell {
+      devShells.default = pkgs.mkShell (wasmCc // {
         name = "circular";
         packages = [
           rustToolchain
@@ -165,6 +173,6 @@
         DATABASE_URL = "postgres://circular@127.0.0.1:54339/circular";
         # The real embedding model, for `db_api_search_bge` and local servers.
         CIRCULAR_MODEL_DIR = modelDir;
-      };
+      });
     });
 }

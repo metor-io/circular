@@ -148,6 +148,11 @@ impl DocsView {
         page.text.text(cx).or_else(|| page.read.as_ref()?.as_ref().ok().map(|r| r.text.clone()))
     }
 
+    /// The open file's live text, as its page draws it.
+    pub fn live_text(&self) -> Option<&LiveText> {
+        self.page.as_ref().map(|p| &p.text)
+    }
+
     /// Whether the open file is being edited.
     pub fn is_editing(&self) -> bool {
         self.page.as_ref().is_some_and(|p| p.editing)

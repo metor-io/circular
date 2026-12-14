@@ -230,6 +230,10 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D141 | Documents and issues | **Linked through the text only:** Markdown links and issue references. A document lists the issues it links to, and an issue lists the documents that mention it, from the search index (plan 14 decision 7). |
 | D142 | Documents' app permissions | **Added to the main GitHub App:** Contents and Pull requests read and write, and the `push` and `pull_request` events. Documents stay off for an installation until an org owner approves the upgrade (plan 14 decision 8). |
 | D143 | Document search | **Pinned documents' published text is indexed beside issues, by full text and by meaning.** Documents are embedded in sections split at headings, a document ranks by its best section, and hits open at that section. Drafts and open PRs aren't indexed (plan 14 decision 9, §7). |
+| D144 | Tables in the editor | **Aligned source.** Every `|` stays, dimmed, but each cell is placed at its column's x, a column as wide as its widest cell, in the body font. Tab moves between cells and Enter in the last row adds one. The bytes are never padded. Amends D122: markers keep their order, not their exact offset (plan 15 decision 1). |
+| D145 | Mermaid in the editor | **The diagram replaces its source while the caret is outside the block.** Clicking the diagram or arrowing into it opens the source, with the diagram under it. Amends D122 for Mermaid blocks only (plan 15 decision 2). |
+| D146 | Drawing diagrams | **merman's DrawList, replayed with gpui's paths, quads and shaped text,** in the theme's colors and fonts (plan 15 decision 3). |
+| D147 | Highlighting and diagram set | **arborium with a short language list and merman with five diagram kinds,** within about 3 MB of brotli'd wasm. Other languages and diagrams stay plain code (plan 15 decision 4). |
 
 ## Plan index and ordering (D51)
 
@@ -249,6 +253,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 12 | CLI | 04 |
 | 13 | [Live editing: Markdown live preview, CRDT documents, saving to GitHub](13-live-editing.md) | 05, 07 |
 | 14 | [Documents: Markdown files in repos, edited live](14-documents.md) | 02, 06, 07, 13 |
+| 15 | [Rich blocks: syntax highlighting, tables and Mermaid](15-rich-blocks.md) | 13, 14 |
 
 ## Open questions
 
