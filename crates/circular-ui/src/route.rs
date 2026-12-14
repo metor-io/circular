@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use circular_types::pull::Side;
 use circular_types::{ChartId, Slug};
 use url::form_urlencoded;
 
@@ -100,6 +101,117 @@ impl SettingsTab {
     }
 }
 
+/// The tabs of `/{slug}/pulls` (plan 17 §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PullsTab {
+    /// Every open pull request, with the query bar and quick filters.
+    #[default]
+    Open,
+    /// The sectioned inbox of fixed queries (D165).
+    ForMe,
+    /// Merged pull requests, by day.
+    Merged,
+}
+
+impl PullsTab {
+    pub const ALL: [Self; 3] = [Self::Open, Self::ForMe, Self::Merged];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::ForMe => "for-me",
+            Self::Merged => "merged",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::ForMe => "For me",
+            Self::Merged => "Merged",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
+
+/// One end of a range of a pull request's revisions: the merge base or `v{n}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rev {
+    Base,
+    /// A revision's ordinal, from 1.
+    V(u32),
+}
+
+impl Rev {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "base" => Some(Self::Base),
+            n => n.parse().ok().filter(|n| *n > 0).map(Self::V),
+        }
+    }
+}
+
+impl fmt::Display for Rev {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base => f.write_str("base"),
+            Self::V(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// A line on one side of a diff, written `R12` or `L40` in a URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineAt {
+    pub side: Side,
+    pub line: u32,
+}
+
+impl LineAt {
+    fn parse(s: &str) -> Option<Self> {
+        let side = match s.get(..1)? {
+            "L" => Side::Left,
+            "R" => Side::Right,
+            _ => return None,
+        };
+        let line = s[1..].parse().ok().filter(|n| *n > 0)?;
+        Some(Self { side, line })
+    }
+}
+
+impl fmt::Display for LineAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let side = match self.side {
+            Side::Left => 'L',
+            Side::Right => 'R',
+        };
+        write!(f, "{side}{}", self.line)
+    }
+}
+
+/// Where Changes opens (plan 17 §2.1): the revision range, and a file and line in it. Unset
+/// parts take the view's defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChangesAt {
+    pub from: Option<Rev>,
+    pub to: Option<Rev>,
+    pub file: Option<String>,
+    pub line: Option<LineAt>,
+}
+
+/// Which view of a pull request's page shows (D166).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PullView {
+    /// The title, body, merge status and activity.
+    #[default]
+    Overview,
+    /// The diff.
+    Changes(ChangesAt),
+}
+
 /// An issue's place in GitHub: `owner/repo#number`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IssuePath {
@@ -163,6 +275,20 @@ pub enum Route {
         ws: Slug,
         issue: IssuePath,
     },
+    /// The Pull requests view (plan 17 §3, D164).
+    Pulls {
+        ws: Slug,
+        tab: PullsTab,
+        /// The query field's text.
+        q: String,
+    },
+    /// A pull request's page (plan 17 §4). GitHub numbers issues and pull requests from one
+    /// sequence per repo, so an [`IssuePath`] names it.
+    Pull {
+        ws: Slug,
+        pull: IssuePath,
+        view: PullView,
+    },
     WorkspaceSettings {
         ws: Slug,
         tab: SettingsTab,
@@ -181,6 +307,7 @@ pub enum Route {
 pub enum Section {
     MyIssues,
     Issues,
+    Pulls,
     Board,
     Timeline,
     Docs,
@@ -208,6 +335,8 @@ impl Route {
             | Self::Timeline { ws, .. }
             | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
+            | Self::Pulls { ws, .. }
+            | Self::Pull { ws, .. }
             | Self::Docs { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => Some(ws),
             _ => None,
@@ -224,6 +353,8 @@ impl Route {
             | Self::Timeline { ws, .. }
             | Self::Chart { ws, .. }
             | Self::Issue { ws, .. }
+            | Self::Pulls { ws, .. }
+            | Self::Pull { ws, .. }
             | Self::Docs { ws, .. }
             | Self::WorkspaceSettings { ws, .. } => *ws = slug,
             _ => {}
@@ -235,6 +366,7 @@ impl Route {
         match self {
             Self::Issues { .. } | Self::Issue { .. } => Section::Issues,
             Self::MyIssues { .. } => Section::MyIssues,
+            Self::Pulls { .. } | Self::Pull { .. } => Section::Pulls,
             Self::Board { .. } => Section::Board,
             Self::Timeline { .. } | Self::Chart { .. } => Section::Timeline,
             Self::WorkspaceSettings { .. } => Section::Settings,
@@ -257,6 +389,8 @@ impl Route {
             Self::Timeline { .. } => "Timeline".into(),
             Self::Chart { .. } => "Chart".into(),
             Self::Issue { issue, .. } => format!("{}#{}", issue.repo, issue.number),
+            Self::Pulls { .. } => "Pull requests".into(),
+            Self::Pull { pull, .. } => format!("{}#{}", pull.repo, pull.number),
             Self::WorkspaceSettings { tab, .. } => format!("{} settings", tab.label()),
             Self::Docs { at: None, .. } => "Docs".into(),
             Self::Docs { at: Some(at), .. } => match at.path.rsplit('/').next() {
@@ -325,6 +459,35 @@ impl Route {
                 },
                 _ => not_found(),
             },
+            ["pulls"] => Self::Pulls {
+                ws,
+                tab: param("tab").and_then(PullsTab::parse).unwrap_or_default(),
+                q: param("q").unwrap_or_default().to_string(),
+            },
+            ["pull", owner, repo, number, rest @ ..] => {
+                let view = match rest {
+                    [] => PullView::Overview,
+                    ["changes"] => PullView::Changes(ChangesAt {
+                        from: param("from").and_then(Rev::parse),
+                        to: param("to").and_then(Rev::parse),
+                        file: param("file").filter(|f| !f.is_empty()).map(str::to_owned),
+                        line: param("line").and_then(LineAt::parse),
+                    }),
+                    _ => return not_found(),
+                };
+                match number.parse() {
+                    Ok(number) if number > 0 => Self::Pull {
+                        ws,
+                        pull: IssuePath {
+                            owner: (*owner).to_string(),
+                            repo: (*repo).to_string(),
+                            number,
+                        },
+                        view,
+                    },
+                    _ => not_found(),
+                }
+            }
             ["docs"] => Self::Docs { ws, at: None },
             ["docs", owner, repo, rest @ ..] => Self::Docs {
                 ws,
@@ -400,6 +563,38 @@ impl fmt::Display for Route {
                 "/{ws}/issue/{}/{}/{}",
                 issue.owner, issue.repo, issue.number
             ),
+            Self::Pulls { ws, tab, q } => {
+                write!(f, "/{ws}/pulls")?;
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                if *tab != PullsTab::default() {
+                    query.append_pair("tab", tab.as_str());
+                }
+                if !q.is_empty() {
+                    query.append_pair("q", q);
+                }
+                write_query(f, &query.finish())
+            }
+            Self::Pull { ws, pull, view } => {
+                write!(f, "/{ws}/pull/{}/{}/{}", pull.owner, pull.repo, pull.number)?;
+                let PullView::Changes(at) = view else {
+                    return Ok(());
+                };
+                f.write_str("/changes")?;
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                if let Some(from) = at.from {
+                    query.append_pair("from", &from.to_string());
+                }
+                if let Some(to) = at.to {
+                    query.append_pair("to", &to.to_string());
+                }
+                if let Some(file) = &at.file {
+                    query.append_pair("file", file);
+                }
+                if let Some(line) = at.line {
+                    query.append_pair("line", &line.to_string());
+                }
+                write_query(f, &query.finish())
+            }
             Self::WorkspaceSettings { ws, tab } => match tab.segment() {
                 "" => write!(f, "/{ws}/settings"),
                 s => write!(f, "/{ws}/settings/{s}"),
@@ -416,6 +611,11 @@ impl fmt::Display for Route {
             Self::NotFound(path) => f.write_str(path),
         }
     }
+}
+
+/// `?query` after a path, when there is one.
+fn write_query(f: &mut fmt::Formatter<'_>, query: &str) -> fmt::Result {
+    if query.is_empty() { Ok(()) } else { write!(f, "?{query}") }
 }
 
 #[cfg(test)]
@@ -484,6 +684,26 @@ mod tests {
                 ws: ws.clone(),
                 tab: SettingsTab::Statuses,
             },
+            Route::Pulls { ws: ws.clone(), tab: PullsTab::Open, q: String::new() },
+            Route::Pulls { ws: ws.clone(), tab: PullsTab::ForMe, q: String::new() },
+            Route::Pulls { ws: ws.clone(), tab: PullsTab::Merged, q: "author:@me & more".into() },
+            Route::Pull { ws: ws.clone(), pull: pull(), view: PullView::Overview },
+            Route::Pull { ws: ws.clone(), pull: pull(), view: PullView::Changes(ChangesAt::default()) },
+            Route::Pull {
+                ws: ws.clone(),
+                pull: pull(),
+                view: PullView::Changes(ChangesAt {
+                    from: Some(Rev::V(3)),
+                    to: Some(Rev::V(5)),
+                    file: Some("src/a b&c.rs".into()),
+                    line: Some(LineAt { side: Side::Left, line: 40 }),
+                }),
+            },
+            Route::Pull {
+                ws: ws.clone(),
+                pull: pull(),
+                view: PullView::Changes(ChangesAt { from: Some(Rev::Base), ..ChangesAt::default() }),
+            },
             Route::Docs { ws: ws.clone(), at: None },
             Route::Docs {
                 ws: ws.clone(),
@@ -516,11 +736,36 @@ mod tests {
             "/metor/issue/metor-io/ci/x",
             "/metor/issue/ci/1",
             "/metor/settings/general",
+            "/metor/pull/metor-io/ci/0",
+            "/metor/pull/metor-io/ci/7/files",
             "/api/issues",
             "/Bad Slug/issues",
         ] {
             assert!(matches!(Route::from(missing), Route::NotFound(_)), "{missing}");
         }
+    }
+
+    fn pull() -> IssuePath {
+        IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 412 }
+    }
+
+    #[test]
+    fn parses_pull_paths() {
+        assert_eq!(Route::from("/metor/pulls?tab=nope").to_string(), "/metor/pulls");
+        assert_eq!(Route::from("/metor/pulls?tab=for-me").to_string(), "/metor/pulls?tab=for-me");
+        // Bad range ends and lines are dropped rather than failing the page.
+        assert_eq!(
+            Route::from("/metor/pull/o/r/7/changes?from=0&to=x&line=Q3").to_string(),
+            "/metor/pull/o/r/7/changes"
+        );
+        assert_eq!(
+            Route::from("/metor/pull/o/r/7/changes?line=R12").to_string(),
+            "/metor/pull/o/r/7/changes?line=R12"
+        );
+        assert_eq!(Route::from("/metor/pull/o/r/7").section(), Section::Pulls);
+        assert_eq!(Route::from("/metor/pull/o/r/7").title(), "r#7");
+        assert_eq!(Route::from("/metor/pulls").title(), "Pull requests");
+        assert_eq!(Route::from("/old/pull/o/r/7/changes").in_workspace(slug("new")).to_string(), "/new/pull/o/r/7/changes");
     }
 
     #[test]

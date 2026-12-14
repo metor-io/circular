@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use circular_client::{ChartEdit, Client, LiveDoc, Outbox, Pending, PendingId, Replica, WatchEvent};
-use circular_types::api::{CreateDocument, DeleteDocument, DocumentChanged, MoveDocument, WatchFrame};
+use circular_types::api::{ClientFrame, CreateDocument, DeleteDocument, DocumentChanged, MoveDocument, WatchFrame};
 use circular_types::history::FieldEvent;
 use circular_types::live::{Doc, Target};
 use circular_types::schedule::{Change, Outcome, Shift};
-use circular_types::{BulkPatch, Chart, ChartId, CreateChart, CreateIssue, DocsConfig, IssueId, IssuePatch, JobState, Object, RepoId, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
+use circular_types::pull::ReviewConfig;
+use circular_types::{BulkPatch, Chart, ChartId, CreateChart, CreateIssue, DocsConfig, IssueId, PullId, IssuePatch, JobState, Object, RepoId, ScheduleRequest, UserId, WorkspaceId, WriteJobId, WriteResult};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_gpui::{StateTone, Toasts};
 
@@ -47,6 +48,8 @@ pub struct WorkspaceState {
     pub status: Status,
     /// How many open views read each issue's description, so closing one keeps it for the rest.
     viewers: HashMap<IssueId, usize>,
+    /// How many open views show each pull request, so closing one keeps it open for the rest.
+    pull_viewers: HashMap<PullId, usize>,
     /// Sends frames on the current watch, once it is up.
     outbox: Option<Outbox>,
     /// Live documents joined (plan 13), by [`Target::key`], and how many views hold each.
@@ -74,6 +77,7 @@ impl WorkspaceState {
             pending: Pending::default(),
             status: Status::Loading,
             viewers: HashMap::new(),
+            pull_viewers: HashMap::new(),
             outbox: None,
             live: HashMap::new(),
             saves: Vec::new(),
@@ -550,6 +554,9 @@ impl WorkspaceState {
 impl WorkspaceState {
     /// A new watch is up: every live description joins on it.
     fn connected(&mut self, outbox: Outbox) {
+        for pull in self.pull_viewers.keys() {
+            outbox.send(ClientFrame::OpenPull { pull: pull.clone() });
+        }
         for (doc, _) in self.live.values() {
             outbox.send(doc.join());
         }
@@ -862,5 +869,88 @@ impl WorkspaceState {
             }
         })
         .detach();
+    }
+}
+
+/// Pull requests (plan 16, plan 17): the review settings, and pull requests open in a view.
+impl WorkspaceState {
+    /// The workspace's review settings, while review is on.
+    pub fn reviews(&self) -> Option<&ReviewConfig> {
+        self.replica.workspace.as_ref()?.spec.reviews.as_ref().filter(|r| r.enabled)
+    }
+
+    /// Opens `pull` for a view: the watch delivers its reviews, threads, revisions and
+    /// conversation from now on, and its detail is read at once. The task answers when the
+    /// detail is in the replica.
+    pub fn open_pull(&mut self, pull: &PullId, cx: &mut Context<Self>) -> Task<Result<(), circular_client::Error>> {
+        let n = self.pull_viewers.entry(pull.clone()).or_default();
+        *n += 1;
+        if *n == 1
+            && let Some(outbox) = &self.outbox
+        {
+            outbox.send(ClientFrame::OpenPull { pull: pull.clone() });
+        }
+        let (client, ws, pull) = (self.client.clone(), self.id.clone(), pull.clone());
+        cx.spawn(async move |this, cx| {
+            let detail = client.pull_detail(&ws, &pull).await;
+            if let Err(e) = &detail {
+                cx.update(|cx| Session::expire(e, cx));
+            }
+            let detail = detail?;
+            let _ = this.update(cx, |w, cx| {
+                // A view that closed while the read was out has nothing to show it to.
+                if w.pull_viewers.contains_key(&pull) && w.replica.put_pull_detail(detail) {
+                    cx.notify();
+                }
+            });
+            Ok(())
+        })
+    }
+
+    /// Closes what [`open_pull`](Self::open_pull) opened, once no view shows `pull` any more.
+    pub fn close_pull(&mut self, pull: &PullId) {
+        let Some(n) = self.pull_viewers.get_mut(pull) else {
+            return;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        self.pull_viewers.remove(pull);
+        if let Some(outbox) = &self.outbox {
+            outbox.send(ClientFrame::ClosePull { pull: pull.clone() });
+        }
+        self.replica.forget_pull(pull);
+    }
+
+    /// Whether a view has `pull` open.
+    pub fn is_pull_open(&self, pull: &PullId) -> bool {
+        self.pull_viewers.contains_key(pull)
+    }
+
+    /// Posts a conversation comment on `pull` (D163). It joins the replica once GitHub has
+    /// it; the caller shows it as sending until then.
+    pub fn comment_on_pull(
+        &mut self,
+        pull: &PullId,
+        body: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), Option<circular_client::Error>>> {
+        let (client, ws, pull) = (self.client.clone(), self.id.clone(), pull.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.add_pull_comment(&ws, &pull, &body).await;
+            if let Err(e) = &result
+                && cx.update(|cx| Session::expire(e, cx))
+            {
+                return Err(None);
+            }
+            let comment = result.map_err(Some)?;
+            let _ = this.update(cx, |w, cx| {
+                if w.replica.put_comments([comment]) {
+                    cx.notify();
+                }
+            });
+            Ok(())
+        })
     }
 }

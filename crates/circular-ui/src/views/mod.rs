@@ -13,6 +13,8 @@ pub mod list;
 pub mod live_text;
 pub mod menu;
 pub mod palette;
+pub mod pull;
+pub mod pulls;
 pub mod query;
 pub mod select;
 pub mod setup;
@@ -25,7 +27,7 @@ use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Windo
 use metor_gpui::{DialogButton, StateTone, theme};
 
 use crate::app::{History, navigate, navigate_with};
-use crate::route::{IssuesView, MyTab, Route, SettingsTab};
+use crate::route::{IssuesView, MyTab, PullsTab, Route, SettingsTab};
 use crate::layout::{ListStyle, Scope};
 use crate::session::Session;
 use crate::settings::Settings;
@@ -150,6 +152,45 @@ pub fn page(
                 format!("{}/{}#{} isn't in this workspace.", path.owner, path.repo, path.number),
                 cx,
             )
+        }
+        Route::Pulls { ws, tab, q } => {
+            let labels: Vec<&str> = PullsTab::ALL.iter().map(|t| t.label()).collect();
+            let chosen = PullsTab::ALL.iter().position(|t| t == tab);
+            let tabs = common::selector("pulls-tab", &labels, chosen, {
+                let (ws, q) = (ws.clone(), q.clone());
+                move |ix, _, cx| {
+                    navigate_with(Route::Pulls { ws: ws.clone(), tab: PullsTab::ALL[ix], q: q.clone() }, History::Replace, cx);
+                }
+            }, cx);
+            let heading = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(tabs)
+                .when(*tab != PullsTab::ForMe, |row| row.child(pulls::chips(ws, *tab, q, cx)));
+            with_header("Pull requests", Some(heading.into_any_element()), Vec::new(), body(), cx)
+        }
+        Route::Pull { pull: path, .. } => {
+            let Some(w) = workspace.map(|w| w.read(cx)) else {
+                return message("Loading…", cx);
+            };
+            if let Some(view) = list.take() {
+                return view;
+            }
+            if w.status == Status::Loading {
+                return message("Loading…", cx);
+            }
+            let url = format!("https://github.com/{}/{}/pull/{}", path.owner, path.repo, path.number);
+            centered(cx)
+                .child(format!(
+                    "{}/{}#{} isn't in this workspace's review repos.",
+                    path.owner, path.repo, path.number
+                ))
+                .child(DialogButton::new("pull-on-github", "Open on GitHub", None).on_click(move |_, _, _| {
+                    crate::platform::open_tab(&url);
+                }))
+                .into_any_element()
         }
         Route::WorkspaceSettings { ws, tab } => {
             let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();

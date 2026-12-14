@@ -121,6 +121,7 @@ pub fn card(w: &WorkspaceState, id: &IssueId, display: &Display, state: CardStat
             )
         })
         .children(parent.map(|p| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme.text_tertiary).child(p)))
+        .when(display.shows(Prop::Pull), |r| r.children(crate::views::pull::pull_chip(replica, id, cx)))
         .child(div().flex_1())
         .when(display.shows(Prop::Assignees), |r| {
             r.children(assignees.first().map(|u| Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone()).size(KEY_ROW)))

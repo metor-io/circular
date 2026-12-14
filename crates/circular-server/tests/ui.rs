@@ -1543,3 +1543,108 @@ async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
     })
     .await;
 }
+
+/// The Pull requests view's rows: `# label count` for a section, `#n` for a pull request.
+fn pull_rows(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<String> {
+    use circular_ui::review::PullRow;
+    w.read_with(cx, |root, cx| {
+            let Some(list) = root.pulls() else {
+                return Vec::new();
+            };
+            let ws = root.workspace().unwrap().read(cx);
+            list.read(cx)
+                .rows()
+                .iter()
+                .map(|r| match r {
+                    PullRow::Header { label, count, .. } => format!("# {label} {count}"),
+                    PullRow::Item { pull } => ws
+                        .replica
+                        .pulls
+                        .get(pull)
+                        .map_or_else(|| "?".to_owned(), |p| format!("#{}", p.spec.number)),
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
+    use circular_github::fake::FakeReviewer;
+    use circular_types::pull::ReviewConfig;
+    use circular_ui::route::{PullView, PullsTab};
+
+    Ui::run(pool, "/metor/pulls?tab=for-me", alice, |ui| {
+        let (repo, alice_id) = (ui.env.repo.clone(), ui.env.alice_id.clone());
+        let bob = ui.env.gh.add_user("bob");
+        // Bob asks Alice to review; Alice has a draft of her own and an open one waiting.
+        let asked = ui.env.gh.add_pr(&repo, 20, "Review me", "main", "f");
+        ui.env.gh.with_pr(&asked, |p| {
+            p.author = Some(bob.clone());
+            p.body = "Please look at **this**.".to_owned();
+        });
+        ui.env.gh.request_pr_review(&asked, FakeReviewer::User(alice_id.clone()), Some(&bob));
+        let draft = ui.env.gh.add_pr(&repo, 21, "Half done", "main", "g");
+        ui.env.gh.with_pr(&draft, |p| {
+            p.author = Some(alice_id.clone());
+            p.draft = true;
+        });
+        let mine = ui.env.gh.add_pr(&repo, 22, "Waiting on review", "main", "h");
+        ui.env.gh.with_pr(&mine, |p| p.author = Some(alice_id.clone()));
+        let u = UpdateWorkspace {
+            reviews: Some(ReviewConfig { enabled: true, ..ReviewConfig::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+
+        let w = ui.open();
+        ui.live(w);
+        let want = ["# Review requested 1", "#20", "# Yours, waiting 1", "#22", "# Your drafts 1", "#21"];
+        ui.wait("the For me sections", |cx| pull_rows(w, cx) == want);
+
+        // The Open tab lists all three, under their repository.
+        ui.cx.update(|cx| {
+            navigate(Route::Pulls { ws: "metor".parse().unwrap(), tab: PullsTab::Open, q: String::new() }, cx)
+        });
+        ui.wait("the Open tab", |cx| {
+            w.read_with(cx, |root, cx| root.pulls().is_some_and(|p| p.read(cx).tab() == PullsTab::Open)).unwrap()
+        });
+        let rows = pull_rows(w, &ui.cx);
+        assert_eq!(rows, ["# ci 3", "#22", "#21", "#20"]);
+
+        // Opening one shows its Overview, with the body from the detail.
+        let path = circular_ui::route::IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 20 };
+        ui.cx.update(|cx| {
+            navigate(Route::Pull { ws: "metor".parse().unwrap(), pull: path.clone(), view: PullView::Overview }, cx)
+        });
+        ui.wait("the pull request's detail", |cx| {
+            w.read_with(cx, |root, cx| {
+                let Some(page) = root.pull() else {
+                    return false;
+                };
+                let ws = root.workspace().unwrap().read(cx);
+                page.read(cx).loaded()
+                    && ws.replica.pull_bodies.get(page.read(cx).pull()).is_some_and(|(_, b)| b.contains("**this**"))
+            })
+            .unwrap()
+        });
+        assert_eq!(ui.route(w), Route::Pull { ws: "metor".parse().unwrap(), pull: path.clone(), view: PullView::Overview });
+
+        // Its number as an issue's route goes to the pull request instead.
+        let issue = Route::Issue { ws: "metor".parse().unwrap(), issue: path.clone() };
+        ui.cx.update(|cx| navigate(issue, cx));
+        ui.wait("the redirect to the pull request", |cx| {
+            w.read_with(cx, |root, _| matches!(root.route(), Route::Pull { .. })).unwrap()
+        });
+
+        // Leaving closes it: the detail goes.
+        ui.cx.update(|cx| navigate(Route::issues("metor".parse().unwrap()), cx));
+        ui.wait("the detail to go", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).replica.pull_bodies.is_empty()).unwrap()
+        });
+    })
+    .await;
+}

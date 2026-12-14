@@ -34,6 +34,9 @@ use crate::views::docs::DocsView;
 use crate::views::board::BoardView;
 use crate::views::timeline::TimelineView;
 use crate::views::list::{IssueList, find_issue, scope_of};
+use crate::views::pull::{PullEvent, PullMode, PullPage};
+use crate::views::pulls::PullList;
+use crate::review;
 use crate::workspace::WorkspaceState;
 
 /// The peek popup's widest (D101).
@@ -77,6 +80,18 @@ pub fn open_document(id: circular_types::DocumentId, section: Option<usize>, cx:
     cx.defer(move |cx| {
         if let Some(root) = root.upgrade() {
             root.update(cx, |root, cx| root.open_document(id, section, cx));
+        }
+    });
+}
+
+/// Peeks at pull request `pull` over the page (plan 17 §4.6), or closes the peek if it shows it.
+pub fn peek_pull(pull: circular_types::PullId, cx: &mut App) {
+    let Some(root) = cx.try_global::<RootHandle>().map(|r| r.0.clone()) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Some(root) = root.upgrade() {
+            root.update(cx, |root, cx| root.open_pull_peek(pull, cx));
         }
     });
 }
@@ -136,6 +151,12 @@ pub struct Root {
     peek: Option<Entity<IssueView>>,
     /// The issue page, while the route is one.
     issue: Option<Entity<IssueView>>,
+    /// The Pull requests view, while the route shows it.
+    pulls: Option<Entity<PullList>>,
+    /// The pull request's page, while the route is one.
+    pull: Option<Entity<PullPage>>,
+    /// The pull request over the page, while peeked.
+    pull_peek: Option<Entity<PullPage>>,
     /// The create modal, while open.
     create: Option<Entity<CreateModal>>,
     /// The account, workspace settings or setup page, while the route is one.
@@ -148,6 +169,7 @@ pub struct Root {
     sheet: bool,
     /// The peek, the create modal and the shortcut sheet, fading out once they close.
     leaving_peek: Leaving<Entity<IssueView>>,
+    leaving_pull_peek: Leaving<Entity<PullPage>>,
     leaving_create: Leaving<Entity<CreateModal>>,
     leaving_sheet: Leaving<()>,
     /// The sidebar sliding between its full width and the rail.
@@ -188,12 +210,16 @@ impl Root {
             new_chart: None,
             peek: None,
             issue: None,
+            pulls: None,
+            pull: None,
+            pull_peek: None,
             create: None,
             form_page: None,
             palette: None,
             chord: None,
             sheet: false,
             leaving_peek: Leaving::default(),
+            leaving_pull_peek: Leaving::default(),
             leaving_create: Leaving::default(),
             leaving_sheet: Leaving::default(),
             sidebar_open: Ease::default(),
@@ -256,6 +282,108 @@ impl Root {
         self.issue.as_ref()
     }
 
+    /// The Pull requests view, while the route shows it.
+    pub fn pulls(&self) -> Option<&Entity<PullList>> {
+        self.pulls.as_ref()
+    }
+
+    /// The pull request's page, while the route is one.
+    pub fn pull(&self) -> Option<&Entity<PullPage>> {
+        self.pull.as_ref()
+    }
+
+    /// The peeked pull request, while one is open.
+    pub fn pull_peek(&self) -> Option<&Entity<PullPage>> {
+        self.pull_peek.as_ref()
+    }
+
+    /// Keeps the Pull requests view in step with the route, as the issue list is.
+    fn sync_pulls(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Pulls { ws, tab, q }) = (self.workspace.clone(), &self.route) else {
+            self.pulls = None;
+            return;
+        };
+        if let Some(pulls) = &self.pulls
+            && pulls.read(cx).slug() == ws
+        {
+            let (tab, q) = (*tab, q.clone());
+            pulls.update(cx, |p, cx| p.set_route(tab, &q, cx));
+            return;
+        }
+        let (slug, tab, q, home) = (ws.clone(), *tab, q.clone(), self.focus.clone());
+        self.pulls = Some(cx.new(|cx| PullList::new(workspace, slug, tab, &q, home, cx)));
+    }
+
+    /// Keeps the pull request's page in step with the route and the replica, which may not
+    /// hold the pull request yet when the route arrives.
+    fn sync_pull(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Route::Pull { ws, pull: path, view }) = (self.workspace.clone(), &self.route) else {
+            self.pull = None;
+            return;
+        };
+        let Some(id) = review::find_pull(&workspace.read(cx).replica, path) else {
+            // Kept while the replica holds it no more, so it reads on with a banner.
+            if self.pull.as_ref().is_some_and(|p| review::pull_path(&workspace.read(cx).replica, p.read(cx).pull()).is_some()) {
+                self.pull = None;
+            }
+            return;
+        };
+        if let Some(page) = &self.pull
+            && page.read(cx).pull() == &id
+        {
+            let view = view.clone();
+            page.update(cx, |p, cx| p.set_view(view, cx));
+            return;
+        }
+        let (slug, view, home) = (ws.clone(), view.clone(), self.focus.clone());
+        self.pull = Some(cx.new(|cx| PullPage::new(workspace, slug, id, view, PullMode::Page, home, cx)));
+        cx.notify();
+    }
+
+    /// Sends a route to the wrong kind on to the right one: an issue's number that the replica
+    /// holds as a pull request, or the other way round (plan 17 §2.1).
+    fn redirect_kind(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let Some(route) = review::redirect(&self.route, &workspace.read(cx).replica) else {
+            return false;
+        };
+        self.open(route, History::Replace, cx);
+        true
+    }
+
+    /// Peeks at `pull`, or closes the peek if it already shows it. One peek shows at a time.
+    fn open_pull_peek(&mut self, pull: circular_types::PullId, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(slug)) = (self.workspace.clone(), self.route.workspace().cloned()) else {
+            return;
+        };
+        self.peek = None;
+        if self.pull_peek.as_ref().is_some_and(|p| p.read(cx).pull() == &pull) {
+            self.pull_peek = None;
+            cx.notify();
+            return;
+        }
+        let home = self.focus.clone();
+        let view = cx.new(|cx| PullPage::new(workspace, slug, pull, Default::default(), PullMode::Peek, home, cx));
+        cx.subscribe(&view, |root, view, event: &PullEvent, cx| {
+            if *event == PullEvent::Expand {
+                let route = root.workspace.as_ref().and_then(|w| {
+                    let slug = root.route.workspace()?;
+                    review::pull_route(slug, &w.read(cx).replica, view.read(cx).pull(), Default::default())
+                });
+                if let Some(route) = route {
+                    navigate(route, cx);
+                }
+            }
+            root.pull_peek = None;
+            cx.notify();
+        })
+        .detach();
+        self.pull_peek = Some(view);
+        cx.notify();
+    }
+
     /// Finishes a sign-in the server sent the browser back from.
     fn hand_off(&mut self, handoff: Handoff, cx: &mut Context<Self>) {
         let code = match handoff {
@@ -293,6 +421,9 @@ impl Root {
             self.timeline = None;
             self.me_task = None;
             self.switcher = None;
+            self.pulls = None;
+            self.pull = None;
+            self.pull_peek = None;
         } else if session.me.is_none() && self.me_task.is_none() {
             self.load_me(cx);
         }
@@ -331,6 +462,7 @@ impl Root {
     /// Shows the page at `location` without touching the history, as after back or forward.
     fn show(&mut self, location: &str, cx: &mut Context<Self>) {
         self.route = Route::from(location);
+        self.pull_peek = None;
         self.resolve(cx);
         cx.notify();
     }
@@ -345,6 +477,7 @@ impl Root {
         }
         self.route = route;
         self.switcher = None;
+        self.pull_peek = None;
         self.resolve(cx);
         cx.notify();
     }
@@ -405,6 +538,9 @@ impl Root {
             self.board = None;
             self.timeline = None;
             self.docs = None;
+            self.pulls = None;
+            self.pull = None;
+            self.pull_peek = None;
             self.peek = None;
             self.issue = None;
             return;
@@ -415,6 +551,9 @@ impl Root {
             self.sync_timeline(cx);
             self.sync_docs(cx);
             self.sync_issue(cx);
+            self.sync_pulls(cx);
+            self.sync_pull(cx);
+            self.redirect_kind(cx);
             return;
         }
         let (Some(client), user) = (session.client().cloned(), me.user.clone()) else {
@@ -422,7 +561,10 @@ impl Root {
         };
         let workspace = cx.new(|cx| WorkspaceState::new(client, id.clone(), user, cx));
         cx.observe(&workspace, |root, _, cx| {
-            root.sync_issue(cx);
+            if !root.redirect_kind(cx) {
+                root.sync_issue(cx);
+                root.sync_pull(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -431,6 +573,9 @@ impl Root {
         self.board = None;
         self.timeline = None;
         self.docs = None;
+        self.pulls = None;
+        self.pull = None;
+        self.pull_peek = None;
         self.peek = None;
         self.issue = None;
         self.sync_list(cx);
@@ -438,6 +583,8 @@ impl Root {
         self.sync_timeline(cx);
         self.sync_docs(cx);
         self.sync_issue(cx);
+        self.sync_pulls(cx);
+        self.sync_pull(cx);
         Settings::update(cx, |s| s.last_workspace = Some(id));
     }
 
@@ -533,6 +680,7 @@ impl Root {
             cx.notify();
             return;
         }
+        self.pull_peek = None;
         let home = self.focus.clone();
         let view = cx.new(|cx| IssueView::new(workspace, slug, issue, Mode::Peek, home, cx));
         cx.subscribe(&view, |root, view, event: &IssueEvent, cx| {
@@ -794,10 +942,35 @@ impl Root {
             }
             return;
         }
+        if let Some(view) = self.pull_peek.clone()
+            && view.update(cx, |v, cx| v.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(view) = self.peek.clone().or_else(|| self.issue.clone())
             && view.update(cx, |v, cx| v.key(event, window, cx))
         {
             cx.stop_propagation();
+            return;
+        }
+        if let Some(view) = self.pull.clone()
+            && view.update(cx, |v, cx| v.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(pulls) = self.pulls.clone()
+            && pulls.update(cx, |p, cx| p.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            // J and K page the peek through the list, as the issue list's do.
+            let focused = pulls.read(cx).focused().cloned();
+            if let (Some(peek), Some(focused)) = (&self.pull_peek, focused)
+                && peek.read(cx).pull() != &focused
+            {
+                self.open_pull_peek(focused, cx);
+            }
             return;
         }
         if let Some(docs) = self.docs().cloned()
@@ -916,6 +1089,7 @@ impl Root {
                 cx.notify();
             }
             Command::Go(route) => navigate(route, cx),
+            Command::OpenUrl(url) => crate::platform::open_tab(&url),
             Command::Document(id, section) => self.open_document(id, section, cx),
             Command::NewDocument => {
                 if self.docs().is_none() {
@@ -977,6 +1151,15 @@ impl Root {
                 },
             ),
             go("d", "Docs", Route::Docs { ws: slug.clone(), at: None }),
+            go(
+                "p",
+                "Pull requests",
+                Route::Pulls {
+                    ws: slug.clone(),
+                    tab: crate::route::PullsTab::Open,
+                    q: String::new(),
+                },
+            ),
             go(
                 "m",
                 "My issues",
@@ -1055,6 +1238,8 @@ impl Root {
         }
         let body = match &self.route {
             Route::Issue { .. } => self.issue.clone().map(IntoElement::into_any_element),
+            Route::Pulls { .. } => self.pulls.clone().map(IntoElement::into_any_element),
+            Route::Pull { .. } => self.pull.clone().map(IntoElement::into_any_element),
             Route::Board { .. } => self.board.clone().map(IntoElement::into_any_element),
             Route::Timeline { .. } | Route::Chart { .. } => self.timeline.clone().map(IntoElement::into_any_element),
             Route::Docs { .. } => self.docs.clone().map(IntoElement::into_any_element),
@@ -1077,12 +1262,15 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         self.leaving_peek.track(self.peek.as_ref(), cx);
+        self.leaving_pull_peek.track(self.pull_peek.as_ref(), cx);
         self.leaving_create.track(self.create.as_ref(), cx);
         self.leaving_sheet.track(self.sheet.then_some(&()), cx);
         // Each fills the window, so a wrapper that fills it too can fade it without moving it.
         let layer = || div().absolute().inset_0();
         let peek = self.peek.clone().map(|p| fade_in(("peek", p.entity_id()), layer().child(peek_popup(p, cx)), cx));
         let peek_out = self.leaving_peek.leaving(window).map(|(p, fade)| fade_out(fade, layer().child(peek_popup(p, cx))));
+        let pull_peek = self.pull_peek.clone().map(|p| fade_in(("pull-peek", p.entity_id()), layer().child(peek_popup(p, cx)), cx));
+        let pull_peek_out = self.leaving_pull_peek.leaving(window).map(|(p, fade)| fade_out(fade, layer().child(peek_popup(p, cx))));
         let create = self.create.clone().map(|m| fade_in(("create", m.entity_id()), layer().child(m), cx));
         let create_out = self.leaving_create.leaving(window).map(|(m, fade)| fade_out(fade, layer().child(m)));
         let sheet = self.sheet.then(|| fade_in("sheet", layer().child(views::shortcuts(cx)), cx));
@@ -1217,6 +1405,8 @@ impl Render for Root {
         )
         .children(peek_out)
         .children(peek)
+        .children(pull_peek_out)
+        .children(pull_peek)
         .children(create_out)
         .children(create)
         .children(self.palette.clone())
@@ -1230,7 +1420,7 @@ impl Render for Root {
 
 /// The peek as a popup (D101): centered over a scrim, which closes it on a click, in metor-ci's
 /// dialog surface.
-fn peek_popup(peek: Entity<IssueView>, cx: &mut Context<Root>) -> impl IntoElement + use<> {
+fn peek_popup<V: Render>(peek: Entity<V>, cx: &mut Context<Root>) -> impl IntoElement + use<V> {
     let theme = theme(cx);
     div()
         .id("peek-scrim")
@@ -1245,6 +1435,7 @@ fn peek_popup(peek: Entity<IssueView>, cx: &mut Context<Root>) -> impl IntoEleme
             MouseButton::Left,
             cx.listener(|root, _, _, cx| {
                 root.peek = None;
+                root.pull_peek = None;
                 cx.notify();
             }),
         )

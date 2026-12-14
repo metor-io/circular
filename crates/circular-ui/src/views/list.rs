@@ -695,6 +695,7 @@ impl IssueList {
                     .when(display.shows(Prop::Progress) && !issue.sub_issues.is_empty(), |r| {
                         r.child(progress_pill(done_subs, issue.sub_issues.len(), cx))
                     })
+                    .when(display.shows(Prop::Pull), |r| r.children(crate::views::pull::pull_chip(replica, id, cx)))
                     .when_some(self.bar.read(cx).snippets.get(id).cloned(), |r, s| {
                         r.child(
                             div()

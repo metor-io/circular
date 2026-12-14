@@ -102,10 +102,12 @@ pub enum Prop {
     Target,
     Estimate,
     Assignees,
+    /// The chip for the open pull requests that close the issue (D173).
+    Pull,
 }
 
 impl Prop {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Priority,
         Self::Key,
         Self::Status,
@@ -115,6 +117,7 @@ impl Prop {
         Self::Target,
         Self::Estimate,
         Self::Assignees,
+        Self::Pull,
     ];
 
     pub fn label(self) -> &'static str {
@@ -128,6 +131,7 @@ impl Prop {
             Self::Target => "Target date",
             Self::Estimate => "Estimate",
             Self::Assignees => "Assignees",
+            Self::Pull => "Pull requests",
         }
     }
 }

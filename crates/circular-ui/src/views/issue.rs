@@ -127,7 +127,11 @@ impl IssueView {
                 let _ = view.update(cx, |v, cx| v.open_spelling(misspelling, at, window, cx));
             })
         };
-        let text = LiveText::new(workspace.clone(), target, "Add description…", cx).with_spelling(spelling);
+        // Links to issues and pull requests the replica holds open in Circular (plan 17 §2.3).
+        let links = crate::views::pull::link_handler(&workspace, &slug);
+        let text = LiveText::new(workspace.clone(), target, "Add description…", cx)
+            .with_spelling(spelling)
+            .with_links(links);
         let mut view = Self {
             workspace,
             slug,
@@ -858,6 +862,20 @@ impl IssueView {
             .into_any_element()
     }
 
+    /// The pull requests that close this issue (plan 17 §4.2), open first, shown while review is
+    /// on and there are any.
+    fn render_pulls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = theme(cx);
+        let w = self.workspace.read(cx);
+        w.reviews()?;
+        let pulls = crate::review::closing(&w.replica, &self.issue);
+        if pulls.is_empty() {
+            return None;
+        }
+        let rows = pulls.iter().enumerate().map(|(ix, p)| crate::views::pull::pull_row(&w.replica, p, ix, cx));
+        Some(div().flex().flex_col().child(Self::section("Pull requests", &theme)).children(rows).into_any_element())
+    }
+
     fn render_relations(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let (blocked_by, blocking, predecessors) = {
@@ -1117,6 +1135,7 @@ impl Render for IssueView {
         let description = self.render_description(prose.as_deref(), cx);
         let sub_issues = self.render_sub_issues(cx);
         let relations = self.render_relations(cx);
+        let pulls = self.render_pulls(cx);
         let mentions = self.render_mentions(cx);
         let activity = self.render_activity(cx);
         let collapsed = Settings::get(cx).properties_collapsed;
@@ -1143,6 +1162,7 @@ impl Render for IssueView {
             .child(description)
             .child(sub_issues)
             .child(relations)
+            .children(pulls)
             .child(mentions)
             .child(div().mt(px(12.0)).border_t_1().border_color(theme.border_primary))
             .child(activity);

@@ -8,6 +8,7 @@ use metor_gpui::{MotionPreference, ThemeRegistry, UiSettings};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::Display;
+use crate::review::PullDisplay;
 use crate::platform::{self, Store};
 
 const KEY: &str = "circular.settings";
@@ -47,6 +48,8 @@ pub struct Settings {
     pub spell_check: bool,
     /// Words spell checking accepts besides the dictionary's.
     pub dictionary: BTreeSet<String>,
+    /// The Pull requests view's display options (plan 17 §3.1).
+    pub pull_display: PullDisplay,
 }
 
 impl Default for Settings {
@@ -66,6 +69,7 @@ impl Default for Settings {
             docs_tree_collapsed: false,
             spell_check: true,
             dictionary: BTreeSet::new(),
+            pull_display: PullDisplay::default(),
         }
     }
 }

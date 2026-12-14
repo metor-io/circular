@@ -12,7 +12,8 @@ use circular_types::{DocumentId, IssueId, Slug};
 use gpui::{AnyElement, App, Entity, Window};
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
 
-use crate::route::{IssuesView, MyTab, Route, SettingsTab};
+use crate::review::{self, GithubLink};
+use crate::route::{IssuesView, MyTab, PullView, PullsTab, Route, SettingsTab};
 use crate::session::Session;
 use crate::views::fields::Field;
 use crate::views::list::issue_path;
@@ -39,6 +40,8 @@ pub enum Command {
     /// Renames or moves the open document.
     MoveDocument,
     DeleteDocument,
+    /// Opens a URL in a new tab: a pasted link to something the replica doesn't hold.
+    OpenUrl(String),
 }
 
 /// Runs a picked command. The palette has closed by the time it runs.
@@ -100,6 +103,10 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
             tab: MyTab::Assigned,
         };
         add("Navigate", item(Command::Go(mine), "Go to my issues".into()));
+        if c.workspace.is_some_and(|w| w.read(cx).reviews().is_some()) {
+            let pulls = Route::Pulls { ws: slug.clone(), tab: PullsTab::Open, q: String::new() };
+            add("Navigate", item(Command::Go(pulls), "Go to pull requests".into()));
+        }
         if docs_on {
             add("Navigate", item(Command::Go(Route::Docs { ws: slug.clone(), at: None }), "Go to docs".into()));
         }
@@ -146,7 +153,7 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
         .flat_map(|(name, rows)| {
             let header = Section {
                 header: HeaderRow::new(name),
-                jump: workspace.clone().map(|w| (w, run.clone())),
+                jump: workspace.clone().zip(c.slug.cloned()).map(|(w, s)| (w, s, run.clone())),
             };
             std::iter::once(Box::new(header) as Box<dyn InspectorRow>)
                 .chain(rows.into_iter().map(|r| Box::new(r) as Box<dyn InspectorRow>))
@@ -172,7 +179,7 @@ fn command(label: String, cmd: Command, run: &Run) -> CommandRow {
 /// the jump to an issue the query names.
 struct Section {
     header: HeaderRow,
-    jump: Option<(Entity<WorkspaceState>, Run)>,
+    jump: Option<(Entity<WorkspaceState>, Slug, Run)>,
 }
 
 impl InspectorRow for Section {
@@ -197,9 +204,21 @@ impl InspectorRow for Section {
     }
 
     fn query_rows(&self, query: &str, _cursor: usize, cx: &mut App) -> Option<Vec<Box<dyn InspectorRow>>> {
-        let (workspace, run) = self.jump.as_ref()?;
-        let (id, title) = jump(query, &workspace.read(cx).replica)?;
-        let row = command(format!("{} {title}", query.trim()), Command::Issue(id), run);
+        let (workspace, slug, run) = self.jump.as_ref()?;
+        let replica = &workspace.read(cx).replica;
+        let row = if let Some(link) = GithubLink::parse(query) {
+            // A pasted link opens in Circular when the replica holds it (plan 17 §2.3).
+            let key = format!("{}/{}#{}", link.path.owner, link.path.repo, link.path.number);
+            match link.route(slug, replica) {
+                Some(route) => command(format!("Open {key}"), Command::Go(route), run),
+                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url()), run),
+            }
+        } else if let Some((id, title)) = jump(query, replica) {
+            command(format!("{} {title}", query.trim()), Command::Issue(id), run)
+        } else {
+            let (route, title) = jump_pull(query, slug, replica)?;
+            command(format!("{} {title}", query.trim()), Command::Go(route), run)
+        };
         Some(vec![Box::new(HeaderRow::new("Jump")), Box::new(row)])
     }
 }
@@ -221,4 +240,23 @@ pub fn jump(query: &str, replica: &Replica) -> Option<(IssueId, String)> {
             })
     })?;
     Some((issue.id.clone(), issue.spec.title.clone()))
+}
+
+/// The pull request `query` names as `repo#123` or `owner/repo#123`, if the replica holds it,
+/// as its page's route and its title.
+pub fn jump_pull(query: &str, slug: &Slug, replica: &Replica) -> Option<(Route, String)> {
+    let (repo, number) = query.trim().split_once('#')?;
+    let number: u64 = number.parse().ok()?;
+    let (owner, repo) = match repo.split_once('/') {
+        Some((o, r)) => (Some(o), r),
+        None => (None, repo),
+    };
+    let pull = replica.pulls.values().find(|p| {
+        p.spec.number == number
+            && replica.repos.get(&p.spec.repo).is_some_and(|r| {
+                r.spec.name.eq_ignore_ascii_case(repo) && owner.is_none_or(|o| r.spec.owner.eq_ignore_ascii_case(o))
+            })
+    })?;
+    let route = review::pull_route(slug, replica, &pull.id, PullView::Overview)?;
+    Some((route, pull.spec.title.clone()))
 }

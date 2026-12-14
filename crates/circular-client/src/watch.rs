@@ -135,13 +135,20 @@ impl Watch {
         Outbox(self.outbox.0.clone())
     }
 
-    /// Notes a frame going out, so joins survive reconnects.
+    /// Notes a frame going out, so joins and open pull requests survive reconnects.
     fn track(&mut self, f: &ClientFrame) {
         match f {
             ClientFrame::DocJoin { target, .. } => {
                 self.docs.entry(target.key()).or_insert((target.clone(), None));
             }
             ClientFrame::DocLeave { doc } => self.docs.retain(|_, (_, d)| d.as_ref() != Some(doc)),
+            // A pull request opened through an outbox is resent on reconnect, as `open_pull`'s.
+            ClientFrame::OpenPull { pull } => {
+                self.open_pulls.insert(pull.clone());
+            }
+            ClientFrame::ClosePull { pull } => {
+                self.open_pulls.remove(pull);
+            }
             _ => {}
         }
     }

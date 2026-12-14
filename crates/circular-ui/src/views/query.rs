@@ -41,6 +41,9 @@ pub struct QueryBar {
     /// Whether the server's search could use meaning, not just words.
     pub semantic: bool,
     search: Option<Task<()>>,
+    /// Whether the text is matched in the page, without the server's search: pull requests
+    /// aren't searchable until plan 16 phase 6.
+    local: bool,
     display: Option<OpenDisplay>,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,7 +69,29 @@ impl EventEmitter<QueryEvent> for QueryBar {}
 
 impl QueryBar {
     pub fn new(workspace: Entity<WorkspaceState>, q: &str, home: FocusHandle, cx: &mut Context<Self>) -> Self {
-        let mut field = TextField::new("Filter: status:todo assignee:@me label:bug, or search…", cx);
+        Self::build(workspace, q, "Filter: status:todo assignee:@me label:bug, or search…", false, home, cx)
+    }
+
+    /// A bar whose words the page matches itself, never sent to the server's search.
+    pub fn local(
+        workspace: Entity<WorkspaceState>,
+        q: &str,
+        placeholder: &str,
+        home: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(workspace, q, placeholder, true, home, cx)
+    }
+
+    fn build(
+        workspace: Entity<WorkspaceState>,
+        q: &str,
+        placeholder: &str,
+        local: bool,
+        home: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut field = TextField::new(placeholder, cx);
         fill(&mut field, q);
         let subscriptions = vec![cx.observe(&workspace, |bar, _, cx| {
             bar.resolve(cx);
@@ -84,6 +109,7 @@ impl QueryBar {
             documents: Vec::new(),
             semantic: true,
             search: None,
+            local,
             display: None,
             _subscriptions: subscriptions,
         };
@@ -117,7 +143,7 @@ impl QueryBar {
         match Query::parse(&text) {
             Ok(q) => {
                 self.error = None;
-                if q.has_text() {
+                if q.has_text() && !self.local {
                     self.schedule_search(text, cx);
                 } else {
                     self.search = None;

@@ -13,6 +13,7 @@ pub mod board;
 pub mod keys;
 pub mod layout;
 pub mod platform;
+pub mod review;
 pub mod route;
 pub mod session;
 pub mod settings;

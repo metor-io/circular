@@ -20,10 +20,14 @@ pub enum Scope {
     Timeline,
     /// The peek or the issue page.
     Issue,
+    /// The Pull requests view (plan 17 §3.3).
+    Pulls,
+    /// A pull request's page or peek (plan 17 §9.1).
+    Pull,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 5] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue];
+    pub const ALL: [Scope; 7] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue, Self::Pulls, Self::Pull];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -32,6 +36,8 @@ impl Scope {
             Self::Board => "Board",
             Self::Timeline => "Timeline",
             Self::Issue => "Issue",
+            Self::Pulls => "Pull requests",
+            Self::Pull => "Pull request",
         }
     }
 }
@@ -74,6 +80,11 @@ pub enum Action {
     ScaleIn,
     /// Takes the marked or focused issues off the chart shown.
     RemoveFromChart,
+    /// Shows the page's `n`th tab or view, from 0.
+    Tab(u8),
+    /// The pull request below or above this one in its stack.
+    StackDown,
+    StackUp,
 }
 
 /// A modifier a binding needs.
@@ -150,7 +161,7 @@ impl Binding {
 
 use Action as A;
 use Mod::{Alt as O, None as N, Primary as P, Shift as S};
-use Scope::{Board as B, Global as G, Issue as I, List as L, Timeline as T};
+use Scope::{Board as B, Global as G, Issue as I, List as L, Pull as R, Pulls as Q, Timeline as T};
 
 /// Every binding, in the order the sheet lists them.
 pub const BINDINGS: &[Binding] = &[
@@ -233,6 +244,20 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["d"], S, I, "Target date", A::Edit(Field::Target)),
     Binding::new(&["s"], S, I, "Start date", A::Edit(Field::Start)),
     Binding::new(&["escape"], N, I, "Close the peek", A::Close),
+    Binding::new(&["/"], N, Q, "Filter", A::FocusQuery),
+    Binding::new(&["j", "down"], N, Q, "Next pull request", A::Next),
+    Binding::new(&["k", "up"], N, Q, "Previous pull request", A::Previous),
+    Binding::new(&["space"], N, Q, "Peek", A::Peek),
+    Binding::new(&["enter"], N, Q, "Open", A::Open),
+    Binding::new(&["1"], N, Q, "Open pull requests", A::Tab(0)),
+    Binding::new(&["2"], N, Q, "For me", A::Tab(1)),
+    Binding::new(&["3"], N, Q, "Merged", A::Tab(2)),
+    Binding::new(&["1"], N, R, "Overview", A::Tab(0)),
+    Binding::new(&["2"], N, R, "Changes", A::Tab(1)),
+    Binding::new(&["j"], S, R, "Down the stack", A::StackDown),
+    Binding::new(&["k"], S, R, "Up the stack", A::StackUp),
+    Binding::new(&["enter"], N, R, "Open the peek as a page", A::Open),
+    Binding::new(&["escape"], N, R, "Close the peek", A::Close),
 ];
 
 /// The action `ks` presses in `scope`.
@@ -268,6 +293,10 @@ mod tests {
         assert_eq!(action(Scope::Timeline, &ks("shift-right")), Some(Action::Nudge { start: 1, end: 1 }));
         assert_eq!(action(Scope::Timeline, &ks("alt-left")), Some(Action::Nudge { start: 0, end: -1 }));
         assert_eq!(action(Scope::Timeline, &ks("t")), Some(Action::Today));
+        assert_eq!(action(Scope::Pulls, &ks("3")), Some(Action::Tab(2)));
+        assert_eq!(action(Scope::Pulls, &ks("down")), Some(Action::Next));
+        assert_eq!(action(Scope::Pull, &ks("shift-j")), Some(Action::StackDown));
+        assert_eq!(action(Scope::Pull, &ks("j")), None);
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

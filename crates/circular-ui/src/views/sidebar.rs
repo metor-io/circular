@@ -6,8 +6,8 @@ use metor_gpui::{Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, Icon, side_tab, side_ta
 
 use crate::app::{Root, navigate};
 use crate::settings::Settings;
-use crate::views::common::{collapse_toggle, icon_action};
-use crate::route::{MyTab, Route, Section, SettingsTab};
+use crate::views::common::{SMALL, collapse_toggle, icon_action};
+use crate::route::{MyTab, PullsTab, Route, Section, SettingsTab};
 use crate::session::Session;
 use crate::workspace::WorkspaceState;
 
@@ -29,6 +29,11 @@ pub fn sidebar(
         .map(|w| w.read(cx).charts().into_iter().map(|(id, c)| (id, c.name)).collect())
         .unwrap_or_default();
     let docs_on = workspace.is_some_and(|w| w.read(cx).docs().is_some());
+    // Pull requests (plan 17 §2.2), while review is on, with how many ask for your review.
+    let requested = workspace.and_then(|w| {
+        let w = w.read(cx);
+        w.reviews().map(|_| crate::review::requested_count(&w.replica, &w.me))
+    });
     let shown_chart = match route {
         Route::Chart { id, .. } => Some(id.clone()),
         _ => None,
@@ -110,6 +115,20 @@ pub fn sidebar(
             section == Section::Issues,
             ws_route(Route::issues),
         ))
+        .when_some(requested, |tabs, n| {
+            let tab = page(
+                "pulls",
+                "Pull requests",
+                Icon::PullRequest,
+                section == Section::Pulls,
+                ws_route(|ws| Route::Pulls { ws, tab: PullsTab::Open, q: String::new() }),
+            );
+            tabs.child(if compact || n == 0 {
+                tab
+            } else {
+                tab.end(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(n.to_string()))
+            })
+        })
         .child(page(
             "board",
             "Board",

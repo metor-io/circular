@@ -369,13 +369,8 @@ impl DocsView {
         }
         let replica = &self.workspace.read(cx).replica;
         if url.contains("://") || url.starts_with("mailto:") {
-            let issue = url.strip_prefix("https://github.com/").and_then(|rest| {
-                let mut parts = rest.split('/');
-                let (owner, name, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-                let number: u64 = number.parse().ok().filter(|_| kind == "issues")?;
-                find_issue(replica, &repo_id(replica, owner, name)?, number)
-            });
-            let route = issue.and_then(|id| issue_route(&self.slug, replica, &id));
+            // Issues and pull requests the replica holds open in Circular (plan 17 §2.3).
+            let route = crate::review::github_route(&self.slug, replica, url);
             return match route {
                 Some(route) => {
                     navigate(route, cx);

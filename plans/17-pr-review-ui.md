@@ -1088,3 +1088,51 @@ Proposed for `00-overview.md` once the user settles them.
   mirrors; any that aren't mirrored show only as errors after trying.
 - **Find without the browser** covers the diff only, not Overview; Overview is short enough to
   scroll, but a general find for every page is a later shell feature.
+
+## Implementation notes (phase A)
+
+Phase A (Read) landed in `circular-ui`: `review` (the pure core), `views::pull` (the page and
+peek) and `views::pulls` (the view), with routes, keys, the sidebar item, the `G P` chord, the
+palette, the issue page's section and the PR chip. Small choices made along the way:
+
+1. **Requested means an outstanding request.** The Requested chip and For me's first section
+   use `reviewer:@me` without `review:requested`. `review:` reads GitHub's review decision,
+   which repositories without required reviews never set, so the plan's query would show
+   nothing there. Team requests don't count yet: the replica doesn't know members' teams.
+2. **Quick filters live in the route's `q`**, not in Settings, so Back undoes them and a link
+   carries them. The chips aren't shown on For me, whose sections are fixed queries.
+3. **The view's free text matches titles in the page.** `QueryBar::local` skips the server's
+   search, which doesn't index pull requests until plan 16 phase 6; the words match
+   `repo#n title`, ignoring case.
+4. **Enter opens Overview.** The Changes tab (`2`, or the header's selector) shows a placeholder
+   with the file counts and a link to GitHub's files until phase B.
+5. **Bodies, reviews and comments draw through `Editor::idle_element`**, so a plain click
+   follows a link. One `LinkHandler` (`views::pull::link_handler`) sends GitHub links to issues
+   and pull requests the replica holds to their pages; the issue description and documents
+   use the same `review::github_route`.
+6. **The composer** posts on ⌘Enter and when a click leaves it with text; Escape leaves it and
+   keeps the text unposted. A posted comment shows at once as a dimmed card; a failure puts
+   the text back and says why in a toast.
+7. **The PR peek is its own popup** (`Root::pull_peek`), laid out as the page. Opening an
+   issue's peek closes it and the other way round. PR chips on rows and cards, and rows in the
+   issue page's Pull requests section, peek through the deferred `app::peek_pull`.
+8. **A pull request that leaves the replica** stays on its page as it last was, under a banner.
+   One the replica never held shows "isn't in this workspace's review repos" with a GitHub
+   button.
+9. **Viewers are counted** in `WorkspaceState`: the first view of a pull request sends
+   `OpenPull` and reads the detail; the last to close sends `ClosePull` and forgets the
+   detail. The page and a peek of the same pull request share one open.
+10. **`Watch` resends opened pull requests on reconnect.** Its `track` now records
+    `OpenPull`/`ClosePull` frames sent through the outbox, as it did for joins: the one
+    change outside `circular-ui`.
+11. **Closes rows navigate to the issue** rather than peek it, since the PR may itself be in
+    the peek.
+12. **`Prop::Pull`** ("Pull requests") is the hideable display property for the PR chip, in the
+    list's title cell (so also the table) and the board card's key row. The chip shows only
+    open pull requests.
+13. **Checks** read `pull_checks` once when the view opens; failing first, then pending, then
+    passing, by name.
+14. **metor-gpui** is pinned at `fc38a1f4` (`sphw/circular-widgets`) for the pull request icons.
+
+Not yet: the Viewed column (phase B), team membership for "requested of my team", and the
+palette's list of every pull request by title (only `repo#n` and pasted URLs jump).
