@@ -12,6 +12,7 @@ pub use miette as __miette;
 pub mod api;
 pub mod auth;
 pub mod chart;
+pub mod diff;
 pub mod codes;
 pub mod event;
 pub mod github;

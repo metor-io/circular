@@ -16,6 +16,10 @@ thiserror.workspace = true
 miette.workspace = true
 toml.workspace = true
 ulid.workspace = true
+# Diffs for pull-request review (plan 16 §5, D154). No `std`: its deadline type becomes `()`, so
+# no path can reach `Instant::now()`, which panics on wasm32-unknown-unknown. `hashbrown` keeps
+# its hash maps fast without `std`.
+similar = { version = "3.3", default-features = false, features = ["text", "hashbrown"] }
 
 [dev-dependencies]
 proptest.workspace = true

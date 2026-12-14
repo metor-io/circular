@@ -22,6 +22,7 @@
 1021 link_self
 1022 chart_row_unknown
 1023 chart_name_empty
+1025 suggestion_invalid
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -58,6 +59,7 @@
 3021 doc_path_taken
 3022 doc_has_draft
 3023 doc_not_markdown
+3025 thread_outdated
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited
