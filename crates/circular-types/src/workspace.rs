@@ -66,6 +66,25 @@ impl Workspace {
     pub fn status(&self, id: &OptionId) -> Option<&StatusOption> {
         self.statuses.iter().find(|s| &s.id == id)
     }
+
+    /// The repos whose pull requests sync for this workspace, each with how many days ended
+    /// ones are kept: its review repos (D149) and, for the Docs section, its docs repos
+    /// (D180).
+    pub fn pull_repos(&self) -> std::collections::BTreeMap<crate::ids::RepoId, u32> {
+        let mut repos = std::collections::BTreeMap::new();
+        if let Some(d) = self.docs.as_ref().filter(|d| d.enabled) {
+            for repo in d.repos.keys() {
+                repos.insert(repo.clone(), crate::pull::CLOSED_DAYS);
+            }
+        }
+        if let Some(r) = self.reviews.as_ref().filter(|r| r.enabled) {
+            for repo in &r.repos {
+                let days = repos.entry(repo.clone()).or_insert(r.closed_days);
+                *days = (*days).max(r.closed_days);
+            }
+        }
+        repos
+    }
 }
 
 /// The GitHub Project behind a workspace. Always an organization's (D65).

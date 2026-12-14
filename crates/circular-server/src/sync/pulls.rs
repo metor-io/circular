@@ -54,16 +54,13 @@ impl ReviewScope {
         Ok(Self::of(store::workspaces(conn).await?.iter().map(|w| &w.spec)))
     }
 
-    /// The scope of `workspaces`.
+    /// The scope of `workspaces`: their review repos and docs repos (D180).
     pub(crate) fn of<'a>(workspaces: impl IntoIterator<Item = &'a Workspace>) -> Self {
         let mut repos = BTreeMap::new();
-        for r in workspaces.into_iter().filter_map(|w| w.reviews.as_ref()) {
-            if !r.enabled {
-                continue;
-            }
-            for repo in &r.repos {
-                let days = repos.entry(repo.clone()).or_insert(r.closed_days);
-                *days = (*days).max(r.closed_days);
+        for w in workspaces {
+            for (repo, days) in w.pull_repos() {
+                let held = repos.entry(repo).or_insert(days);
+                *held = (*held).max(days);
             }
         }
         Self(repos)
@@ -142,7 +139,7 @@ impl SyncEngine {
     // --- The head ------------------------------------------------------------------------------
 
     /// Refetches a pull request's head and writes it if it is in scope or already stored.
-    pub(super) async fn refetch_pull(&self, installation: u64, id: &str, p: &Provenance) -> Result<()> {
+    pub(crate) async fn refetch_pull(&self, installation: u64, id: &str, p: &Provenance) -> Result<()> {
         let data = self
             .github()
             .graphql::<PullHeadQuery>(installation, &circular_github::queries::ById::new(id))
@@ -176,6 +173,7 @@ impl SyncEngine {
                     spec.fields.revision = held.spec.fields.revision;
                     spec.fields.revisions = held.spec.fields.revisions;
                     spec.fields.merge_base = held.spec.fields.merge_base;
+                    spec.fields.docs = held.spec.fields.docs;
                 }
                 let (put, _) = store::put(&mut tx, pull_id, &spec, p).await?;
                 tx.commit().await?;
@@ -523,22 +521,23 @@ impl SyncEngine {
         Ok(newest)
     }
 
-    /// The hourly pass over a workspace's review repos, from each repo's watermark; with
-    /// `all`, the daily one, which refetches every open pull request.
+    /// The hourly pass over a workspace's review and docs repos (D180), from each repo's
+    /// watermark; with `all`, the daily one, which refetches every open pull request.
     pub(super) async fn reconcile_pulls(&self, ws: &WorkspaceId, all: bool) -> Result<()> {
         let mut conn = self.pool().acquire().await?;
         let Some(workspace) = store::find::<Workspace>(&mut conn, ws).await? else {
             return Ok(());
         };
-        let Some(reviews) = workspace.spec.reviews.as_ref().filter(|r| r.enabled) else {
+        let repos = workspace.spec.pull_repos();
+        if repos.is_empty() {
             return Ok(());
-        };
+        }
         let installation = workspace.spec.installation_id;
         let p = Provenance::new(FieldSource::Reconcile);
-        let window = Utc::now() - TimeDelta::days(i64::from(reviews.closed_days));
         let mut marks = store::load_state(&mut conn, ws).await?.pull_watermarks;
         drop(conn);
-        for repo in &reviews.repos {
+        for (repo, days) in &repos {
+            let window = Utc::now() - TimeDelta::days(i64::from(*days));
             let since = match (all, marks.get(repo.as_str())) {
                 (false, Some(mark)) => (*mark).max(window),
                 _ => window,
@@ -553,14 +552,12 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Queues the bootstrap of every review repo of `ws` (plan 16 §4.6).
+    /// Queues the bootstrap of every review and docs repo of `ws` (plan 16 §4.6, D180).
     pub(crate) async fn bootstrap_reviews(&self, ws: &Object<Workspace>) -> Result<()> {
-        let Some(reviews) = ws.spec.reviews.as_ref().filter(|r| r.enabled) else {
-            return Ok(());
-        };
+        let repos = ws.spec.pull_repos();
         let p = Provenance::new(FieldSource::Reconcile);
         let mut conn = self.pool().acquire().await?;
-        for repo in &reviews.repos {
+        for repo in repos.keys() {
             let t = Target::new(Kind::PullList, repo.as_str(), ws.spec.installation_id, p.clone());
             store::enqueue(&mut conn, &t, NOW).await?;
         }
@@ -904,6 +901,7 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
         merge_base: stored.and_then(|s| s.merge_base.clone()),
         revision: stored.and_then(|s| s.revision.clone()),
         revisions: stored.map_or(0, |s| s.revisions),
+        docs: stored.map(|s| s.docs.clone()).unwrap_or_default(),
         changed_files: gh.changed_files,
         additions: gh.additions,
         deletions: gh.deletions,

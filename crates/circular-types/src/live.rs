@@ -18,9 +18,8 @@ use crate::text::{Anchor, Lamport, Version};
 pub enum Target {
     /// An issue's description: its prose, without the metadata block (§7.4).
     IssueBody { issue: IssueId },
-    /// A Markdown file (plan 14). `branch` is where the draft is saved: the default branch
-    /// until the document's first save, then its review branch (D137). The document is the
-    /// file's on every branch.
+    /// A Markdown file on a pull request's head branch (plan 14, D179). Each branch's copy of
+    /// a file is its own document, since a file is edited only inside a pull request.
     RepoFile {
         repo: RepoId,
         branch: String,
@@ -33,7 +32,7 @@ impl Target {
     pub fn key(&self) -> String {
         match self {
             Target::IssueBody { issue } => format!("issue_body:{issue}"),
-            Target::RepoFile { repo, path, .. } => format!("repo_file:{repo}:{path}"),
+            Target::RepoFile { repo, branch, path } => format!("repo_file:{repo}:{branch}:{path}"),
         }
     }
 
@@ -50,6 +49,14 @@ impl Target {
         match self {
             Target::IssueBody { .. } => None,
             Target::RepoFile { repo, path, .. } => Some((repo, path)),
+        }
+    }
+
+    /// The branch a file's draft is saved to, if this is a file.
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Target::IssueBody { .. } => None,
+            Target::RepoFile { branch, .. } => Some(branch),
         }
     }
 }
@@ -79,10 +86,6 @@ pub struct Doc {
     /// The latest saves, newest first, at most [`MAX_SAVES`].
     #[serde(default)]
     pub saves: Vec<Save>,
-    /// A file's pull request: the open one its saves go to, or the last one, merged or closed
-    /// (D137).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<Review>,
 }
 spec!(Doc, Doc, DocId, unscoped);
 
@@ -98,7 +101,6 @@ impl Doc {
             target,
             session: None,
             saves: Vec::new(),
-            review: None,
         }
     }
 
@@ -108,44 +110,7 @@ impl Doc {
     }
 }
 
-/// A file's pull request (D137). Circular opens it as a draft and never merges it: that
-/// happens on GitHub.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Review {
-    pub branch: String,
-    /// The pull request's node id.
-    pub id: String,
-    pub number: u64,
-    pub url: String,
-    pub state: ReviewState,
-    /// GitHub's answer; `None` while it computes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mergeable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checks: Option<CheckState>,
-    #[serde(default)]
-    pub approved: bool,
-    pub opened_by: UserId,
-}
-
-impl Review {
-    /// Whether saves still go to it.
-    pub fn open(&self) -> bool {
-        matches!(self.state, ReviewState::Draft | ReviewState::Open)
-    }
-}
-
-/// Where a review stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewState {
-    Draft,
-    Open,
-    Merged,
-    Closed,
-}
-
-/// The review head's checks, rolled up.
+/// A pull request head's checks, rolled up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckState {

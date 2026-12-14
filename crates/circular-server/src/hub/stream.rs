@@ -82,8 +82,8 @@ pub(super) async fn start(
     let viewers = replica::viewers(&mut *inner.pool.acquire().await?, &ws, &caller.user).await?;
     let workspace =
         crate::sync::store::find::<Workspace>(&mut *inner.pool.acquire().await?, &ws).await?;
-    let (reviews, installation) = workspace
-        .map(|w| (w.spec.reviews, w.spec.installation_id))
+    let (reviews, docs, installation) = workspace
+        .map(|w| (w.spec.reviews, w.spec.docs, w.spec.installation_id))
         .unwrap_or_default();
     let w = Watcher {
         live,
@@ -102,6 +102,7 @@ pub(super) async fn start(
         open: HashSet::new(),
         open_comments: HashMap::new(),
         reviews,
+        docs,
         installation,
         pulls,
         open_pulls: HashSet::new(),
@@ -177,6 +178,8 @@ struct Watcher {
     open_comments: HashMap<String, String>,
     /// The workspace's review settings, for pull requests joining the replica (plan 16 §6.1).
     reviews: Option<ReviewConfig>,
+    /// The workspace's docs settings, for its docs repos' pull requests (D180).
+    docs: Option<circular_types::DocsConfig>,
     /// The workspace's installation, for reading an opened pull request's body.
     installation: u64,
     /// The pull requests in the replica.
@@ -468,6 +471,7 @@ impl Watcher {
                 self.fill(&added).await?;
                 if let Some(o) = ws.object() {
                     self.reviews = o.spec.reviews.clone();
+                    self.docs = o.spec.docs.clone();
                     let repos = self.reviews.iter().filter(|r| r.enabled).flat_map(|r| &r.repos);
                     let added: Vec<_> = repos.map(|r| (ObjectType::Repo, r.to_string())).collect();
                     self.fill(&added).await?;
@@ -565,6 +569,7 @@ impl Watcher {
                         return Ok(false);
                     };
                     let joins = self.reviews.as_ref().is_some_and(|r| r.includes(&o.spec, chrono::Utc::now()))
+                        || self.docs.as_ref().is_some_and(|d| d.includes(&o.spec, chrono::Utc::now()))
                         || o.spec.closes.iter().any(|i| self.issues.contains(i.as_str()));
                     if !joins && !self.pulls.contains(id) {
                         return Ok(false);

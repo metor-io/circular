@@ -3,7 +3,7 @@
 
 use base64::Engine;
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::client::{GitHub, Query};
 use crate::error::GitHubError;
@@ -246,75 +246,6 @@ impl Query for ViewerPermissionQuery {
 #[serde(rename_all = "camelCase")]
 pub struct GhViewerPermission {
     pub viewer_permission: Option<String>,
-}
-
-/// A pull request's state, for a document's review.
-pub struct PullRequestQuery;
-impl Query for PullRequestQuery {
-    const NAME: &'static str = "PullRequest";
-    const TEXT: &'static str = "query PullRequest($id: ID!) { node(id: $id) { __typename ... on PullRequest { id number url state isDraft mergeable reviewDecision headRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }";
-    type Vars = ById;
-    type Data = NodeData<GhPullRequest>;
-}
-
-/// [`PullRequestQuery`]'s pull request.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhPullRequest {
-    pub id: String,
-    pub number: u64,
-    pub url: String,
-    /// `OPEN`, `CLOSED` or `MERGED`.
-    pub state: String,
-    pub is_draft: bool,
-    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
-    pub mergeable: String,
-    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or none.
-    #[serde(default)]
-    pub review_decision: Option<String>,
-    pub head_ref_name: String,
-    #[serde(default)]
-    pub commits: Option<GhLastCommits>,
-}
-
-/// The head commit of a pull request.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct GhLastCommits {
-    pub nodes: Vec<GhCommitNode>,
-}
-
-/// A commit node.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct GhCommitNode {
-    pub commit: GhCommitChecks,
-}
-
-/// A commit's checks.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GhCommitChecks {
-    #[serde(default)]
-    pub status_check_rollup: Option<GhRollup>,
-}
-
-/// A commit's checks rolled up: `SUCCESS`, `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct GhRollup {
-    pub state: String,
-}
-
-impl GhPullRequest {
-    /// The head's checks, rolled up.
-    pub fn checks(&self) -> Option<&str> {
-        self.commits
-            .as_ref()?
-            .nodes
-            .first()?
-            .commit
-            .status_check_rollup
-            .as_ref()
-            .map(|r| r.state.as_str())
-    }
 }
 
 #[cfg(test)]

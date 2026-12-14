@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use circular_types::api::{AnyEvent, IssueHead, PullDetail, SnapshotLine, WatchFrame};
-use circular_types::pull::{PullHead, PullViewer, ReviewerKind};
+use circular_types::pull::{FileStatus, PullHead, PullViewer, ReviewerKind};
 use circular_types::query::{Context, Resolved};
 use circular_types::{
-    Chart, Comment, Event, Issue, IssueId, IssueRef, Label, Member, Milestone, Object, ObjectType, OptionId,
+    Chart, Comment, DocsConfig, Event, Issue, IssueId, IssueRef, Label, Member, Milestone, Object, ObjectType, OptionId,
     ProjectItem, ProjectItemId, PullId, PullRequest, PullReview, PullRevision, Repo, RepoId, ReviewComment,
     ReviewThread, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
 };
@@ -409,6 +409,69 @@ impl Replica {
         v
     }
 
+    /// The pull request numbered `number` in `repo`.
+    pub fn pull_numbered(&self, repo: &RepoId, number: u64) -> Option<&Object<PullHead>> {
+        self.pulls.values().find(|p| &p.spec.repo == repo && p.spec.number == number)
+    }
+
+    /// The open pull requests that change `path` of `repo`, or in which it is being edited,
+    /// by number (D181).
+    pub fn doc_pulls(&self, repo: &RepoId, path: &str) -> Vec<&Object<PullHead>> {
+        let mut v: Vec<_> = self
+            .pulls
+            .values()
+            .filter(|p| p.spec.is_open() && &p.spec.repo == repo)
+            .filter(|p| p.spec.changes_doc(path).is_some() || self.edited_in(&p.spec, path))
+            .collect();
+        v.sort_by_key(|p| p.spec.number);
+        v
+    }
+
+    /// Whether `path` has a live document on `pull`'s head branch.
+    fn edited_in(&self, pull: &PullHead, path: &str) -> bool {
+        let target = circular_types::live::Target::RepoFile {
+            repo: pull.repo.clone(),
+            branch: pull.head.name.clone(),
+            path: path.to_owned(),
+        };
+        let key = target.key();
+        self.docs.values().any(|d| d.spec.doc_key == key)
+    }
+
+    /// The documents only open pull requests have (D180): Markdown files they add under the
+    /// pinned folders of `docs`, and files a live document edits on a pull request's branch
+    /// before its revision lists them. Each comes with the pull requests that have it, by
+    /// number; sorted by repo and path.
+    pub fn pull_documents(&self, docs: &DocsConfig) -> Vec<PullDocument> {
+        let mut found: BTreeMap<(RepoId, String), BTreeSet<u64>> = BTreeMap::new();
+        let open: Vec<&PullHead> = self
+            .pulls
+            .values()
+            .map(|p| &p.spec)
+            .filter(|p| p.is_open() && docs.covers(&p.repo))
+            .collect();
+        for pull in &open {
+            for change in pull.docs.iter().filter(|c| c.status == FileStatus::Added) {
+                found.entry((pull.repo.clone(), change.path.clone())).or_default().insert(pull.number);
+            }
+        }
+        for doc in self.docs.values() {
+            let circular_types::live::Target::RepoFile { repo, branch, path } = &doc.spec.target else {
+                continue;
+            };
+            let on = open.iter().find(|p| &p.repo == repo && &p.head.name == branch);
+            if let Some(pull) = on {
+                found.entry((repo.clone(), path.clone())).or_default().insert(pull.number);
+            }
+        }
+        found
+            .into_iter()
+            .filter(|((repo, path), _)| docs.pinned(repo, path))
+            .filter(|((repo, path), _)| !self.documents.values().any(|d| &d.spec.repo == repo && &d.spec.path == path))
+            .map(|((repo, path), pulls)| PullDocument { repo, path, pulls: pulls.into_iter().collect() })
+            .collect()
+    }
+
     /// Conversation comments on `pull`, oldest first.
     pub fn comments_on_pull(&self, pull: &PullId) -> Vec<&Object<Comment>> {
         let mut v: Vec<_> = self
@@ -636,4 +699,14 @@ impl Replica {
                 .insert((n.spec.repo.clone(), n.spec.number), n.id.clone());
         }
     }
+}
+
+/// A document only open pull requests have (plan 18): a Markdown file they add under a pinned
+/// folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullDocument {
+    pub repo: RepoId,
+    pub path: String,
+    /// The pull requests that have it, by number.
+    pub pulls: Vec<u64>,
 }

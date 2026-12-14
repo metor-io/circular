@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use circular_client::{ChartEdit, Client, LiveDoc, Outbox, Pending, PendingId, Replica, WatchEvent};
-use circular_types::api::{ClientFrame, CreateDocument, DeleteDocument, DocumentChanged, MoveDocument, WatchFrame};
+use circular_types::api::{
+    ClientFrame, CreateDocument, DeleteDocument, DocPull, DocumentChanged, MoveDocument, OpenDocPull, WatchFrame,
+};
 use circular_types::history::FieldEvent;
 use circular_types::live::{Doc, Target};
 use circular_types::schedule::{Change, Outcome, Shift};
@@ -766,7 +768,7 @@ impl WorkspaceState {
     }
 
     /// Saves `target`'s draft to GitHub as this user (plan 13 §7.2), once the server has all
-    /// of it: a description through sync, a file as a commit on its review branch (D137).
+    /// of it: a description through sync, a file as a commit on its pull request's branch (D179).
     /// The pill shows the save in flight; a failure is also a toast.
     pub fn save_doc(&mut self, target: &Target, cx: &mut Context<Self>) {
         let key = target.key();
@@ -826,9 +828,9 @@ impl WorkspaceState {
 
     /// Runs a document command, answering its result, or `None` after a toast saying why it
     /// failed.
-    fn doc_command<F>(&self, what: &'static str, run: F, cx: &mut Context<Self>) -> Task<Option<DocumentChanged>>
+    fn doc_command<T: 'static, F>(&self, what: &'static str, run: F, cx: &mut Context<Self>) -> Task<Option<T>>
     where
-        F: AsyncFnOnce(Client, WorkspaceId) -> Result<DocumentChanged, circular_client::Error> + 'static,
+        F: AsyncFnOnce(Client, WorkspaceId) -> Result<T, circular_client::Error> + 'static,
     {
         let (client, ws) = (self.client.clone(), self.id.clone());
         cx.spawn(async move |_, cx| match run(client, ws).await {
@@ -841,6 +843,13 @@ impl WorkspaceState {
                 None
             }
         })
+    }
+
+    /// Opens the pull request `path` of `repo` is edited in, titled `title`, or answers the
+    /// one Circular already opened for it (D179).
+    pub fn open_doc_pull(&self, repo: RepoId, path: String, title: String, cx: &mut Context<Self>) -> Task<Option<DocPull>> {
+        let req = OpenDocPull { repo, path, title };
+        self.doc_command("open a pull request", async move |c, ws| c.open_doc_pull(&ws, &req).await, cx)
     }
 
     /// Creates a document titled `title` in `folder` of `repo`.

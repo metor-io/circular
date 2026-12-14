@@ -431,6 +431,7 @@ async fn write_revisions(
     if let Some(c) = current {
         spec.fields.revision = Some(c.id.clone());
         spec.fields.merge_base = Some(c.spec.merge_base.clone());
+        spec.fields.docs = circular_types::pull::DocChange::of(&c.spec.files);
     }
     if spec != old.spec {
         tx.update(&old, &spec, p).await?;

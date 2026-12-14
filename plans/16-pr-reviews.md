@@ -1100,6 +1100,7 @@ Recorded in `00-overview.md` on 2026-12-14.
    installation token can't see it, so no shared object ever holds it.
 5. **Document PRs (`circular/docs/*`) are synced as PRs too** when their repo is a review repo.
    `Doc.review` stays as plan 14 built it; folding it into a `PullId` reference is a follow-up.
+   (Done in plan 18: `Doc.review` is gone, and a document finds its PRs among the synced ones.)
 6. **`field_events` log PR state, draft, review decision and requests,** for later
    time-in-review charts.
 7. **Check signals coalesce for 10 s,** other PR signals for plan 02's 2 s.

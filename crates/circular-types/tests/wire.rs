@@ -589,7 +589,7 @@ fn text_ops() {
 #[test]
 fn documents() {
     use circular_types::document::{ReadOnly, TextStyle};
-    use circular_types::live::{CheckState, Doc, GithubVersion, Review, ReviewState, Target};
+    use circular_types::live::{Doc, GithubVersion, Target};
     golden(
         "docf_01JFAKE00000000000000000",
         Document {
@@ -613,31 +613,16 @@ fn documents() {
                    "changed_at": "2026-12-13T10:00:00Z"}),
         ),
     );
-    let mut doc = Doc::new(Target::RepoFile {
+    let doc = Doc::new(Target::RepoFile {
         repo: node("R_kgDOrepo"),
         branch: "circular/docs/docs/sync".into(),
         path: "docs/sync.md".into(),
     });
-    doc.review = Some(Review {
-        branch: "circular/docs/docs/sync".into(),
-        id: "PR_1".into(),
-        number: 12,
-        url: "https://github.com/o/r/pull/12".into(),
-        state: ReviewState::Draft,
-        mergeable: Some(true),
-        checks: Some(CheckState::Passing),
-        approved: false,
-        opened_by: node("U_a"),
-    });
     assert_eq!(
         serde_json::to_value(&doc).unwrap(),
-        json!({"doc_key": "repo_file:R_kgDOrepo:docs/sync.md", "epochs": 0, "saves": [],
+        json!({"doc_key": "repo_file:R_kgDOrepo:circular/docs/docs/sync:docs/sync.md", "epochs": 0, "saves": [],
                "target": {"kind": "repo_file", "repo": "R_kgDOrepo",
-                          "branch": "circular/docs/docs/sync", "path": "docs/sync.md"},
-               "review": {"branch": "circular/docs/docs/sync", "id": "PR_1", "number": 12,
-                          "url": "https://github.com/o/r/pull/12", "state": "draft",
-                          "mergeable": true, "checks": "passing", "approved": false,
-                          "opened_by": "U_a"}})
+                          "branch": "circular/docs/docs/sync", "path": "docs/sync.md"}})
     );
     let v = GithubVersion::RepoFile { commit: "c".into(), blob: "b".into() };
     assert_eq!(serde_json::to_value(&v).unwrap(), json!({"kind": "repo_file", "commit": "c", "blob": "b"}));
@@ -826,6 +811,7 @@ fn pull_requests() {
         merge_base: None,
         revision: None,
         revisions: 0,
+        docs: vec![DocChange { path: "docs/fast.md".into(), status: FileStatus::Added }],
         changed_files: 3,
         additions: 10,
         deletions: 2,
@@ -896,7 +882,8 @@ fn pull_requests() {
         "draft": false, "author": "U_kgDOme", "assignees": ["U_kgDOme"], "labels": ["LA_kwDOx"],
         "base": {"name": "main", "oid": "b1"},
         "head": {"name": "fast", "repo": "R_kgDOrepo", "owner": "metor-io", "oid": "h1"},
-        "revisions": 0, "changed_files": 3, "additions": 10, "deletions": 2,
+        "revisions": 0, "docs": [{"path": "docs/fast.md", "status": "added"}],
+        "changed_files": 3, "additions": 10, "deletions": 2,
         "mergeable": "mergeable", "merge_state": "blocked", "review_decision": "review_required",
         "requests": [
             {"reviewer": {"user": "U_kgDOyou"}, "requested_at": "2026-12-01T00:00:00Z",

@@ -223,7 +223,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D134 | Heading sizes | **The type scale gains `H1 = 18` and `H2 = 16`.** `H3` uses `HEADING`, and `H4`–`H6` use `TEXT`, semibold (plan 13 decision 14). |
 | D135 | Document storage | **Markdown files in the workspace's repos.** A document is a file, and a save is a commit (plan 14 decision 1). |
 | D136 | Which files | **A file browser plus pinned folders.** The Docs section browses each workspace repo's tree, read on demand, and any Markdown file in it opens in the live editor. Folders pinned in workspace settings form a curated Docs tree; only pinned files are mirrored and searched (plan 14 decision 2). |
-| D137 | Document saves | **Always through a PR, one per document.** The first save of a document, or creating it, opens a branch `circular/docs/<path>` and a draft PR as the actor. Every later save and autosave of that document commits to the same branch until the PR merges or closes. **Merging happens only on GitHub;** Circular shows the PR and its state. Amends plan 13 §11's checkpoint sketch: saves stay D129's Save, not squashed checkpoints (plan 14 decision 3). |
+| D137 | Document saves | **Always through a PR, one per document.** The first save of a document, or creating it, opens a branch `circular/docs/<path>` and a draft PR as the actor. Every later save and autosave of that document commits to the same branch until the PR merges or closes. **Merging happens only on GitHub;** Circular shows the PR and its state. Amends plan 13 §11's checkpoint sketch: saves stay D129's Save, not squashed checkpoints (plan 14 decision 3). Amended by D179 (Edit opens the PR first) and D182 (merging from the PR page). |
 | D138 | Document editor scope | **The description's editor, plus a headings outline and relative links that open documents in Circular.** Tables stay monospace and images show as alt text (plan 14 decision 4). |
 | D139 | Document names | **Pinned folders show documents by their first heading,** with the path on hover. **The repo browser shows file names** (plan 14 decision 5). |
 | D140 | Document structure changes | **Create, rename, move and delete go through the document's PR,** as commits by the actor. Creating opens the document's branch and PR with the new file (plan 14 decision 6). |
@@ -265,6 +265,10 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D176 | AI comments | **Folded to one line per thread,** unfolded when a human replied or by a display toggle (plan 17). |
 | D177 | Merge control | **A split merge button in the header** on both views, plus a merge-status card on Overview (plan 17). |
 | D178 | Review widgets | **`DiffView`, `PathTree`, `SplitButton`, `FindBar`, `RangeStrip`, diff theme slots and review icons go into metor-gpui** on `sphw/circular-widgets` (plan 17). |
+| D179 | Editing documents | **Edit opens a PR first.** A document reads static, as published, until Edit or typing. With no open Circular PR for it, an Inspector asks the PR's title (`Docs: <title>`), and Circular opens a branch and a draft PR as the user before the editor opens on the PR's text; with one, Edit goes straight into it. One PR per document; a new document opens its PR first too (D140). Nothing is saved or autosaved to the default branch, and no live session runs there. Amends D137's "first save opens the PR" (plan 18). |
+| D180 | PR documents | **Documents from any open PR show in the Docs section.** Markdown files an open PR adds under a pinned folder, from Circular or not, list in the pinned tree with an `In #12` pill; published documents an open PR changes get the same pill. A docs repo's PRs sync whether or not it is a review repo (plan 18). |
+| D181 | Published and PR text | **A document opens as published, with a switcher** listing its open PRs (`2 open PRs ▾`, an Inspector). Picking one shows that PR's text, editable live on its branch when the user can push. A document only PRs have opens on the first of them. The route holds the PR as `?pr=12` (plan 18). |
+| D182 | Merging documents | **A document's PR state links to Circular's PR page** (`/{slug}/pull/{owner}/{repo}/{n}`); the document page has no merge button. Amends D137's "merging only on GitHub" to "merging from the PR page" (D159, plan 18). |
 
 ## Plan index and ordering (D51)
 
@@ -287,6 +291,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 15 | [Rich blocks: syntax highlighting, tables and Mermaid](15-rich-blocks.md) | 13, 14 |
 | 16 | [Pull-request review (backend)](16-pr-reviews.md) | 02, 03, 04, 05, 06, 14 |
 | 17 | [Pull-request review (GUI)](17-pr-review-ui.md) | 07, 13, 14, 15, 16 |
+| 18 | [Documents and pull requests](18-docs-and-prs.md) | 13, 14, 16, 17 |
 
 ## Open questions
 

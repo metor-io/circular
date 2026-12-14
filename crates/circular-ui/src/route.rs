@@ -220,13 +220,16 @@ pub struct IssuePath {
     pub number: u64,
 }
 
-/// A file or folder in a docs repo (plan 14 §6.1): `owner/repo` and the path from its root.
+/// A file or folder in a docs repo (plan 14 §6.1): `owner/repo`, the path from its root, and
+/// for a file, the pull request whose text it shows (`?pr=`, D181).
 /// An empty path is the repo itself.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DocPath {
     pub owner: String,
     pub repo: String,
     pub path: String,
+    /// The pull request shown, by number; `None` is the published text.
+    pub pr: Option<u64>,
 }
 
 impl DocPath {
@@ -499,6 +502,7 @@ impl Route {
                         .map(|s| form_urlencoded::parse(format!("x={s}").as_bytes()).next().map_or_else(|| (*s).to_owned(), |(_, v)| v.into_owned()))
                         .collect::<Vec<_>>()
                         .join("/"),
+                    pr: param("pr").and_then(|n| n.parse().ok()).filter(|n| *n > 0),
                 }),
             },
             ["settings"] => Self::WorkspaceSettings {
@@ -606,7 +610,10 @@ impl fmt::Display for Route {
                     let enc: String = form_urlencoded::byte_serialize(part.as_bytes()).collect();
                     write!(f, "/{}", enc.replace('+', "%20"))?;
                 }
-                Ok(())
+                match at.pr {
+                    Some(n) => write!(f, "?pr={n}"),
+                    None => Ok(()),
+                }
             }
             Self::NotFound(path) => f.write_str(path),
         }
@@ -707,11 +714,15 @@ mod tests {
             Route::Docs { ws: ws.clone(), at: None },
             Route::Docs {
                 ws: ws.clone(),
-                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: String::new() }),
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: String::new(), pr: None }),
             },
             Route::Docs {
                 ws,
-                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/design notes/sync.md".into() }),
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/design notes/sync.md".into(), pr: None }),
+            },
+            Route::Docs {
+                ws: "metor".parse().unwrap(),
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/sync.md".into(), pr: Some(12) }),
             },
         ];
         for route in routes {

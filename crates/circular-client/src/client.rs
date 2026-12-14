@@ -826,12 +826,32 @@ impl Client {
         Self::json(req).await
     }
 
-    /// A file's text at its document's branch.
-    pub async fn read_file(&self, ws: &WorkspaceId, repo: &RepoId, path: &str) -> Result<circular_types::api::FileRead> {
-        let req = self
+    /// A file's text as the default branch holds it, or as pull request `pr`'s head does
+    /// (D181).
+    pub async fn read_file(
+        &self,
+        ws: &WorkspaceId,
+        repo: &RepoId,
+        path: &str,
+        pr: Option<u64>,
+    ) -> Result<circular_types::api::FileRead> {
+        let mut req = self
             .request(Method::GET, &format!("api/v1/workspaces/{ws}/repos/{repo}/files"))?
             .query(&[("path", path)]);
+        if let Some(n) = pr {
+            req = req.query(&[("pr", n)]);
+        }
         Self::json(req).await
+    }
+
+    /// Opens the pull request a document is edited in, or answers the one Circular already
+    /// opened for it (D179).
+    pub async fn open_doc_pull(
+        &self,
+        ws: &WorkspaceId,
+        req: &circular_types::api::OpenDocPull,
+    ) -> Result<circular_types::api::DocPull> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/docs/pull"), req).await
     }
 
     /// Creates a document on a new review branch (D140).

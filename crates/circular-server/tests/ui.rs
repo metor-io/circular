@@ -1397,8 +1397,65 @@ async fn db_ui_docs_page_draws_code_tables_and_diagrams(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn db_ui_docs_pull_request_documents_in_the_tree(pool: PgPool) {
+    use circular_types::DocsConfig;
+
+    // A pull request opened on GitHub adds a document under a pinned folder; another changes
+    // a published one (D180).
+    Ui::run(pool, "/metor/docs", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/a.md", "# Alpha\n");
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let guide = ui.env.gh.add_pr(&repo, 12, "Add a guide", "main", "guide");
+        ui.env.gh.push_pr(&guide, &[("docs/guide.md", Some("# Guide\n\nHow to.\n"))]);
+        let fix = ui.env.gh.add_pr(&repo, 13, "Fix alpha", "main", "alpha-fix");
+        ui.env.gh.push_pr(&fix, &[("docs/a.md", Some("# Alpha\n\nFixed.\n"))]);
+        for pr in [&guide, &fix] {
+            let opened = ui.env.gh.pr_payload(pr, "opened");
+            let rt = ui.runtime.clone();
+            rt.block_on(ui.env.deliver("pull_request", opened));
+        }
+        ui.block(async { ui.env.sync.drain().await.unwrap() });
+        let w = ui.open();
+
+        // The tree lists the new file by name with its pill, and the published one with its.
+        let listed = |ui: &mut Ui| {
+            w.read_with(&ui.cx, |root, cx| root.docs().map(|d| d.read(cx).listed(cx)).unwrap_or_default()).unwrap()
+        };
+        ui.wait("the pull requests' documents", |cx| {
+            w.read_with(cx, |root, cx| root.docs().is_some_and(|d| d.read(cx).listed(cx).len() == 2)).unwrap()
+        });
+        assert_eq!(listed(ui), [("Alpha".to_owned(), vec![13]), ("guide".to_owned(), vec![12])]);
+
+        // The published page offers its pull request; the new file opens on its own.
+        let at = |path: &str, pr: Option<u64>| Route::Docs {
+            ws: "metor".parse().unwrap(),
+            at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into(), pr }),
+        };
+        ui.cx.update(|cx| navigate(at("docs/a.md", Some(13)), cx));
+        ui.wait_doc(w, "docs/a.md", |t| t == "# Alpha\n\nFixed.");
+        ui.cx.update(|cx| navigate(at("docs/a.md", None), cx));
+        ui.wait_doc(w, "docs/a.md", |t| t == "# Alpha");
+        // A file only a pull request has goes to that pull request's text.
+        ui.cx.update(|cx| navigate(at("docs/guide.md", None), cx));
+        ui.wait("the guide in #12", |cx| w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).pr() == Some(12)).unwrap());
+        ui.wait_doc(w, "docs/guide.md", |t| t.starts_with("# Guide"));
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
 async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
     use circular_types::DocsConfig;
+    use circular_types::RepoId;
+    use circular_types::api::OpenDocPull;
     use metor_gpui::Misspelling;
 
     const PAGE: &str = "# Notes\n\nTeh metor rocket.\n";
@@ -1415,8 +1472,26 @@ async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
         });
         let w = ui.open();
         ui.wait_doc(w, "docs/notes.md", |t| t.trim_end() == PAGE.trim_end());
+        // The published text takes no fixes (D179); its pull request's does.
         let at = PAGE.find("Teh").unwrap();
         let teh = Misspelling { range: at..at + 3, word: "Teh".into(), suggestions: vec!["The".into(), "Ten".into()] };
+        w.update(&mut ui.cx, |root, _, cx| {
+            let docs = root.docs().unwrap().clone();
+            docs.update(cx, |d, cx| d.spelling_pick(&teh, "fix-0", cx));
+        })
+        .unwrap();
+        ui.cx.run_until_parked();
+        let shown = w.read_with(&ui.cx, |root, cx| root.docs().unwrap().read(cx).text(cx)).unwrap();
+        assert_eq!(shown.as_deref().map(str::trim_end), Some(PAGE.trim_end()));
+        let open = OpenDocPull { repo: RepoId::from(repo.clone()), path: "docs/notes.md".into(), title: "Docs: Notes".into() };
+        let pull = ui.block(ui.env.alice.open_doc_pull(&ui.env.ws, &open)).unwrap();
+        let in_pull = Route::Docs {
+            ws: "metor".parse().unwrap(),
+            at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: "docs/notes.md".into(), pr: Some(pull.number) }),
+        };
+        ui.cx.update(|cx| navigate(in_pull, cx));
+        ui.wait("the pull request's text", |cx| w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).pr() == Some(pull.number)).unwrap());
+        ui.wait_doc(w, "docs/notes.md", |t| t.trim_end() == PAGE.trim_end());
         w.update(&mut ui.cx, |root, _, cx| {
             let docs = root.docs().unwrap().clone();
             docs.update(cx, |d, cx| d.spelling_pick(&teh, "fix-0", cx));
@@ -1446,7 +1521,7 @@ async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
-    use circular_types::live::{ReviewState, Target};
+    use circular_types::live::Target;
     use circular_types::{DocsConfig, RepoId};
 
     const A: &str = "# Alpha\n\nAlpha talks about #1 and the [beta](beta.md) page.\n";
@@ -1481,7 +1556,7 @@ async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
         // A page opens from its route, with the file's text.
         let at = |path: &str| Route::Docs {
             ws: "metor".parse().unwrap(),
-            at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into() }),
+            at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into(), pr: None }),
         };
         ui.cx.update(|cx| navigate(at("docs/a.md"), cx));
         ui.wait_doc(w, "docs/a.md", |t| t == A.trim_end());
@@ -1494,28 +1569,37 @@ async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
         ui.cx.update(|cx| navigate(at("docs/a.md"), cx));
         ui.wait_doc(w, "docs/a.md", |t| t == A.trim_end());
 
-        // E edits in place; Escape leaves the draft unsaved, and ⌘S commits it to a new review
-        // branch with a draft pull request.
+        // The published text is static: E asks for a pull request's title first, and nothing
+        // edits until it opens (D179).
         ui.keys(w, "e");
-        assert!(docs.read_with(&ui.cx, |d, _| d.is_editing()));
+        ui.cx.run_until_parked();
+        assert!(!docs.read_with(&ui.cx, |d, _| d.is_editing()));
+        assert!(ui.env.gh.pulls(&repo).is_empty());
+        // The title starts as `Docs: Alpha`; Enter opens the draft pull request, and the page
+        // goes to its text, editing.
+        ui.keys(w, "enter");
+        ui.wait("editing in the pull request", |cx| docs.read_with(cx, |d, _| d.is_editing() && d.pr().is_some()));
+        let pulls = ui.env.gh.pulls(&repo);
+        assert_eq!(pulls.len(), 1);
+        assert!(pulls[0].draft && pulls[0].title == "Docs: Alpha");
+        assert_eq!(docs.read_with(&ui.cx, |d, _| d.pr()), Some(pulls[0].number));
+        let branch = pulls[0].head.clone();
+
+        // Escape leaves the draft unsaved, and ⌘S commits it on the pull request's branch.
         ui.cx.simulate_input(w.into(), "\nMore.");
         ui.keys(w, "escape");
         assert!(!docs.read_with(&ui.cx, |d, _| d.is_editing()));
-        let target = Target::RepoFile { repo: RepoId::from(repo.clone()), branch: String::new(), path: "docs/a.md".into() };
+        let target = Target::RepoFile { repo: RepoId::from(repo.clone()), branch: branch.clone(), path: "docs/a.md".into() };
         ui.wait("the unsaved draft", |cx| {
             w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).doc_of(&target).is_some_and(|d| d.spec.dirty())).unwrap()
         });
         ui.primary(w, "s");
-        ui.wait("the draft pull request", |cx| {
-            w.read_with(cx, |root, cx| {
-                let ws = root.workspace().unwrap().read(cx);
-                ws.doc_of(&target).and_then(|d| d.spec.review.as_ref()).is_some_and(|r| r.state == ReviewState::Draft)
-            })
-            .unwrap()
+        ui.wait("the save", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).doc_of(&target).is_some_and(|d| !d.spec.dirty())).unwrap()
         });
-        assert_eq!(ui.env.gh.pulls(&repo).len(), 1);
-        let branch = ui.env.gh.pulls(&repo)[0].head.clone();
         assert!(ui.env.gh.file(&repo, &branch, "docs/a.md").unwrap().ends_with("More.\n"));
+        assert_eq!(ui.env.gh.file(&repo, "main", "docs/a.md").as_deref(), Some(A));
+        assert_eq!(ui.env.gh.pulls(&repo).len(), 1);
 
         // New document asks for a title in the Inspector, then opens the new file editing
         // after its heading.

@@ -153,7 +153,7 @@ impl SyncEngine {
         tx.commit().await
     }
 
-    /// Refreshes every file draft of `repo`: its review's state, and GitHub's text where it
+    /// Refreshes every file draft of `repo` with GitHub's text where its branch
     /// moved.
     async fn refresh_drafts(&self, repo: &RepoId, head: &RepoHead) -> Result<()> {
         let Some(live) = self.live() else { return Ok(()) };
@@ -162,7 +162,7 @@ impl SyncEngine {
             store::list::<circular_types::live::Doc>(&mut conn, FILE_DOCS, repo.as_str()).await?
         };
         for doc in docs {
-            if doc.spec.session.is_none() && !doc.spec.review.as_ref().is_some_and(|r| r.open()) {
+            if doc.spec.session.is_none() {
                 continue;
             }
             if let Err(e) = live.refresh_file(self.github(), head, &doc).await {

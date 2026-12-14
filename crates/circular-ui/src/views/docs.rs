@@ -1,10 +1,11 @@
-//! The Docs section (plan 14 §6): the pinned tree and the browser on the left, and the open
-//! document, edited live as a description is, with its outline and linked issues on the right.
+//! The Docs section (plan 14 §6, plan 18): the pinned tree and the browser on the left, and
+//! the open document, with its outline and linked issues on the right.
 //!
 //! A document is a Markdown file in one of the workspace's docs repos. Only those under a
 //! pinned folder are mirrored, listed by title and searched (D139); any other opens from the
-//! browser. Saving, creating, moving and deleting all commit on the file's review branch
-//! (D137, D140).
+//! browser. A document reads as published, on the default branch, or as an open pull request
+//! has it (D181). It is edited live only inside a pull request: Edit opens one first, and
+//! saving, creating, moving and deleting all commit on its branch (D179, D140).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -12,8 +13,9 @@ use std::sync::Arc;
 
 use circular_client::Replica;
 use circular_types::api::{EntryKind, FileRead, TreeEntry};
-use circular_types::document::{Heading, Reference};
-use circular_types::live::{CheckState, Review, ReviewState, Target};
+use circular_types::document::{Heading, REVIEW_PREFIX, Reference};
+use circular_types::live::{CheckState, Target};
+use circular_types::pull::{Mergeable, PullHead, PullState, ReviewDecision};
 use circular_types::{DocsConfig, Document, DocumentId, IssueId, RepoId, Role, Slug};
 use gpui::{
     AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -28,7 +30,7 @@ use metor_gpui::{
 
 use crate::app::{History, navigate, navigate_with};
 use crate::platform;
-use crate::route::{DocPath, Route};
+use crate::route::{DocPath, IssuePath, PullView, Route};
 use crate::session::Session;
 use crate::settings::{DOCS_TREE_WIDTH, Settings};
 use crate::views::common::{Ease, SMALL, TEXT, draft_mark, icon_action, page_bar, release_outside};
@@ -56,10 +58,21 @@ enum Pending {
     Delete { repo: RepoId, path: String },
 }
 
+/// Where the editor opens once a page's text is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditAt {
+    /// At the end, as Edit does.
+    End,
+    /// After the heading's line, where a new document's body starts.
+    AfterHeading,
+}
+
 /// The open file.
 struct Page {
     repo: RepoId,
     path: String,
+    /// The pull request whose text the page shows, by number; `None` is the published text.
+    pr: Option<u64>,
     /// The file as read, or why it couldn't be.
     read: Option<Result<FileRead, String>>,
     /// The mirror's version the read follows, to read again when a push changes it.
@@ -72,8 +85,8 @@ struct Page {
     scroll: ScrollHandle,
     /// Where to scroll once the text is laid out: a byte offset, as a search hit's section.
     scroll_to: Option<usize>,
-    /// Opens the editor once the text is read: a new document starts after its heading.
-    edit_on_read: bool,
+    /// Opens the editor once the text is read, and where.
+    edit_on_read: Option<EditAt>,
     _load: Task<()>,
 }
 
@@ -92,11 +105,14 @@ pub struct DocsView {
     open: HashSet<(RepoId, String)>,
     page: Option<Page>,
     pending: Vec<Pending>,
-    /// Files deleted on their review branch, listed struck through until the review merges.
+    /// Files deleted in a pull request, listed struck through until it merges.
     deleted: HashSet<(RepoId, String)>,
     overlay: Option<Entity<Inspector>>,
-    /// A file just created, which opens editing once the route reaches it.
-    edit_next: Option<(RepoId, String)>,
+    /// A file just created or given a pull request, which opens editing once the route
+    /// reaches it.
+    edit_next: Option<(RepoId, String, EditAt)>,
+    /// The file whose pull request is being opened for an edit (D179), shown at once.
+    opening: Option<(RepoId, String)>,
     /// The outline column sliding open or shut, with the issue's properties column.
     outline: Ease,
     /// The pinned tree sliding open or shut.
@@ -130,6 +146,7 @@ impl DocsView {
             deleted: HashSet::new(),
             overlay: None,
             edit_next: None,
+            opening: None,
             outline: Ease::default(),
             tree_open: Ease::default(),
             tree_drag: None,
@@ -146,6 +163,31 @@ impl DocsView {
     /// The open file's repo and path.
     pub fn file(&self) -> Option<(&RepoId, &str)> {
         self.page.as_ref().map(|p| (&p.repo, p.path.as_str()))
+    }
+
+    /// The pull request whose text the open file shows, by number; `None` is the published
+    /// text (D181).
+    pub fn pr(&self) -> Option<u64> {
+        self.page.as_ref().and_then(|p| p.pr)
+    }
+
+    /// The pinned tree's documents, as it lists them: each title, or a file name for one only
+    /// pull requests have (D180), with the open pull requests its pill counts.
+    pub fn listed(&self, cx: &App) -> Vec<(String, Vec<u64>)> {
+        let w = self.workspace.read(cx);
+        let Some(docs) = w.docs() else {
+            return Vec::new();
+        };
+        let replica = &w.replica;
+        let mut rows: Vec<(String, Vec<u64>)> = replica
+            .documents
+            .values()
+            .filter(|d| docs.covers(&d.spec.repo))
+            .map(|d| (d.spec.title.clone(), replica.doc_pulls(&d.spec.repo, &d.spec.path).iter().map(|p| p.spec.number).collect()))
+            .collect();
+        rows.extend(replica.pull_documents(docs).into_iter().map(|d| (stem(&d.path).to_owned(), d.pulls)));
+        rows.sort();
+        rows
     }
 
     /// The open file's text as shown: the live draft once joined, else as read.
@@ -183,13 +225,13 @@ impl DocsView {
         self.unresolved = at.as_ref().is_some_and(|at| repo_id(&self.workspace.read(cx).replica, &at.owner, &at.repo).is_none());
         let file = at.filter(DocPath::is_file).and_then(|at| {
             let repo = repo_id(&self.workspace.read(cx).replica, &at.owner, &at.repo)?;
-            Some((repo, at.path))
+            Some((repo, at.path, at.pr))
         });
-        if self.page.as_ref().map(|p| (&p.repo, &p.path)) != file.as_ref().map(|(r, p)| (r, p)) {
+        if self.page.as_ref().map(|p| (&p.repo, &p.path, p.pr)) != file.as_ref().map(|(r, p, n)| (r, p, *n)) {
             if let Some(mut page) = self.page.take() {
                 page.text.leave(cx);
             }
-            self.page = file.map(|(repo, path)| self.open_page(repo, path, cx));
+            self.page = file.map(|(repo, path, pr)| self.open_page(repo, path, pr, cx));
         }
         if let Some((repo, folder)) = self.folder(cx) {
             self.load(&repo, &folder, cx);
@@ -213,8 +255,13 @@ impl DocsView {
         }
     }
 
-    fn open_page(&mut self, repo: RepoId, path: String, cx: &mut Context<Self>) -> Page {
-        let target = Target::RepoFile { repo: repo.clone(), branch: String::new(), path: path.clone() };
+    fn open_page(&mut self, repo: RepoId, path: String, pr: Option<u64>, cx: &mut Context<Self>) -> Page {
+        // A pull request's branch is known before the read when the replica has it.
+        let branch = pr
+            .and_then(|n| self.workspace.read(cx).replica.pull_numbered(&repo, n))
+            .map(|p| p.spec.head.name.clone())
+            .unwrap_or_default();
+        let target = Target::RepoFile { repo: repo.clone(), branch, path: path.clone() };
         let links: LinkHandler = {
             let view = cx.entity().downgrade();
             Rc::new(move |url, window, cx| view.update(cx, |v, cx| v.follow_link(url, window, cx)).unwrap_or(false))
@@ -228,12 +275,13 @@ impl DocsView {
         let text = LiveText::new(self.workspace.clone(), target, "Write something…", cx)
             .with_links(links)
             .with_spelling(spelling);
-        let read_at = self.mirror(&repo, &path, cx).map_or(0, |d| d.version);
-        let edit_on_read = self.edit_next.take_if(|(r, p)| r == &repo && p == &path).is_some();
+        let read_at = self.read_version(&repo, &path, pr, cx);
+        let edit_on_read = self.edit_next.take_if(|(r, p, _)| r == &repo && p == &path && pr.is_some()).map(|(_, _, at)| at);
         Page {
-            _load: self.read_file(&repo, &path, cx),
+            _load: self.read_file(&repo, &path, pr, cx),
             repo,
             path,
+            pr,
             read: None,
             read_at,
             text,
@@ -246,38 +294,61 @@ impl DocsView {
         }
     }
 
-    fn read_file(&self, repo: &RepoId, path: &str, cx: &mut Context<Self>) -> Task<()> {
+    /// What the page's read follows, to read again when it changes: the mirror's version for
+    /// the published text, the pull request's version for its text.
+    fn read_version(&self, repo: &RepoId, path: &str, pr: Option<u64>, cx: &App) -> i64 {
+        match pr {
+            Some(n) => self.workspace.read(cx).replica.pull_numbered(repo, n).map_or(0, |p| p.version),
+            None => self.mirror(repo, path, cx).map_or(0, |d| d.version),
+        }
+    }
+
+    fn read_file(&self, repo: &RepoId, path: &str, pr: Option<u64>, cx: &mut Context<Self>) -> Task<()> {
         let (client, ws) = {
             let w = self.workspace.read(cx);
             (w.client.clone(), w.id.clone())
         };
         let (repo, path) = (repo.clone(), path.to_owned());
         cx.spawn(async move |view, cx| {
-            let read = client.read_file(&ws, &repo, &path).await;
+            let read = client.read_file(&ws, &repo, &path, pr).await;
             if let Err(e) = &read
                 && cx.update(|cx| Session::expire(e, cx))
             {
                 return;
             }
-            let _ = view.update(cx, |view, cx| view.file_read(&repo, &path, read.map_err(|e| e.to_string()), cx));
+            let _ = view.update(cx, |view, cx| view.file_read(&repo, &path, pr, read.map_err(|e| e.to_string()), cx));
         })
     }
 
-    fn file_read(&mut self, repo: &RepoId, path: &str, read: Result<FileRead, String>, cx: &mut Context<Self>) {
-        let Some(page) = self.page.as_mut().filter(|p| &p.repo == repo && p.path == path) else {
+    fn file_read(&mut self, repo: &RepoId, path: &str, pr: Option<u64>, read: Result<FileRead, String>, cx: &mut Context<Self>) {
+        if !self.page.as_ref().is_some_and(|p| &p.repo == repo && p.path == path && p.pr == pr) {
             return;
-        };
+        }
+        // A document only pull requests have opens on the first of them (D181).
+        if pr.is_none() && read.is_err() {
+            let first = self.workspace.read(cx).replica.doc_pulls(repo, path).first().map(|p| p.spec.number);
+            if let Some(route) = first.and_then(|n| self.route_to(repo, path, Some(n), cx)) {
+                navigate_with(route, History::Replace, cx);
+                return;
+            }
+        }
+        let Some(page) = self.page.as_mut() else { return };
         if let Ok(read) = &read {
             page.text.target = Target::RepoFile { repo: repo.clone(), branch: read.branch.clone(), path: path.to_owned() };
-            page.text.join_if_live(Some(&read.text), cx);
+            // The published text is never edited, so only a pull request's draft is joined.
+            if pr.is_some() {
+                page.text.join_if_live(Some(&read.text), cx);
+            }
         }
-        let start = page.edit_on_read && read.as_ref().is_ok_and(|r| r.read_only.is_none());
+        let start = page.edit_on_read.take().filter(|_| read.as_ref().is_ok_and(|r| r.read_only.is_none()));
         let text = read.as_ref().ok().map(|r| r.text.clone());
         page.read = Some(read);
-        page.edit_on_read = false;
-        if let (true, Some(text)) = (start, text) {
-            // After the heading's line, where a new document's body starts.
-            let at = text.find('\n').map_or(text.len(), |n| n + 1);
+        if let (Some(at), Some(text)) = (start, text) {
+            let at = match at {
+                EditAt::End => text.len(),
+                // After the heading's line, where a new document's body starts.
+                EditAt::AfterHeading => text.find('\n').map_or(text.len(), |n| n + 1),
+            };
             self.start_editing(Some(at), cx);
         }
         cx.notify();
@@ -317,8 +388,8 @@ impl DocsView {
         .detach();
     }
 
-    /// Reads the open file again when a push changed its mirror and nobody has joined it, and
-    /// brings an open editor up to the draft.
+    /// Reads the open file again when a push changed what it shows and nobody has joined it,
+    /// and brings an open editor up to the draft.
     fn workspace_changed(&mut self, cx: &mut Context<Self>) {
         if self.unresolved {
             let at = self.at.take();
@@ -328,17 +399,17 @@ impl DocsView {
             cx.notify();
             return;
         };
-        let version = self.mirror(&page.repo, &page.path, cx).map_or(0, |d| d.version);
+        let version = self.read_version(&page.repo, &page.path, page.pr, cx);
         let page = self.page.as_mut().expect("checked above");
         page.text.follow(cx);
-        if let Some(Ok(read)) = &page.read {
+        if let (Some(_), Some(Ok(read))) = (page.pr, &page.read) {
             let text = read.text.clone();
             page.text.join_if_live(Some(&text), cx);
         }
         if version > page.read_at && !page.text.joined() {
             page.read_at = version;
-            let (repo, path) = (page.repo.clone(), page.path.clone());
-            let load = self.read_file(&repo, &path, cx);
+            let (repo, path, pr) = (page.repo.clone(), page.path.clone(), page.pr);
+            let load = self.read_file(&repo, &path, pr, cx);
             if let Some(page) = &mut self.page {
                 page._load = load;
             }
@@ -386,15 +457,16 @@ impl DocsView {
             return false;
         };
         if Document::is_markdown(&target) {
-            let at = DocPath { owner: repo.spec.owner.clone(), repo: repo.spec.name.clone(), path: target };
-            navigate(Route::Docs { ws: self.slug.clone(), at: Some(at) }, cx);
+            if let Some(route) = self.route_to(&page.repo, &target, None, cx) {
+                navigate(route, cx);
+            }
         } else {
             platform::open_tab(&blob_url(&repo.spec.owner, &repo.spec.name, &self.branch(cx), &target));
         }
         true
     }
 
-    /// The branch the open file was read from: its review's while one is open.
+    /// The branch the open file was read from: its pull request's head, else the default.
     fn branch(&self, cx: &App) -> String {
         let Some(page) = &self.page else {
             return String::new();
@@ -410,8 +482,8 @@ impl DocsView {
         }
     }
 
-    /// Handles a key the root passed on: ⌘S saves the draft, E edits. Returns whether it was
-    /// the view's.
+    /// Handles a key the root passed on: ⌘S saves the draft, and E, or typing on the published
+    /// text, edits (D179). Returns whether it was the view's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(page) = &mut self.page else {
             return false;
@@ -421,37 +493,105 @@ impl DocsView {
             page.text.save(cx);
             return true;
         }
-        if ks.key == "e" && ks.modifiers.number_of_modifiers() == 0 {
+        let plain = ks.modifiers.number_of_modifiers() == 0 || (ks.modifiers.shift && ks.modifiers.number_of_modifiers() == 1);
+        let printable = ks.key_char.as_ref().is_some_and(|c| c.chars().count() == 1 && !c.chars().any(char::is_control));
+        let typed = page.pr.is_none() && plain && printable;
+        if (ks.key == "e" && ks.modifiers.number_of_modifiers() == 0) || typed {
             self.edit(None, window, cx);
             return true;
         }
         false
     }
 
-    /// Opens the editor at `at`, or the end.
+    /// Edits the open file at `at`, or the end: in place on a pull request's text, and on the
+    /// published text by opening, or going to, the document's pull request first (D179).
     pub fn edit(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.start_editing(at, cx)
-            && let Some(page) = &self.page
-        {
-            page.edit_focus.focus(window, cx);
-        }
+        self.begin_edit(at, None, window, cx);
     }
 
-    /// Opens the editor without focusing it yet, as when it waits on the read. Returns
-    /// whether it opened.
+    /// [`Self::edit`], with the pull request's prompt anchored at `anchor`, as a click's.
+    fn begin_edit(&mut self, at: Option<usize>, anchor: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        if page.pr.is_some() {
+            if self.start_editing(at, cx)
+                && let Some(page) = &self.page
+            {
+                page.edit_focus.focus(window, cx);
+            }
+            return;
+        }
+        if !page.read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|r| r.read_only.is_none())) || self.opening.is_some() {
+            return;
+        }
+        let (repo, path) = (page.repo.clone(), page.path.clone());
+        // One pull request per document: one Circular opened goes straight to editing.
+        let ours = self
+            .workspace
+            .read(cx)
+            .replica
+            .doc_pulls(&repo, &path)
+            .into_iter()
+            .find(|p| p.spec.head.name.starts_with(REVIEW_PREFIX))
+            .map(|p| p.spec.number);
+        if let Some(route) = ours.and_then(|n| self.route_to(&repo, &path, Some(n), cx)) {
+            self.edit_next = Some((repo, path, EditAt::End));
+            navigate(route, cx);
+            return;
+        }
+        let title = self.mirror(&repo, &path, cx).map_or_else(|| stem(&path).to_owned(), |d| d.spec.title.clone());
+        let view = cx.entity().downgrade();
+        let submit = move |title: String, cx: &mut App| {
+            let (repo, path) = (repo.clone(), path.clone());
+            let _ = view.update(cx, |v, cx| v.open_pull(repo, path, title, cx));
+        };
+        let header = "Open a pull request to edit".to_owned();
+        self.prompt(header, "Pull request title…", "Open pull request", format!("Docs: {title}"), submit, anchor, window, cx);
+    }
+
+    /// Opens the pull request `path` is edited in, titled `title`, then edits it there. The
+    /// header says so at once (D103).
+    fn open_pull(&mut self, repo: RepoId, path: String, title: String, cx: &mut Context<Self>) {
+        self.opening = Some((repo.clone(), path.clone()));
+        let task = self.workspace.update(cx, |w, cx| w.open_doc_pull(repo.clone(), path.clone(), title, cx));
+        cx.spawn(async move |view, cx| {
+            let pull = task.await;
+            let _ = view.update(cx, |view, cx| {
+                view.opening = None;
+                if let Some(pull) = pull
+                    && let Some(route) = view.route_to(&repo, &path, Some(pull.number), cx)
+                {
+                    view.edit_next = Some((repo, path, EditAt::End));
+                    navigate(route, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens the editor on a pull request's text without focusing it yet, as when it waits
+    /// on the read. Returns whether it opened.
     fn start_editing(&mut self, at: Option<usize>, cx: &mut Context<Self>) -> bool {
         let shown = self.text(cx);
+        let ended = self.page.as_ref().and_then(|p| Some(self.workspace.read(cx).replica.pull_numbered(&p.repo, p.pr?)?.spec.is_open())) == Some(false);
         let Some(page) = &mut self.page else {
             return false;
         };
         let Some(Ok(read)) = &page.read else {
             return false;
         };
-        if read.read_only.is_some() {
+        if read.read_only.is_some() || page.pr.is_none() {
+            return false;
+        }
+        if ended {
+            Toasts::push(StateTone::Failure, "This pull request has ended, so it can't be edited", cx);
             return false;
         }
         let text = shown.unwrap_or_default();
-        if !page.text.start(&text, at, "You can't push to this repository on GitHub", cx) {
+        if !page.text.start(&text, at, "You can't push to this pull request's branch on GitHub", cx) {
             return false;
         }
         page.editing = true;
@@ -482,9 +622,10 @@ impl DocsView {
         }
     }
 
-    /// A press on the idle text: a task's box toggles, anywhere else edits there.
+    /// A press on a pull request's idle text: a task's box toggles, anywhere else edits there.
+    /// The published text is static until Edit (D179).
     fn press(&mut self, offset: usize, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.page else {
+        let Some(page) = self.page.as_mut().filter(|p| p.pr.is_some()) else {
             return;
         };
         if let Some(at) = page.text.press(offset, clicks, cx) {
@@ -557,9 +698,9 @@ impl DocsView {
             let _ = view.update(cx, |view, cx| {
                 view.pending.retain(|p| *p != pending);
                 if let Some(changed) = changed
-                    && let Some(route) = view.route_to(&repo, &changed.path, cx)
+                    && let Some(route) = view.route_to(&repo, &changed.path, Some(changed.pull.number), cx)
                 {
-                    view.edit_next = Some((repo.clone(), changed.path));
+                    view.edit_next = Some((repo.clone(), changed.path, EditAt::AfterHeading));
                     navigate(route, cx);
                 }
                 cx.notify();
@@ -592,7 +733,8 @@ impl DocsView {
         let pending = Pending::Move { repo: repo.clone(), from: from.clone(), to: to.clone() };
         self.pending.push(pending.clone());
         // The page goes to the new path at once, and back if the move fails.
-        if let Some(route) = self.route_to(&repo, &to, cx) {
+        let pr = self.page.as_ref().and_then(|p| p.pr);
+        if let Some(route) = self.route_to(&repo, &to, pr, cx) {
             navigate_with(route, History::Replace, cx);
         }
         let task = self.workspace.update(cx, |w, cx| w.move_document(repo.clone(), from.clone(), to, cx));
@@ -600,8 +742,8 @@ impl DocsView {
             let changed = task.await;
             let _ = view.update(cx, |view, cx| {
                 view.pending.retain(|p| *p != pending);
-                let path = changed.map_or(from, |c| c.path);
-                if let Some(route) = view.route_to(&repo, &path, cx) {
+                let (path, pr) = changed.map_or((from, pr), |c| (c.path, Some(c.pull.number)));
+                if let Some(route) = view.route_to(&repo, &path, pr, cx) {
                     navigate_with(route, History::Replace, cx);
                 }
                 cx.notify();
@@ -611,14 +753,14 @@ impl DocsView {
         cx.notify();
     }
 
-    /// Asks once, then deletes the open file on its review branch.
+    /// Asks once, then deletes the open file in its pull request.
     pub fn delete_document(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = &self.page else {
             return;
         };
         let (repo, path) = (page.repo.clone(), page.path.clone());
         let label = format!("Delete {}", file_name(&path));
-        let choices = vec![Choice::new("delete", label).hint("on its review branch")];
+        let choices = vec![Choice::new("delete", label).hint("in its pull request")];
         let on_pick = move |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
             if pick == Pick::Chose("delete".into()) {
                 view.remove(repo.clone(), path.clone(), cx);
@@ -633,7 +775,7 @@ impl DocsView {
         let pending = Pending::Delete { repo: repo.clone(), path: path.clone() };
         self.pending.push(pending.clone());
         let folder = parent(&path).to_owned();
-        if let Some(route) = self.route_to(&repo, &folder, cx) {
+        if let Some(route) = self.route_to(&repo, &folder, None, cx) {
             navigate(route, cx);
         }
         let task = self.workspace.update(cx, |w, cx| w.delete_document(repo.clone(), path.clone(), cx));
@@ -651,10 +793,10 @@ impl DocsView {
         cx.notify();
     }
 
-    /// The route to `path` in `repo`.
-    fn route_to(&self, repo: &RepoId, path: &str, cx: &App) -> Option<Route> {
+    /// The route to `path` in `repo`, as pull request `pr` has it or as published.
+    fn route_to(&self, repo: &RepoId, path: &str, pr: Option<u64>, cx: &App) -> Option<Route> {
         let r = self.workspace.read(cx).replica.repos.get(repo)?;
-        let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: path.to_owned() };
+        let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: path.to_owned(), pr };
         Some(Route::Docs { ws: self.slug.clone(), at: Some(at) })
     }
 
@@ -705,7 +847,11 @@ impl DocsView {
 
     /// A misspelled word's menu, at the right-click.
     fn open_spelling(&mut self, misspelling: Misspelling, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let choices = LiveText::spelling_choices(&misspelling);
+        let mut choices = LiveText::spelling_choices(&misspelling);
+        // The published text takes no fixes; it is edited only in a pull request (D179).
+        if self.page.as_ref().is_some_and(|p| p.pr.is_none()) {
+            choices.retain(|c| c.id == "add");
+        }
         let on_pick = move |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
             if let Pick::Chose(id) = pick {
                 view.spelling_pick(&misspelling, &id, cx);
@@ -716,9 +862,10 @@ impl DocsView {
         cx.notify();
     }
 
-    /// Does what the pick `id` in a misspelling's menu says: a fix, or adding the word.
+    /// Does what the pick `id` in a misspelling's menu says: a fix, or adding the word. The
+    /// published text takes no fixes (D179).
     pub fn spelling_pick(&mut self, misspelling: &Misspelling, id: &str, cx: &mut Context<Self>) {
-        if let Some(page) = &mut self.page {
+        if let Some(page) = self.page.as_mut().filter(|p| p.pr.is_some() || id == "add") {
             page.text.spelling_pick(misspelling, id, cx);
         }
         cx.notify();
@@ -784,6 +931,40 @@ impl DocsView {
             }
         };
         let menu = menu::open(choices, menu::Spec { kind: Kind::One, placeholder: "Folder…", at: Some(at) }, on_pick, Self::close, window, cx);
+        self.overlay = Some(menu);
+        cx.notify();
+    }
+
+    /// The switcher's menu, at the click: the published text, then each open pull request
+    /// that has the file (D181).
+    fn open_switcher(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let (repo, path, shown) = (page.repo.clone(), page.path.clone(), page.pr);
+        let replica = &self.workspace.read(cx).replica;
+        let mut choices = vec![Choice::new("published", "Published").hint("default branch").checked(shown.is_none())];
+        let mut numbers: Vec<u64> = Vec::new();
+        for pull in replica.doc_pulls(&repo, &path) {
+            let n = pull.spec.number;
+            numbers.push(n);
+            let hint = if pull.spec.draft { "draft" } else { "open" };
+            choices.push(Choice::new(format!("pr-{n}"), format!("#{n} {}", pull.spec.title)).hint(hint).checked(shown == Some(n)));
+        }
+        // A pull request that ended still lists while its page is open.
+        if let Some(n) = shown.filter(|n| !numbers.contains(n)) {
+            choices.push(Choice::new(format!("pr-{n}"), format!("#{n}")).checked(true));
+        }
+        let on_pick = move |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            let Pick::Chose(id) = pick else {
+                return;
+            };
+            let pr = id.strip_prefix("pr-").and_then(|n| n.parse().ok());
+            if let Some(route) = view.route_to(&repo, &path, pr, cx) {
+                navigate(route, cx);
+            }
+        };
+        let menu = menu::open(choices, menu::Spec { kind: Kind::One, placeholder: "Show…", at: Some(at) }, on_pick, Self::close, window, cx);
         self.overlay = Some(menu);
         cx.notify();
     }
@@ -874,14 +1055,17 @@ impl DocsView {
             .gap(px(1.0))
             .child(group_heading("Pinned", cx));
 
-        // Pinned: repos, then pinned folders, then documents by title (D139).
+        // Pinned: repos, then pinned folders, then documents by title (D139), then those only
+        // open pull requests have (D180).
+        let proposed = replica.pull_documents(&docs);
         let mut any = false;
         for (repo, folders) in &docs.repos {
             let Some(r) = replica.repos.get(repo) else { continue };
             let mut documents: Vec<&circular_types::Object<Document>> =
                 replica.documents.values().filter(|d| &d.spec.repo == repo).collect();
+            let proposed: Vec<&circular_client::PullDocument> = proposed.iter().filter(|d| &d.repo == repo).collect();
             let creating: Vec<&Pending> = self.pending.iter().filter(|p| matches!(p, Pending::Create { repo: r, .. } if r == repo)).collect();
-            if documents.is_empty() && creating.is_empty() {
+            if documents.is_empty() && creating.is_empty() && proposed.is_empty() {
                 continue;
             }
             any = true;
@@ -892,8 +1076,9 @@ impl DocsView {
             for folder in folders {
                 let inside = |path: &str| folder.is_empty() || path.starts_with(&format!("{folder}/"));
                 let docs_here: Vec<_> = documents.iter().filter(|d| inside(&d.spec.path)).collect();
+                let proposed_here: Vec<_> = proposed.iter().filter(|d| inside(&d.path)).collect();
                 let new_here: Vec<_> = creating.iter().filter(|p| matches!(p, Pending::Create { folder: f, .. } if inside(&format!("{f}/x")))).collect();
-                if docs_here.is_empty() && new_here.is_empty() {
+                if docs_here.is_empty() && new_here.is_empty() && proposed_here.is_empty() {
                     continue;
                 }
                 let name = if folder.is_empty() { "/".to_owned() } else { format!("{folder}/") };
@@ -902,17 +1087,31 @@ impl DocsView {
                     let key = (repo.clone(), d.spec.path.clone());
                     let active = open_path.as_ref() == Some(&key);
                     let struck = self.deleted.contains(&key) || self.pending.iter().any(|p| matches!(p, Pending::Delete { repo: r, path } if r == repo && path == &d.spec.path));
-                    let target = Target::RepoFile { repo: repo.clone(), branch: String::new(), path: d.spec.path.clone() };
-                    let doc = w.doc_of(&target);
-                    let mark = doc.and_then(|doc| draft_mark(replica, doc, &theme));
-                    let pr = doc.and_then(|doc| doc.spec.review.as_ref()).filter(|r| r.open()).map(|r| r.number);
-                    let route = self.route_to(repo, &d.spec.path, cx);
+                    let mark = draft_of(replica, repo, &d.spec.path).and_then(|doc| draft_mark(replica, doc, &theme));
+                    let pulls: Vec<u64> = replica.doc_pulls(repo, &d.spec.path).iter().map(|p| p.spec.number).collect();
+                    let route = self.route_to(repo, &d.spec.path, None, cx);
                     let id = SharedString::from(format!("pinned-{}", d.id));
                     col = col.child(
                         tree_row(id, 2, Icon::Outline, d.spec.title.clone(), active, cx)
                             .when(struck, |row| row.line_through().text_color(theme.text_tertiary))
                             .children(mark)
-                            .children(pr.map(|n| pr_pill(n, cx)))
+                            .children(pr_pill(&pulls, cx))
+                            .on_click(move |_, _, cx| {
+                                if let Some(route) = route.clone() {
+                                    navigate(route, cx);
+                                }
+                            }),
+                    );
+                }
+                for d in proposed_here {
+                    let active = open_path.as_ref().is_some_and(|(r, p)| r == repo && p == &d.path);
+                    let mark = draft_of(replica, repo, &d.path).and_then(|doc| draft_mark(replica, doc, &theme));
+                    let route = self.route_to(repo, &d.path, d.pulls.first().copied(), cx);
+                    let id = SharedString::from(format!("proposed-{repo}-{}", d.path));
+                    col = col.child(
+                        tree_row(id, 2, Icon::Outline, stem(&d.path).to_owned(), active, cx)
+                            .children(mark)
+                            .children(pr_pill(&d.pulls, cx))
                             .on_click(move |_, _, cx| {
                                 if let Some(route) = route.clone() {
                                     navigate(route, cx);
@@ -1003,7 +1202,7 @@ impl DocsView {
                         EntryKind::Folder => self.browse(col, repo, &entry.name, &entry.path, depth + 1, docs, open_path, cx),
                         EntryKind::Markdown => {
                             let active = open_path.is_some_and(|(r, p)| r == repo && p == &entry.path);
-                            let route = self.route_to(repo, &entry.path, cx);
+                            let route = self.route_to(repo, &entry.path, None, cx);
                             let id = SharedString::from(format!("browse-{repo}-{}", entry.path));
                             col.child(tree_row(id, depth + 1, Icon::Outline, entry.name.clone(), active, cx).on_click(move |_, _, cx| {
                                 if let Some(route) = route.clone() {
@@ -1054,7 +1253,7 @@ impl DocsView {
             walked = join(&walked, part);
             let last = ix + 1 == parts.len();
             let label = if part.is_empty() { format!("{}/{}", at.owner, at.repo) } else { (*part).to_owned() };
-            let to = DocPath { path: walked.clone(), ..at.clone() };
+            let to = DocPath { path: walked.clone(), pr: None, ..at.clone() };
             let ws = self.slug.clone();
             if ix > 0 {
                 crumbs.push(div().flex_none().text_color(theme.text_tertiary).child("/").into_any_element());
@@ -1096,13 +1295,47 @@ impl DocsView {
                     }))
                     .into_any_element(),
             );
-            if let Some(review) = page.text.doc(cx).and_then(|d| d.spec.review.clone()) {
-                let (text, tone) = review_text(&review);
-                let url = review.url.clone();
+            // The pull request shown: its state, which opens its page there (D182).
+            let repo = w.replica.repos.get(&page.repo);
+            let shown = page.pr.and_then(|n| w.replica.pull_numbered(&page.repo, n));
+            if let (Some(pull), Some(r)) = (shown, repo) {
+                let (text, tone) = pull_status(&pull.spec);
+                let route = Route::Pull {
+                    ws: self.slug.clone(),
+                    pull: IssuePath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), number: pull.spec.number },
+                    view: PullView::Overview,
+                };
                 controls.push(
                     header_link("review", text, cx)
                         .when_some(tone, |l, tone| l.text_color(theme.state_color(tone)))
-                        .on_click(move |_, _, _| platform::open_tab(&url))
+                        .on_click(move |_, _, cx| navigate(route.clone(), cx))
+                        .into_any_element(),
+                );
+            }
+            // The switcher between the published text and each open pull request's (D181).
+            let pulls = w.replica.doc_pulls(&page.repo, &page.path).len();
+            if pulls > 0 || page.pr.is_some() {
+                let label = match page.pr {
+                    Some(n) => format!("#{n} ▾"),
+                    None if pulls == 1 => "1 open PR ▾".to_owned(),
+                    None => format!("{pulls} open PRs ▾"),
+                };
+                controls.push(
+                    header_link("doc-pulls", label, cx)
+                        .on_click(cx.listener(|view, e: &gpui::ClickEvent, window, cx| view.open_switcher(e.position(), window, cx)))
+                        .into_any_element(),
+                );
+            }
+            let readable = page.read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|r| r.read_only.is_none()));
+            if readable {
+                let opening = self.opening.as_ref().is_some_and(|(r, p)| r == &page.repo && p == &page.path);
+                let label = if opening { "Opening a pull request…" } else { "Edit" };
+                controls.push(
+                    header_link("edit-doc", label.to_owned(), cx)
+                        .when(page.editing || opening, |l| l.text_color(theme.text_tertiary))
+                        .on_click(cx.listener(|view, e: &gpui::ClickEvent, window, cx| {
+                            view.begin_edit(None, Some(e.position()), window, cx);
+                        }))
                         .into_any_element(),
                 );
             }
@@ -1162,7 +1395,7 @@ impl DocsView {
                         EntryKind::Markdown => (Icon::Outline, false),
                         EntryKind::File => (Icon::Entity, true),
                     };
-                    let route = self.route_to(&repo, &entry.path, cx);
+                    let route = self.route_to(&repo, &entry.path, None, cx);
                     let url = self.workspace.read(cx).replica.repos.get(&repo).map(|r| tree_url(&r.spec.owner, &r.spec.name, &entry.path));
                     let kind = entry.kind;
                     tree_row(id, 0, icon, entry.name.clone(), false, cx)
@@ -1478,18 +1711,32 @@ impl InspectorRow for Prompt {
     }
 }
 
-/// What a review header says (plan 14 §6.1), and its tone when it is a problem or done.
-fn review_text(r: &Review) -> (String, Option<StateTone>) {
-    let n = r.number;
-    match r.state {
-        ReviewState::Merged => (format!("Merged in #{n}"), Some(StateTone::Success)),
-        ReviewState::Closed => (format!("#{n} was closed"), None),
-        _ if r.mergeable == Some(false) => ("Has conflicts".to_owned(), Some(StateTone::Failure)),
-        _ if r.checks == Some(CheckState::Failing) => ("Checks failing".to_owned(), Some(StateTone::Failure)),
-        _ if r.approved => ("Approved".to_owned(), Some(StateTone::Success)),
-        ReviewState::Draft => (format!("Draft PR #{n}"), None),
-        ReviewState::Open => (format!("In review #{n}"), None),
+/// What a document's pull request says in its header (plan 14 §6.1, D182), and its tone when
+/// it is a problem or done.
+fn pull_status(p: &PullHead) -> (String, Option<StateTone>) {
+    let n = p.number;
+    let failing = p.checks.as_ref().is_some_and(|c| c.state == CheckState::Failing);
+    match p.state {
+        PullState::Merged => (format!("Merged in #{n}"), Some(StateTone::Success)),
+        PullState::Closed => (format!("#{n} was closed"), None),
+        PullState::Open if p.mergeable == Mergeable::Conflicting => ("Has conflicts".to_owned(), Some(StateTone::Failure)),
+        PullState::Open if failing => ("Checks failing".to_owned(), Some(StateTone::Failure)),
+        PullState::Open if p.review_decision == Some(ReviewDecision::Approved) => ("Approved".to_owned(), Some(StateTone::Success)),
+        PullState::Open if p.draft => (format!("Draft PR #{n}"), None),
+        PullState::Open => (format!("In review #{n}"), None),
     }
+}
+
+/// A file's name without its folder or extension: how a document only a pull request has
+/// is listed before it is mirrored.
+fn stem(path: &str) -> &str {
+    let name = file_name(path);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// A live draft of `path` in `repo` with unsaved edits, on whichever branch.
+fn draft_of<'a>(replica: &'a Replica, repo: &RepoId, path: &str) -> Option<&'a circular_types::Object<circular_types::live::Doc>> {
+    replica.docs.values().find(|d| d.spec.dirty() && matches!(&d.spec.target, Target::RepoFile { repo: r, path: p, .. } if r == repo && p == path))
 }
 
 /// The id of `owner/name` among the replica's repos.
@@ -1510,7 +1757,7 @@ fn find_issue(replica: &Replica, repo: &RepoId, number: u64) -> Option<IssueId> 
 pub fn document_route(slug: &Slug, replica: &Replica, id: &DocumentId) -> Option<Route> {
     let d = replica.documents.get(id)?;
     let r = replica.repos.get(&d.spec.repo)?;
-    let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: d.spec.path.clone() };
+    let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: d.spec.path.clone(), pr: None };
     Some(Route::Docs { ws: slug.clone(), at: Some(at) })
 }
 
@@ -1615,19 +1862,26 @@ fn tree_row(id: impl Into<gpui::ElementId>, depth: usize, icon: Icon, label: Str
         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
 }
 
-/// A document's open review, as a small pill with its number.
-fn pr_pill(number: u64, cx: &App) -> AnyElement {
+/// The open pull requests a document is in, as a small pill: `In #12`, or how many.
+fn pr_pill(numbers: &[u64], cx: &App) -> Option<AnyElement> {
+    let text = match numbers {
+        [] => return None,
+        [n] => format!("In #{n}"),
+        many => format!("In {} PRs", many.len()),
+    };
     let theme = theme(cx);
-    div()
-        .flex_none()
-        .px(px(4.0))
-        .rounded(px(metor_gpui::row::PILL_RADIUS))
-        .border_1()
-        .border_color(theme.border_primary)
-        .text_size(px(SMALL))
-        .text_color(theme.text_secondary)
-        .child(format!("#{number}"))
-        .into_any_element()
+    Some(
+        div()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(px(metor_gpui::row::PILL_RADIUS))
+            .border_1()
+            .border_color(theme.border_primary)
+            .text_size(px(SMALL))
+            .text_color(theme.text_secondary)
+            .child(text)
+            .into_any_element(),
+    )
 }
 
 fn header_link(id: &'static str, text: String, cx: &App) -> gpui::Stateful<gpui::Div> {
@@ -1681,30 +1935,35 @@ mod tests {
     }
 
     #[test]
-    fn reviews_read_as_the_plan_says() {
-        let mut r = Review {
-            branch: "circular/docs/a".into(),
-            id: "PR_1".into(),
-            number: 12,
-            url: String::new(),
-            state: ReviewState::Draft,
-            mergeable: None,
-            checks: None,
-            approved: false,
-            opened_by: "u".to_owned().into(),
-        };
-        assert_eq!(review_text(&r).0, "Draft PR #12");
-        r.state = ReviewState::Open;
-        assert_eq!(review_text(&r).0, "In review #12");
-        r.approved = true;
-        assert_eq!(review_text(&r).0, "Approved");
-        r.checks = Some(CheckState::Failing);
-        assert_eq!(review_text(&r).0, "Checks failing");
-        r.mergeable = Some(false);
-        assert_eq!(review_text(&r).0, "Has conflicts");
-        r.state = ReviewState::Merged;
-        assert_eq!(review_text(&r).0, "Merged in #12");
-        r.state = ReviewState::Closed;
-        assert_eq!(review_text(&r).0, "#12 was closed");
+    fn pull_requests_read_as_the_plan_says() {
+        let mut p: PullHead = serde_json::from_value(serde_json::json!({
+            "repo": "R_1", "number": 12, "title": "Docs: Sync", "state": "open", "draft": true,
+            "author": "u", "assignees": [], "labels": [],
+            "base": {"name": "main", "oid": "b"}, "head": {"name": "circular/docs/a", "oid": "h"},
+            "revisions": 1, "changed_files": 1, "additions": 1, "deletions": 0,
+            "mergeable": "mergeable", "requests": [], "latest_reviews": [],
+            "threads": {"total": 0, "unresolved": 0}, "closes": [], "comment_count": 0,
+            "github_created_at": "2026-01-01T00:00:00Z", "github_updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .expect("a pull head");
+        assert_eq!(pull_status(&p).0, "Draft PR #12");
+        p.draft = false;
+        assert_eq!(pull_status(&p).0, "In review #12");
+        p.review_decision = Some(ReviewDecision::Approved);
+        assert_eq!(pull_status(&p).0, "Approved");
+        p.checks = Some(circular_types::pull::CheckSummary { state: CheckState::Failing, total: 1, failing: 1, pending: 0, required_failing: 0 });
+        assert_eq!(pull_status(&p).0, "Checks failing");
+        p.mergeable = Mergeable::Conflicting;
+        assert_eq!(pull_status(&p).0, "Has conflicts");
+        p.state = PullState::Merged;
+        assert_eq!(pull_status(&p).0, "Merged in #12");
+        p.state = PullState::Closed;
+        assert_eq!(pull_status(&p).0, "#12 was closed");
+    }
+
+    #[test]
+    fn pills_count_pull_requests() {
+        assert_eq!(stem("docs/design/sync.md"), "sync");
+        assert_eq!(stem("README"), "README");
     }
 }

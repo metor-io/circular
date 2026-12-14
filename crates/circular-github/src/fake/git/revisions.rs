@@ -52,7 +52,7 @@ impl Git {
     }
 
     /// The nearest common ancestor of `a` and `b`.
-    fn merge_base(&self, a: &str, b: &str) -> Option<String> {
+    pub(super) fn merge_base(&self, a: &str, b: &str) -> Option<String> {
         let of_a = self.ancestors(a);
         self.ancestors(b).into_iter().find(|c| of_a.contains(c))
     }
@@ -334,7 +334,7 @@ impl State {
     }
 
     /// Moves a review pull request's head to `commit`, recounting its files as GitHub does.
-    fn move_head(&mut self, pull: &str, commit: &str, forced: bool) {
+    pub(in crate::fake) fn move_head(&mut self, pull: &str, commit: &str, forced: bool) {
         let now = self.tick();
         let base_tip = self.base_tip(pull);
         let p = &self.pr.pulls[pull];

@@ -67,6 +67,7 @@
 3024 pull_head_moved
 3025 thread_outdated
 3026 blob_too_large
+3027 doc_needs_pull
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited

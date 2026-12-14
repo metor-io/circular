@@ -210,6 +210,7 @@ pub fn router(state: AppState) -> Router {
         .route("/workspaces/{ws}/docs", post(files::create))
         .route("/workspaces/{ws}/docs/move", post(files::relocate))
         .route("/workspaces/{ws}/docs/delete", post(files::delete))
+        .route("/workspaces/{ws}/docs/pull", post(files::open_pull))
         .route("/workspaces/{ws}/repos/{repo}/tree", get(files::tree))
         .route("/workspaces/{ws}/repos/{repo}/files", get(files::read))
         .route("/workspaces/{ws}/repos/{repo}/blobs", post(blobs::batch))

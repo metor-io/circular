@@ -197,6 +197,14 @@ impl DocsConfig {
     pub fn covers(&self, repo: &RepoId) -> bool {
         self.enabled && self.repos.contains_key(repo)
     }
+
+    /// Whether `pull` belongs in the replica for the Docs section at `now` (plan 18): it
+    /// edits documents in a covered repo, and is open or ended within
+    /// [`CLOSED_DAYS`](crate::pull::CLOSED_DAYS), so a merged document's page still links it.
+    pub fn includes(&self, pull: &crate::pull::PullHead, now: DateTime<Utc>) -> bool {
+        let window = chrono::Duration::days(i64::from(crate::pull::CLOSED_DAYS));
+        self.covers(&pull.repo) && pull.edits_docs() && pull.ended_at().is_none_or(|t| now - t <= window)
+    }
 }
 
 

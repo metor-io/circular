@@ -31,8 +31,9 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
      ORDER BY o.id";
 
 /// The pull requests in the workspace's replica (plan 16 §6.1): those of its review repos that
-/// are open or ended within `closed_days`, and those that close one of its issues. Binds the
-/// workspace as `$1`.
+/// are open or ended within `closed_days`, those that close one of its issues, and those of its
+/// docs repos that edit documents, open or ended within 14 days (D180). Binds the workspace as
+/// `$1`.
 macro_rules! pulls_in {
     () => {
         $crate::replica::pulls_in!("$1")
@@ -46,6 +47,13 @@ macro_rules! pulls_in {
               OR COALESCE(payload->>'merged_at', payload->>'closed_at')::timestamptz > now() - make_interval(
                    days => (SELECT COALESCE((payload->'reviews'->>'closed_days')::int, 14)
                             FROM objects WHERE type = 'workspace' AND id = ", $ws, "))))
+           OR (payload->>'repo' IN (
+                 SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
+                 WHERE type = 'workspace' AND id = ", $ws, " AND (payload->'docs'->>'enabled')::boolean)
+               AND (jsonb_array_length(COALESCE(payload->'docs', '[]'::jsonb)) > 0
+                 OR payload->'head'->>'name' LIKE 'circular/docs/%')
+               AND (payload->>'state' = 'open'
+                 OR COALESCE(payload->>'merged_at', payload->>'closed_at')::timestamptz > now() - interval '14 days'))
            OR COALESCE(payload->'closes', '[]'::jsonb) ?| ARRAY(
               SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = ", $ws, "))")
     };

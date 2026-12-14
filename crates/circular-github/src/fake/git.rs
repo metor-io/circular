@@ -22,7 +22,6 @@ pub(super) struct Git {
     branches: BTreeMap<(String, String), String>,
     commits: HashMap<String, Commit>,
     blobs: HashMap<String, Vec<u8>>,
-    pulls: BTreeMap<String, Pull>,
     next: u64,
     /// Repos the App may not read or write the contents of.
     pub(super) denied: HashSet<String>,
@@ -60,14 +59,6 @@ pub struct FakePull {
     /// `OPEN`, `CLOSED` or `MERGED`.
     pub state: String,
     pub author: String,
-}
-
-struct Pull {
-    view: FakePull,
-    /// The base commit the head branched from, so a merge applies only the head's changes.
-    fork: String,
-    approved: bool,
-    checks: Option<String>,
 }
 
 fn oid(seed: &[u8]) -> String {
@@ -181,7 +172,8 @@ impl Git {
 
 impl FakeGitHub {
     /// Pushes a file to `branch` of `repo` as `author` (a login or `someone`), creating the
-    /// branch from the default branch if it doesn't exist. Returns the new commit.
+    /// branch from the default branch if it doesn't exist, and moving the open pull requests
+    /// headed there, as a push does. Returns the new commit.
     pub fn push_file(&self, repo: &str, branch: &str, path: &str, contents: &str) -> String {
         let mut s = self.lock();
         let git = &mut s.git;
@@ -191,7 +183,7 @@ impl FakeGitHub {
             git.branches
                 .insert((repo.to_owned(), branch.to_owned()), base);
         }
-        git.commit(
+        let commit = git.commit(
             repo,
             branch,
             None,
@@ -200,7 +192,9 @@ impl FakeGitHub {
             &format!("Update {path}"),
             "someone",
         )
-        .expect("push")
+        .expect("push");
+        s.branch_moved(repo, branch, &commit);
+        commit
     }
 
     /// Deletes a file on `branch` of `repo`.
@@ -233,25 +227,43 @@ impl FakeGitHub {
     /// The pull requests of `repo`, oldest first.
     pub fn pulls(&self, repo: &str) -> Vec<FakePull> {
         let s = self.lock();
-        s.git
+        let mut out: Vec<(u64, FakePull)> = s
+            .pr
             .pulls
-            .values()
-            .filter(|p| p.view.repo == repo)
-            .map(|p| p.view.clone())
-            .collect()
+            .iter()
+            .filter(|(_, p)| p.repo == repo)
+            .map(|(id, p)| {
+                let seq = id.trim_start_matches("PR_fake").parse().unwrap_or(0);
+                let view = FakePull {
+                    id: id.clone(),
+                    repo: p.repo.clone(),
+                    number: p.number,
+                    head: p.head.clone(),
+                    base: p.base.clone(),
+                    title: p.title.clone(),
+                    body: p.body.clone(),
+                    draft: p.draft,
+                    state: p.state.clone(),
+                    author: p.author.clone().unwrap_or_default(),
+                };
+                (seq, view)
+            })
+            .collect();
+        out.sort_by_key(|(seq, _)| *seq);
+        out.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Merges a pull request, as someone does on github.com: the head's changes since it
     /// branched land on the base.
     pub fn merge_pull(&self, id: &str) {
         let mut s = self.lock();
-        let git = &mut s.git;
-        let (repo, head, base, fork) = {
-            let p = &git.pulls[id];
-            (p.view.repo.clone(), p.view.head.clone(), p.view.base.clone(), p.fork.clone())
+        let (repo, base, head, fork) = {
+            let p = &s.pr.pulls[id];
+            (p.repo.clone(), p.base.clone(), p.head_oid.clone(), p.base_oid.clone())
         };
-        let head_commit = git.head(&repo, &head).expect("head");
-        let head_tree = git.commits[&head_commit].tree.clone();
+        let git = &mut s.git;
+        let fork = git.merge_base(&fork, &head).unwrap_or(fork);
+        let head_tree = git.commits[&head].tree.clone();
         let fork_tree = git.commits[&fork].tree.clone();
         let base_head = git.head(&repo, &base).expect("base");
         let mut tree = git.commits[&base_head].tree.clone();
@@ -265,23 +277,16 @@ impl FakeGitHub {
                 tree.remove(path);
             }
         }
-        let title = git.pulls[id].view.title.clone();
-        let commit = git.new_commit(tree, &title, "someone", vec![base_head]);
-        git.branches.insert((repo, base), commit);
-        git.pulls.get_mut(id).expect("pull").view.state = "MERGED".into();
+        let title = s.pr.pulls[id].title.clone();
+        let commit = s.git.new_commit(tree, &title, "someone", vec![base_head]);
+        s.git.branches.insert((repo, base), commit);
+        drop(s);
+        self.with_pr(id, |p| p.state = "MERGED".into());
     }
 
     /// Closes a pull request unmerged.
     pub fn close_pull(&self, id: &str) {
-        self.lock().git.pulls.get_mut(id).expect("pull").view.state = "CLOSED".into();
-    }
-
-    /// Approves a pull request and sets its checks.
-    pub fn review_pull(&self, id: &str, approved: bool, checks: Option<&str>) {
-        let mut s = self.lock();
-        let p = s.git.pulls.get_mut(id).expect("pull");
-        p.approved = approved;
-        p.checks = checks.map(str::to_owned);
+        self.with_pr(id, |p| p.state = "CLOSED".into());
     }
 
     /// Makes GitHub refuse the App's reads and writes of `repo`'s contents.
@@ -297,16 +302,6 @@ impl FakeGitHub {
         json!({"ref": format!("refs/heads/{branch}"),
             "repository": {"node_id": repo, "name": r.name, "owner": {"login": r.owner},
                 "default_branch": default},
-            "installation": {"id": super::INSTALLATION}})
-    }
-
-    /// A `pull_request` delivery's payload for pull request `id`.
-    pub fn pull_payload(&self, id: &str, action: &str) -> Value {
-        let s = self.lock();
-        let p = &s.git.pulls[id].view;
-        json!({"action": action, "pull_request": {"node_id": p.id, "number": p.number,
-                "head": {"ref": p.head}, "base": {"ref": p.base}},
-            "repository": {"node_id": p.repo},
             "installation": {"id": super::INSTALLATION}})
     }
 }
@@ -331,17 +326,6 @@ impl State {
                 let r = &self.repos[id];
                 json!({"__typename": "Repository", "nameWithOwner": format!("{}/{}", r.owner, r.name),
                     "defaultBranchRef": {"name": default, "target": {"oid": head}}})
-            }),
-            "PullRequest" => self.git.pulls.get(id).map(|p| {
-                let v = &p.view;
-                let rollup = p.checks.as_ref().map(|c| json!({"state": c}));
-                json!({"__typename": "PullRequest", "id": v.id, "number": v.number,
-                    "url": format!("https://github.example/pull/{}", v.number),
-                    "state": if v.state == "OPEN" { "OPEN" } else { v.state.as_str() },
-                    "isDraft": v.draft, "mergeable": "MERGEABLE",
-                    "reviewDecision": if p.approved { Some("APPROVED") } else { None },
-                    "headRefName": v.head,
-                    "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}})
             }),
             _ => return None,
         };
@@ -414,34 +398,22 @@ impl State {
             "createPullRequest" => (|| {
                 let repo = s("repositoryId");
                 let (head, base) = (s("headRefName"), s("baseRefName"));
-                let Some(fork) = self.git.head(&repo, &base) else {
+                let Some(base_oid) = self.git.head(&repo, &base) else {
                     return Err(("NOT_FOUND", format!("no branch {base}")));
                 };
-                if self.git.head(&repo, &head).is_none() {
+                let Some(head_oid) = self.git.head(&repo, &head) else {
                     return Err(("NOT_FOUND", format!("no branch {head}")));
+                };
+                if base_oid == head_oid {
+                    return Err(("UNPROCESSABLE", format!("No commits between {base} and {head}")));
                 }
-                let number = 1000 + self.git.pulls.len() as u64 + 1;
-                let id = format!("PR_fake{number}");
-                self.git.pulls.insert(
-                    id.clone(),
-                    Pull {
-                        view: FakePull {
-                            id: id.clone(),
-                            repo,
-                            number,
-                            head,
-                            base,
-                            title: s("title"),
-                            body: s("body"),
-                            draft: input["draft"].as_bool().unwrap_or(false),
-                            state: "OPEN".into(),
-                            author: actor.to_owned(),
-                        },
-                        fork,
-                        approved: false,
-                        checks: None,
-                    },
-                );
+                let number = 1000 + self.pr.pulls.values().filter(|p| p.repo == repo).count() as u64 + 1;
+                let id = self.insert_pr(&repo, number, &s("title"), (&base, base_oid), (&head, head_oid.clone()));
+                let p = self.pr.pulls.get_mut(&id).expect("pull request");
+                p.body = s("body");
+                p.draft = input["draft"].as_bool().unwrap_or(false);
+                p.author = Some(actor.to_owned());
+                self.move_head(&id, &head_oid, false);
                 Ok(json!({"pullRequest": {"id": id}}))
             })(),
             _ => return None,

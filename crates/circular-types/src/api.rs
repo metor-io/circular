@@ -656,7 +656,8 @@ pub enum EntryKind {
     File,
 }
 
-/// `GET …/repos/{repo}/files?path=`: a file's text as its document's branch holds it.
+/// `GET …/repos/{repo}/files?path=&pr=`: a file's text as the default branch holds it, or as
+/// pull request `pr`'s head does (D181).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FileRead {
     /// Its mirror, if it is under a pinned folder.
@@ -665,10 +666,32 @@ pub struct FileRead {
     /// The text with `\n` endings and no byte-order mark.
     pub text: String,
     pub blob: String,
-    /// The branch read: the review branch while one is open, else the default branch.
+    /// The branch read: the pull request's head, else the default branch.
     pub branch: String,
+    /// The pull request read, by number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<crate::document::ReadOnly>,
+}
+
+/// `POST …/docs/pull`: opens the pull request a document is edited in, or answers its open
+/// one (D179).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OpenDocPull {
+    pub repo: RepoId,
+    pub path: String,
+    /// The pull request's title, such as `Docs: Sync`.
+    pub title: String,
+}
+
+/// A document's pull request, as a document command answers it (D179).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DocPull {
+    pub pull: PullId,
+    pub number: u64,
+    /// Its head branch, where the document is edited.
+    pub branch: String,
 }
 
 /// `POST …/docs`: a new document, committed on a new review branch (D140).
@@ -695,12 +718,13 @@ pub struct DeleteDocument {
     pub path: String,
 }
 
-/// What a document command did: the file's live document, with its review.
+/// What a document command did: the file's live document on its pull request's branch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DocumentChanged {
     pub doc: Object<Doc>,
     /// The path the file has now.
     pub path: String,
+    pub pull: DocPull,
 }
 
 /// A repository a picker offers (plan 07 §3.1): one the GitHub App's installation reaches.

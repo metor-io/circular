@@ -219,48 +219,11 @@ impl FakeGitHub {
     /// branch is made from the default branch if it doesn't exist.
     pub fn add_pr(&self, repo: &str, number: u64, title: &str, base: &str, head: &str) -> String {
         let mut s = self.lock();
-        let id = s.next_id("PR");
-        let now = s.tick();
         let file = format!("pr-{number}.txt");
         let (base_oid, head_oid) = s.git.start_branch(repo, base, head, (&file, "1\n"));
-        s.pr.pulls.insert(
-            id.clone(),
-            FakePr {
-                repo: repo.into(),
-                number,
-                title: title.into(),
-                body: String::new(),
-                state: "OPEN".into(),
-                draft: false,
-                author: None,
-                assignees: Vec::new(),
-                labels: Vec::new(),
-                milestone: None,
-                base: base.into(),
-                base_oid,
-                head: head.into(),
-                head_oid,
-                head_repo: Some(repo.into()),
-                changed_files: 1,
-                additions: 1,
-                deletions: 0,
-                mergeable: "MERGEABLE".into(),
-                merge_state: "CLEAN".into(),
-                queue_required: false,
-                maintainer_can_modify: true,
-                requests: Vec::new(),
-                closes: Vec::new(),
-                checks: Vec::new(),
-                queue: None,
-                auto_merge: None,
-                stack: None,
-                created_at: now,
-                updated_at: now,
-                closed_at: None,
-                merged_at: None,
-                merged_by: None,
-            },
-        );
+        let id = s.insert_pr(repo, number, title, (base, base_oid), (head, head_oid));
+        let p = s.pr.pulls.get_mut(&id).expect("pull request");
+        (p.changed_files, p.additions) = (1, 1);
         id
     }
 
@@ -541,6 +504,61 @@ impl FakeGitHub {
             "merge_group": {"base_ref": format!("refs/heads/{branch}")},
             "repository": {"node_id": repo},
             "installation": {"id": INSTALLATION}})
+    }
+}
+
+impl State {
+    /// Stores an open pull request numbered `number` from `head` onto `base`, each with the
+    /// commit it points at, and returns its id.
+    pub(super) fn insert_pr(
+        &mut self,
+        repo: &str,
+        number: u64,
+        title: &str,
+        (base, base_oid): (&str, String),
+        (head, head_oid): (&str, String),
+    ) -> String {
+        let id = self.next_id("PR");
+        let now = self.tick();
+        self.pr.pulls.insert(
+            id.clone(),
+            FakePr {
+                repo: repo.into(),
+                number,
+                title: title.into(),
+                body: String::new(),
+                state: "OPEN".into(),
+                draft: false,
+                author: None,
+                assignees: Vec::new(),
+                labels: Vec::new(),
+                milestone: None,
+                base: base.into(),
+                base_oid,
+                head: head.into(),
+                head_oid,
+                head_repo: Some(repo.into()),
+                changed_files: 0,
+                additions: 0,
+                deletions: 0,
+                mergeable: "MERGEABLE".into(),
+                merge_state: "CLEAN".into(),
+                queue_required: false,
+                maintainer_can_modify: true,
+                requests: Vec::new(),
+                closes: Vec::new(),
+                checks: Vec::new(),
+                queue: None,
+                auto_merge: None,
+                stack: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+                merged_at: None,
+                merged_by: None,
+            },
+        );
+        id
     }
 }
 

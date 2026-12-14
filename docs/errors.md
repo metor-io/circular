@@ -84,6 +84,7 @@
 | CIR-3024 | `pull_head_moved` | 409 | the pull request's head moved since you looked; review what changed, then try again with the new head |
 | CIR-3025 | `thread_outdated` | 409 | the suggestion's lines changed since it was written; ask for a new suggestion on the current revision |
 | CIR-3026 | `blob_too_large` | 413 | the file is over 10 MiB, which Circular never reads; comment on the file as a whole or view it on GitHub |
+| CIR-3027 | `doc_needs_pull` | 409 | a document is edited only inside a pull request; press Edit to open one, then save there |
 
 ## GitHub and sync (4000–4999)
 

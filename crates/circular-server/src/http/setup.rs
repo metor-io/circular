@@ -213,8 +213,9 @@ pub(super) async fn update(
     if remap {
         spawn_sweep(&s, ws);
     }
-    if reviews_changed {
-        // Bootstraps the repos turned on; ones turned off are collected by the next sweep.
+    if reviews_changed || docs_changed {
+        // Bootstraps the review and docs repos (D180); ones turned off are collected by the
+        // next sweep.
         s.sync.bootstrap_reviews(&saved).await?;
     }
     if docs_changed {

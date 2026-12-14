@@ -52,6 +52,10 @@ pub struct PullHead {
     /// How many revisions exist, for "v3".
     #[serde(default)]
     pub revisions: u32,
+    /// The Markdown files the current revision changes (plan 18), so the Docs section lists
+    /// what open pull requests add and change without reading their files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docs: Vec<DocChange>,
     pub changed_files: u32,
     pub additions: u32,
     pub deletions: u32,
@@ -190,6 +194,41 @@ impl PullHead {
     /// Whether `user` has a submitted review.
     pub fn reviewed_by(&self, user: &UserId) -> bool {
         self.latest_reviews.iter().any(|r| &r.author == user)
+    }
+
+    /// Whether it belongs to the Docs section (plan 18): its current revision changes a
+    /// Markdown file, or it is one Circular opened to edit a document, which may not change
+    /// anything yet.
+    pub fn edits_docs(&self) -> bool {
+        !self.docs.is_empty() || self.head.name.starts_with(crate::document::REVIEW_PREFIX)
+    }
+
+    /// Whether its current revision changes `path`.
+    pub fn changes_doc(&self, path: &str) -> Option<&DocChange> {
+        self.docs.iter().find(|d| d.path == path)
+    }
+
+    /// Whether its head branch is in its own repo, so a writer of the repo can push to it.
+    pub fn head_in_repo(&self) -> bool {
+        self.head.repo.as_ref() == Some(&self.repo)
+    }
+}
+
+/// A Markdown file a pull request changes (plan 18).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DocChange {
+    pub path: String,
+    pub status: FileStatus,
+}
+
+impl DocChange {
+    /// The Markdown files among a revision's.
+    pub fn of(files: &[RevisionFile]) -> Vec<Self> {
+        files
+            .iter()
+            .filter(|f| crate::Document::is_markdown(&f.path))
+            .map(|f| Self { path: f.path.clone(), status: f.status })
+            .collect()
     }
 }
 

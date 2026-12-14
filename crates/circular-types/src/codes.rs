@@ -144,6 +144,7 @@ codes! {
     PullHeadMoved = 3024, "pull_head_moved", 409, "the pull request's head moved since you looked; review what changed, then try again with the new head";
     ThreadOutdated = 3025, "thread_outdated", 409, "the suggestion's lines changed since it was written; ask for a new suggestion on the current revision";
     BlobTooLarge = 3026, "blob_too_large", 413, "the file is over 10 MiB, which Circular never reads; comment on the file as a whole or view it on GitHub";
+    DocNeedsPull = 3027, "doc_needs_pull", 409, "a document is edited only inside a pull request; press Edit to open one, then save there";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";
