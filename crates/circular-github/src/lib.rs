@@ -18,7 +18,7 @@ pub mod fake;
 pub use auth::{AppCredentials, Credentials};
 pub use client::{GitHub, Query, TOKEN_INSTALLATION};
 pub use error::GitHubError;
-pub use mutation::{FieldInput, Mutation, MutationError, NewField, Writer};
+pub use mutation::{DraftThread, FieldInput, Mutation, MutationError, NewField, Writer};
 pub use oauth::{OAuthApp, UserTokens};
 pub use secret::Secret;
 pub use webhook::{Delivery, RevisionCause, Signal, WebhookSecret};

@@ -1052,6 +1052,7 @@ fn pull_requests() {
             permission: RepoPermission::Write,
             head: "h1".into(),
             read_at: t("2026-12-03T00:00:00Z"),
+            opened_at: t("2026-12-02T00:00:00Z"),
         },
         envelope(
             "pvw_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
@@ -1063,7 +1064,8 @@ fn pull_requests() {
                                "replies": [{"id": "PRRC_r", "thread": "PRRT_1", "body": "Ok"}]},
                    "can": {"update": true, "merge_as_admin": false, "enable_auto_merge": false,
                            "apply_suggestions": false},
-                   "permission": "write", "head": "h1", "read_at": "2026-12-03T00:00:00Z"}),
+                   "permission": "write", "head": "h1", "read_at": "2026-12-03T00:00:00Z",
+                   "opened_at": "2026-12-02T00:00:00Z"}),
         ),
     );
     golden(

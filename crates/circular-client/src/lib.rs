@@ -17,7 +17,7 @@ pub use backoff::Backoff;
 pub use chart::ChartEdit;
 pub use client::Client;
 pub use error::{Error, Result};
-pub use pending::{IssueView, Pending, PendingId};
+pub use pending::{IssueView, Pending, PendingId, PullEdit};
 pub use replica::{Column, Replica, Snapshot, Table};
 pub use live::{Applied, LiveDoc};
 pub use watch::{Outbox, Watch, WatchEvent};

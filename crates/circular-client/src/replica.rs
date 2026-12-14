@@ -342,6 +342,36 @@ impl Replica {
         changed | self.put_comments(detail.conversation)
     }
 
+    /// Stores what a pull request write answered (plan 16 §9): what GitHub holds now, so it
+    /// can show before the stream brings it.
+    pub fn put_pull_write(&mut self, r: circular_types::PullWriteResult) -> bool {
+        let mut changed = self.full_pull(r.pull);
+        if let Some(v) = r.viewer {
+            changed |= self.put_viewer(v);
+        }
+        for o in r.reviews {
+            changed |= self.deleted.upsert(&mut self.reviews, o).1;
+        }
+        for o in r.threads {
+            changed |= self.deleted.upsert(&mut self.threads, o).1;
+        }
+        for o in r.comments {
+            changed |= self.deleted.upsert(&mut self.review_comments, o).1;
+        }
+        changed
+    }
+
+    /// Stores the caller's viewer of a pull request, read with `GET …/pulls/{id}/viewer`.
+    pub fn put_viewer(&mut self, viewer: Object<PullViewer>) -> bool {
+        self.deleted.upsert(&mut self.viewers, viewer).1
+    }
+
+    /// The caller's own state on `pull`: viewed marks, the pending review and what GitHub lets
+    /// them do (D150).
+    pub fn viewer_of(&self, pull: &PullId) -> Option<&Object<PullViewer>> {
+        self.viewers.values().find(|v| v.spec.pull == *pull)
+    }
+
     /// Forgets a pull request's body, reviews, threads, comments and revisions, when the view
     /// showing it closes. Its head stays.
     pub fn forget_pull(&mut self, pull: &PullId) {
@@ -390,7 +420,7 @@ impl Replica {
         let mut v: Vec<_> = self
             .pulls
             .values()
-            .filter(|p| query.matches_pull(&p.spec))
+            .filter(|p| query.matches_pull_with(&p.spec, self.viewer_of(&p.id).map(|v| &v.spec)))
             .collect();
         v.sort_by_key(|p| std::cmp::Reverse(p.spec.github_updated_at));
         v

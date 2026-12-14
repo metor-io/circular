@@ -178,6 +178,11 @@ impl FakeGitHub {
             .respond_with(git::GitRest(state.clone()))
             .mount(&server)
             .await;
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/repos/[^/]+/[^/]+/pulls/\d+/requested_reviewers$"))
+            .respond_with(pulls::ReviewersRest(state.clone()))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .respond_with(GraphQl(state.clone()))
@@ -1195,6 +1200,13 @@ impl Respond for GraphQl {
             });
             return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
         }
+        if op == "PullViewer" {
+            // As the user: their marks and pending review only.
+            let mut s = self.0.lock().expect("fake lock");
+            let user = s.oauth.access.get(token).cloned();
+            let data = s.answer_viewer(&body["variables"], user.as_deref());
+            return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
+        }
         if op == "BlobsAt" {
             let data = self.0.lock().expect("fake lock").answer_blobs(&body["variables"]);
             return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
@@ -1452,6 +1464,9 @@ impl State {
             ));
         }
         if let Some(done) = self.mutate_git(field, input, actor) {
+            return done;
+        }
+        if let Some(done) = self.mutate_reviews(field, input, actor) {
             return done;
         }
         let s = |k: &str| input[k].as_str().unwrap_or_default().to_owned();

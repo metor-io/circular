@@ -122,6 +122,9 @@ above.
 - `Tx` is the only writer of `objects`, `events` and `field_events`, and the only caller of
   `nextval`. It assigns the xid before the first `nextval`; the watch horizon depends on it.
 - `session` and `user_token` are private: their events carry no payload, enforced by a CHECK.
+- `pull_viewer` is the third class: payload-bearing but owner-routed (D150). The hub sends a
+  viewer only to its owner's streams, for pull requests in their replica; search never indexes
+  it; its deletes carry no payload, so the hub routes them by the ids it sent.
 - Writes to GitHub never store what they sent: they refetch through sync's writers with source
   `circular` and the acting user (plan 05 §1), so the store holds only what GitHub holds.
   The one exception is a move's position key, stored once GitHub accepts the move (D111).

@@ -447,3 +447,43 @@ fn pull_request_filters() {
     assert_eq!(w.run("is:issue"), ["I_1", "I_2", "I_3", "I_4"]);
     assert_eq!(w.run("involves:@me"), ["I_1", "I_3"]);
 }
+
+#[test]
+fn viewed_filter_reads_the_callers_viewer() {
+    use circular_types::pull::{PullHead, PullViewer};
+
+    let w = World::new();
+    let pull: PullHead = from(json!({
+        "repo": "R_core", "number": 9, "title": "Fix", "state": "open", "draft": false,
+        "base": {"name": "main", "oid": "b"}, "head": {"name": "fix", "oid": "h"},
+        "changed_files": 2, "additions": 1, "deletions": 0, "mergeable": "mergeable",
+        "comment_count": 0,
+        "github_created_at": "2026-12-01T00:00:00Z", "github_updated_at": "2026-12-10T00:00:00Z",
+    }));
+    let viewer = |marks: serde_json::Value| -> PullViewer {
+        from(json!({"owner": "U_me", "pull": "PR_1", "viewed": marks,
+                    "can": {"update": true, "merge_as_admin": false, "enable_auto_merge": false,
+                            "apply_suggestions": false},
+                    "permission": "write", "head": "h",
+                    "read_at": "2026-12-10T00:00:00Z", "opened_at": "2026-12-10T00:00:00Z"}))
+    };
+    let all = viewer(json!({"a.rs": "viewed", "b.rs": "viewed"}));
+    let some = viewer(json!({"a.rs": "viewed", "b.rs": "dismissed"}));
+    let none = viewer(json!({"a.rs": "unviewed", "b.rs": "dismissed"}));
+    let ctx = w.ctx();
+    let check = |q: &str, v: Option<&PullViewer>| {
+        Query::parse(q).unwrap().resolve(&ctx).unwrap().matches_pull_with(&pull, v)
+    };
+    assert!(check("viewed:all", Some(&all)));
+    assert!(!check("viewed:all", Some(&some)));
+    assert!(check("viewed:some", Some(&some)));
+    assert!(check("viewed:none", Some(&none)));
+    assert!(check("viewed:none", None));
+    assert!(check("-viewed:all", Some(&some)));
+    // Without the caller's state, nothing counts as viewed.
+    let r = Query::parse("viewed:all").unwrap().resolve(&ctx).unwrap();
+    assert!(!r.matches_pull(&pull));
+    assert!(Query::parse("viewed:maybe").unwrap().resolve(&ctx).is_err());
+    // An issue has no viewed files.
+    assert!(w.run("viewed:none").is_empty());
+}

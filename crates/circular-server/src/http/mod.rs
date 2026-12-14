@@ -9,6 +9,7 @@ mod files;
 mod lookup;
 mod me;
 mod pulls;
+mod reviews;
 mod setup;
 mod search;
 mod signin;
@@ -65,13 +66,15 @@ pub struct AppState {
 impl AppState {
     /// State over `auth` and `sync`, with the config file's default limits.
     pub fn new(pool: PgPool, auth: Auth, sync: SyncEngine) -> Self {
+        let auth = Arc::new(auth);
+        sync.attach_auth(auth.clone());
         Self {
             hub: Hub::new(pool.clone()),
             search: Search::new(pool.clone(), None),
             lookups: Default::default(),
             web: WebAssets::default(),
             pool,
-            auth: Arc::new(auth),
+            auth,
             sync,
             limits: Limits::default(),
         }
@@ -226,7 +229,20 @@ pub fn router(state: AppState) -> Router {
             "/workspaces/{ws}/issues/{id}/comments/{cid}",
             patch(writes::edit_comment).delete(writes::delete_comment),
         )
-        .route("/workspaces/{ws}/pulls/{id}", get(pulls::pull))
+        .route("/workspaces/{ws}/pulls/{id}", get(pulls::pull).patch(reviews::edit_pull))
+        .route("/workspaces/{ws}/pulls/{id}/viewer", get(reviews::viewer))
+        .route("/workspaces/{ws}/pulls/{id}/viewed", put(reviews::mark_viewed))
+        .route("/workspaces/{ws}/pulls/{id}/reviewers", post(reviews::reviewers))
+        .route("/workspaces/{ws}/pulls/{id}/review", delete(reviews::discard))
+        .route("/workspaces/{ws}/pulls/{id}/review/threads", post(reviews::add_thread))
+        .route("/workspaces/{ws}/pulls/{id}/review/submit", post(reviews::submit))
+        .route(
+            "/workspaces/{ws}/pulls/{id}/review/comments/{comment}",
+            patch(reviews::edit_comment).delete(reviews::delete_comment),
+        )
+        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/replies", post(reviews::reply))
+        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/resolve", post(reviews::resolve))
+        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/unresolve", post(reviews::unresolve))
         .route("/workspaces/{ws}/pulls/{id}/detail", get(pulls::detail))
         .route("/workspaces/{ws}/pulls/{id}/checks", get(pulls::checks))
         .route(

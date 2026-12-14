@@ -8,6 +8,8 @@ mod docs;
 pub(crate) use docs::by_path as docs_by_path;
 mod map;
 mod pulls;
+mod review;
+pub(crate) mod viewer;
 mod reconcile;
 pub(crate) mod revisions;
 mod blobs;
@@ -41,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::Result;
+pub use review::Acting;
 pub use store::{Kind, SyncState, Target};
 pub use jobs::JobConfig;
 pub use setup::FoundProject;
@@ -248,6 +251,11 @@ struct Inner {
     live: std::sync::OnceLock<crate::live::Live>,
     /// Pull requests' checks as last read, for 30 s (plan 16 §6.3).
     checks: pulls::ChecksCache,
+    /// Sign-in, for the user tokens per-user reads and writes run with. Set once the server
+    /// starts.
+    auth: std::sync::OnceLock<std::sync::Arc<crate::auth::Auth>>,
+    /// When the viewer poll last ran (plan 16 §8).
+    viewer_poll: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -286,6 +294,8 @@ impl SyncEngine {
                 job_wake: Notify::new(),
                 live: std::sync::OnceLock::new(),
                 checks: std::sync::Mutex::default(),
+                auth: std::sync::OnceLock::new(),
+                viewer_poll: std::sync::Mutex::default(),
             }),
         }
     }
@@ -311,6 +321,11 @@ impl SyncEngine {
     /// Hands sync the live documents, whose file drafts a docs refetch refreshes.
     pub fn attach_live(&self, live: crate::live::Live) {
         let _ = self.inner.live.set(live);
+    }
+
+    /// Hands sync the sign-in state, whose user tokens per-user reads run with (plan 16 §8).
+    pub fn attach_auth(&self, auth: std::sync::Arc<crate::auth::Auth>) {
+        let _ = self.inner.auth.set(auth);
     }
 
     fn live(&self) -> Option<&crate::live::Live> {
@@ -620,6 +635,9 @@ impl SyncEngine {
                 }
                 Signal::Revision { pull, repo, head, cause } => {
                     if pulls::in_scope(conn, &mut scope, &pull, &repo).await? {
+                        if matches!(cause, circular_github::RevisionCause::Push { .. }) {
+                            viewer::after_push(conn, &circular_types::PullId::from(pull.clone())).await?;
+                        }
                         let cause = revisions::RevisionCause::from(cause);
                         targets.push(revisions::target(&pull, &head, &cause, installation, &provenance));
                     }
@@ -662,6 +680,9 @@ impl SyncEngine {
         loop {
             if let Err(e) = self.reconcile_due().await {
                 tracing::error!(error = %e, "reconciliation");
+            }
+            if let Err(e) = self.poll_viewers_due().await {
+                tracing::error!(error = %e, "polling pull request viewers");
             }
             tokio::select! {
                 () = cancel.cancelled() => return,

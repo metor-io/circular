@@ -50,6 +50,7 @@ pub(super) async fn snapshot(
             return Err(missing(format!("workspace {ws}")));
         }
     }
+    let caller_user = caller.0.user.clone();
     s.hub.ready().await?;
     // The version is read before the snapshot's transaction starts, so every event at or
     // below it is in the snapshot; newer changes it shows arrive again on the stream and are
@@ -68,7 +69,7 @@ pub(super) async fn snapshot(
         if tx.send(header).await.is_err() {
             return;
         }
-        match replica::read(&mut txn, &ws, &tx).await {
+        match replica::read(&mut txn, &ws, Some(&caller_user), &tx).await {
             Ok(true) => {}
             // Without `end`, the client discards what it got.
             Ok(false) => return,

@@ -1265,3 +1265,85 @@ Small choices made while building revisions and blobs. Flag any that should chan
 - **Client.** `Client::blob` (bytes), `blobs` and `blobs_each` (the NDJSON batch, streamed on
   native and wasm as the snapshot is) and `blob_at`. Revisions arrive in `pull_detail` and, for
   an open pull request, as `AnyEvent::PullRevision` into `Replica::revisions`.
+
+## Implementation notes (phase 3)
+
+Small choices made while building per-user state and the review writes. Flag any that should
+change.
+
+- **`PullViewer.opened_at`** is new beside `read_at`: when the owner last opened the pull
+  request or wrote to it. The poll's "read in the last 7 days" reads it rather than `read_at`,
+  since the poll's own reads move `read_at` and would keep a viewer polled forever. Every read
+  writes a new version, since `read_at` changes; the wire golden gained the field.
+- **The `pull_viewer` target** is keyed `owner:pull` and runs with the owner's token from
+  `Auth`, which `AppState::new` hands sync (`SyncEngine::attach_auth`). `previous` is `open`
+  when the owner opened the pull request, which moves `opened_at`. Without a token the target
+  deletes the viewer and succeeds; a pull request GitHub no longer has deletes it too.
+  `SyncEngine::refresh_viewer` is the one reader, used by the target, the viewer route and every
+  write.
+- **Refresh triggers.** `OpenPull` queues a read when the caller's viewer is missing or older
+  than 10 s. `GET …/viewer` reads inline under the same rule. A `synchronize` (the `Push` cause
+  of `Signal::Revision`) queues one read per owner, delayed `i × 60 s / n`. The poll runs from
+  the schedule loop every 15 minutes (in memory, so a restart runs it at once);
+  `SyncEngine::poll_viewers(cap)` is public for tests, and takes, per owner, the viewers of open
+  pull requests opened in the last 7 days, oldest `read_at` first, at most `cap` (100).
+- **Writes read the viewer again rather than parsing GitHub's answer.** The plan allows the
+  mutation's answer "where it carries enough"; none of them carries the whole pending review,
+  so every write that touches it, and viewed marks, reads `PullViewer` once more with the
+  user's token. A write answers `PullWriteResult { pull, viewer, reviews, threads, comments }`.
+- **Pending comments map to threads and replies** by `replyTo`: a reply to a stored review
+  comment is a `PendingReply` on that comment's thread; a reply to a thread that is itself
+  still a draft, or not yet synced, is left out.
+- **Routing.** The snapshot sends the caller's viewers of pull requests in the replica, after
+  the pull requests (`replica::read` takes the owner; search passes none). A stream keeps the
+  ids of the caller's viewers, since a viewer's delete carries no payload: an update routes when
+  its owner is the caller and its pull request is in the replica, a delete when its id is known.
+- **Lifetime.** `delete_pull` deletes the pull request's viewers, which covers leaving scope
+  (garbage collection) and GitHub deleting it. `revoke_user` deletes the user's. When a
+  `Member` is deleted, the user's viewers of pull requests no workspace they still belong to
+  holds go (`replica::pull_in_any`). `pulls_in!` now takes the workspace expression, so that
+  check runs as one query over every workspace.
+- **Routes.** `GET …/pulls/{id}/viewer`; `PATCH …/pulls/{id}` (`PullPatch`); `PUT
+  …/pulls/{id}/viewed {paths, viewed}` (always a list; one path is a list of one);
+  `POST …/review/threads`; `POST …/threads/{thread}/replies`, `…/resolve`, `…/unresolve`;
+  `PATCH` and `DELETE …/review/comments/{comment}` (a draft's or a submitted comment's);
+  `POST …/review/submit`; `DELETE …/review`; `POST …/reviewers`. All under
+  `/api/v1/workspaces/{ws}/pulls/{id}`, all 404 for a pull request outside the replica, all
+  answering `PullWriteResult`.
+- **The pending review.** A line thread with no pending review is `addPullRequestReview` with
+  `commitOID` the stored head and the thread; a file thread with none starts an empty review,
+  then adds the thread, since `DraftPullRequestReviewThread` has no subject type. A pending
+  reply with none starts an empty review too. Which review is pending is read from GitHub
+  (a viewer refresh) before each of these, not from the stored viewer. Submitting with no
+  pending review needs a body unless it approves.
+- **The commentable check** reads the current revision's file: a path not in it is refused
+  unless the revision's list was truncated, and lines must sit in one hunk (a range across
+  sides checks each end). With no revision recorded, GitHub decides.
+  `line_not_commentable` is CIR-1024 (422), with `{path, line, side}` in `details`.
+- **`PullPatch`.** One aliased batch of `updatePullRequest` (title, body, assignees and labels
+  as whole sets from `SetEdit::applied` on the stored head, milestone), then
+  `convertPullRequestToDraft` or `markPullRequestReadyForReview` and `closePullRequest` or
+  `reopenPullRequest` when they change something. The body's base is checked against a fresh
+  `PullBody` read; on a conflict the server stores what GitHub holds (with the caller's
+  provenance) and answers `edit_conflict` with `{prose, version}`, as issues do. Whatever part
+  of a batch lands is refetched even when another part was refused.
+- **Reviewers.** Removal sends logins (from stored users) and team slugs (from the pull
+  request's requests) to REST `DELETE …/requested_reviewers`; `GitHub::remove_reviewers` does
+  it with the user's token.
+- **Client.** `Client::{pull_viewer, edit_pull, mark_viewed, add_review_thread,
+  reply_to_thread, resolve_thread, edit_review_comment, delete_review_comment, submit_review,
+  discard_review, edit_reviewers}`, and `pull_edit` to send a `PullEdit`. `Replica::viewer_of`,
+  `put_viewer` and `put_pull_write`; `filter_pulls` passes the caller's viewer to `viewed:`,
+  which `Resolved::matches_pull_with` takes (`matches_pull` sees none). The overlay:
+  `Pending::apply_pull(replica, pull, PullEdit, me, now)`, `resolve_pull`, `undo_pull`
+  (patches, reviewers, resolves and viewed marks undo; drafts, submit and discard don't),
+  `touches_pull`, and the views `pull` (head and body), `viewer` (marks and drafts; a draft
+  not yet in GitHub's answer has an id starting `pending_`), `thread` (resolves) and `replies`
+  (immediate replies in flight). An entry drops once the replica reaches every version its
+  answer carried.
+- **The fake.** Pending reviews and their comments are hidden from every read but their
+  author's `PullViewer`; viewed marks are per user and pull request, and a push turns marks on
+  the files it changed into `DISMISSED`; `viewerCan*` is false and permission `READ` for a
+  denied user. It answers every mutation above and REST `DELETE …/requested_reviewers`, and
+  tests read its state with `viewed_marks`, `pending_review`, `review_state`,
+  `review_comments` and `thread_resolved`.

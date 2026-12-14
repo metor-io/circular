@@ -8,6 +8,8 @@ use circular_types::api::{
     FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser, SearchResults, SessionInfo,
     ProjectField, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
+use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewersEdit, SubmitReview};
+use circular_types::{PullId, PullPatch, PullWriteResult, ReviewCommentId, ThreadId};
 use circular_types::{
     BulkPatch, Chart, ChartId, CreateChart, ScheduleRequest, UpdateChart, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
     IssueId, IssuePatch, Object, RepoId, SessionId, UserId, Workflow, Workspace, WorkspaceId,
@@ -537,6 +539,133 @@ impl Client {
             None::<&()>,
         )
         .await
+    }
+
+    // Review state and review writes (plan 16 §8, §9). Each write runs with the caller's own
+    // token and answers what it refetched, for the replica and the `Pending` overlay.
+
+    /// The caller's own state on a pull request: viewed marks, their pending review, and what
+    /// GitHub lets them do. Fails with `user_token_missing` when they must sign in again.
+    pub async fn pull_viewer(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+    ) -> Result<Object<circular_types::pull::PullViewer>> {
+        self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}/viewer"))
+            .await
+    }
+
+    /// Edits a pull request's title, description, assignees, labels, milestone, draft state or
+    /// open state. A description whose base GitHub no longer holds fails with `edit_conflict`.
+    pub async fn edit_pull(&self, ws: &WorkspaceId, id: &PullId, patch: &PullPatch) -> Result<PullWriteResult> {
+        self.call(Method::PATCH, &format!("api/v1/workspaces/{ws}/pulls/{id}"), patch)
+            .await
+    }
+
+    /// Marks files viewed or not viewed, several in one call.
+    pub async fn mark_viewed(&self, ws: &WorkspaceId, id: &PullId, m: &MarkViewed) -> Result<PullWriteResult> {
+        self.call(Method::PUT, &format!("api/v1/workspaces/{ws}/pulls/{id}/viewed"), m)
+            .await
+    }
+
+    /// Adds a draft thread to the caller's pending review, starting one if needed. Lines GitHub
+    /// won't take a comment on fail with `line_not_commentable`.
+    pub async fn add_review_thread(&self, ws: &WorkspaceId, id: &PullId, t: &NewThread) -> Result<PullWriteResult> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/pulls/{id}/review/threads"), t)
+            .await
+    }
+
+    /// Replies in a thread, as a draft in the pending review or at once.
+    pub async fn reply_to_thread(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        thread: &ThreadId,
+        r: &NewReply,
+    ) -> Result<PullWriteResult> {
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/threads/{thread}/replies"),
+            r,
+        )
+        .await
+    }
+
+    /// Resolves a review thread, or with `resolved` false, unresolves it.
+    pub async fn resolve_thread(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        thread: &ThreadId,
+        resolved: bool,
+    ) -> Result<PullWriteResult> {
+        let verb = if resolved { "resolve" } else { "unresolve" };
+        Self::json(self.request(Method::POST, &format!("api/v1/workspaces/{ws}/pulls/{id}/threads/{thread}/{verb}"))?)
+            .await
+    }
+
+    /// Replaces a review comment's text, a draft's or a submitted one's.
+    pub async fn edit_review_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        comment: &ReviewCommentId,
+        body: &str,
+    ) -> Result<PullWriteResult> {
+        let body = CommentBody { body: body.to_owned() };
+        self.call(
+            Method::PATCH,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/review/comments/{comment}"),
+            &body,
+        )
+        .await
+    }
+
+    /// Deletes a review comment, a draft or a submitted one.
+    pub async fn delete_review_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        comment: &ReviewCommentId,
+    ) -> Result<PullWriteResult> {
+        Self::json(self.request(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/review/comments/{comment}"),
+        )?)
+        .await
+    }
+
+    /// Submits the caller's pending review, or with none, a review of only a body.
+    pub async fn submit_review(&self, ws: &WorkspaceId, id: &PullId, s: &SubmitReview) -> Result<PullWriteResult> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/pulls/{id}/review/submit"), s)
+            .await
+    }
+
+    /// Discards the caller's pending review with its drafts.
+    pub async fn discard_review(&self, ws: &WorkspaceId, id: &PullId) -> Result<PullWriteResult> {
+        Self::json(self.request(Method::DELETE, &format!("api/v1/workspaces/{ws}/pulls/{id}/review"))?)
+            .await
+    }
+
+    /// Asks reviewers for a review, or stops asking them.
+    pub async fn edit_reviewers(&self, ws: &WorkspaceId, id: &PullId, e: &ReviewersEdit) -> Result<PullWriteResult> {
+        self.call(Method::POST, &format!("api/v1/workspaces/{ws}/pulls/{id}/reviewers"), e)
+            .await
+    }
+
+    /// Sends one [`PullEdit`](crate::PullEdit), as the overlay shows it, to its route.
+    pub async fn pull_edit(&self, ws: &WorkspaceId, id: &PullId, edit: &crate::PullEdit) -> Result<PullWriteResult> {
+        use crate::PullEdit as E;
+        match edit {
+            E::Patch(p) => self.edit_pull(ws, id, p).await,
+            E::Viewed(m) => self.mark_viewed(ws, id, m).await,
+            E::DraftThread(t) => self.add_review_thread(ws, id, t).await,
+            E::Reply { thread, reply } => self.reply_to_thread(ws, id, thread, reply).await,
+            E::Resolve { thread, resolved } => self.resolve_thread(ws, id, thread, *resolved).await,
+            E::Reviewers(e) => self.edit_reviewers(ws, id, e).await,
+            E::Submit(s) => self.submit_review(ws, id, s).await,
+            E::Discard => self.discard_review(ws, id).await,
+        }
     }
 
     /// One write job; the stream carries them too (D92).

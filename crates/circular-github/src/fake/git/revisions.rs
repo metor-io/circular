@@ -280,6 +280,21 @@ impl FakeGitHub {
 }
 
 impl State {
+    /// The paths a review pull request changes, from its merge base to its head, as its
+    /// `files` connection lists them.
+    pub(in crate::fake) fn pr_paths(&mut self, pull: &str) -> Vec<String> {
+        let head = self.pr.pulls[pull].head_oid.clone();
+        let base_tip = self.base_tip(pull);
+        let Some(fork) = self.git.merge_base(&base_tip, &head) else {
+            return Vec::new();
+        };
+        self.git
+            .changes(&fork, &head)
+            .iter()
+            .filter_map(|f| f["filename"].as_str().map(str::to_owned))
+            .collect()
+    }
+
     /// The tip of a review pull request's base branch.
     fn base_tip(&mut self, pull: &str) -> String {
         let p = &self.pr.pulls[pull];
@@ -296,6 +311,14 @@ impl State {
         self.git.branches.insert((repo, branch), commit.to_owned());
         let fork = self.git.merge_base(&base_tip, commit).expect("merge base");
         let files = self.git.changes(&fork, commit);
+        // GitHub resets viewed marks on the files a push changes.
+        let pushed: Vec<String> = self
+            .git
+            .changes(&before, commit)
+            .iter()
+            .filter_map(|f| f["filename"].as_str().map(str::to_owned))
+            .collect();
+        self.pr.dismiss_viewed(pull, &pushed);
         let count = |k: &str| files.iter().map(|f| f[k].as_u64().unwrap_or(0)).sum::<u64>();
         let p = self.pr.pulls.get_mut(pull).expect("pull request");
         p.head_oid = commit.to_owned();

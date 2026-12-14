@@ -68,6 +68,7 @@ impl SyncEngine {
                 self.refetch_revision(t.installation, id, t.previous.as_deref(), p)
                     .await
             }
+            Kind::PullViewer => self.refetch_viewer(id, t.previous.as_deref(), p).await,
         }
     }
 

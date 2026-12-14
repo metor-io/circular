@@ -29,6 +29,7 @@
 | CIR-1021 | `link_self` | 422 | an issue can't be linked to itself |
 | CIR-1022 | `chart_row_unknown` | 422 | a chart's members must be issues in the workspace's Project; the details list those that aren't |
 | CIR-1023 | `chart_name_empty` | 422 | give the chart a name |
+| CIR-1024 | `line_not_commentable` | 422 | GitHub takes line comments only inside its diff of the file, within one hunk; comment on the file as a whole instead |
 | CIR-1025 | `suggestion_invalid` | 422 | two of the suggestions change the same lines; apply one, then ask for the other on the new revision |
 | CIR-1026 | `suggestion_missing` | 422 | the comment holds no suggestion block; pick a comment that suggests a change |
 | CIR-1027 | `suggestion_ambiguous` | 422 | the comment holds more than one suggestion block, so which to apply is unclear; apply it on GitHub or split it |
