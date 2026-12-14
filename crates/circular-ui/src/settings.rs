@@ -14,6 +14,8 @@ const KEY: &str = "circular.settings";
 
 /// The sidebar's width range in pixels.
 pub const SIDEBAR_WIDTH: std::ops::RangeInclusive<f32> = 160.0..=400.0;
+/// The Docs tree's width range in pixels.
+pub const DOCS_TREE_WIDTH: std::ops::RangeInclusive<f32> = 180.0..=520.0;
 
 /// Preferences, held as a [`Global`]. Change them with [`Settings::update`], which saves and
 /// applies them.
@@ -38,6 +40,9 @@ pub struct Settings {
     pub absolute_times: bool,
     /// The issue view's properties column is folded away.
     pub properties_collapsed: bool,
+    pub docs_tree_width: f32,
+    /// The Docs section's pinned tree is folded away.
+    pub docs_tree_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +58,8 @@ impl Default for Settings {
             last_repo: None,
             absolute_times: false,
             properties_collapsed: false,
+            docs_tree_width: 248.0,
+            docs_tree_collapsed: false,
         }
     }
 }
@@ -90,6 +97,9 @@ impl Settings {
         settings.sidebar_width = settings
             .sidebar_width
             .clamp(*SIDEBAR_WIDTH.start(), *SIDEBAR_WIDTH.end());
+        settings.docs_tree_width = settings
+            .docs_tree_width
+            .clamp(*DOCS_TREE_WIDTH.start(), *DOCS_TREE_WIDTH.end());
         if settings == *cx.global::<Settings>() {
             return;
         }

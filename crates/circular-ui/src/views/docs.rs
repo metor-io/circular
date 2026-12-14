@@ -16,7 +16,8 @@ use circular_types::document::{Heading, Reference};
 use circular_types::live::{CheckState, Review, ReviewState, Target};
 use circular_types::{DocsConfig, Document, DocumentId, IssueId, RepoId, Role, Slug};
 use gpui::{
-    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, Pixels, Point,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point,
     ScrollHandle, SharedString, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
@@ -29,7 +30,7 @@ use crate::app::{History, navigate, navigate_with};
 use crate::platform;
 use crate::route::{DocPath, Route};
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{DOCS_TREE_WIDTH, Settings};
 use crate::views::common::{Ease, SMALL, TEXT, draft_mark, icon_action, page_bar, release_outside};
 use crate::views::list::{issue_path, issue_route};
 use crate::views::live_text::{KeyOutcome, LiveText};
@@ -38,8 +39,6 @@ use crate::workspace::WorkspaceState;
 
 /// The width of the outline column.
 const OUTLINE_WIDTH: f32 = 240.0;
-/// The width of the tree column.
-const TREE_WIDTH: f32 = 248.0;
 
 /// A folder of a docs repo as the browser read it.
 enum Listing {
@@ -100,6 +99,11 @@ pub struct DocsView {
     edit_next: Option<(RepoId, String)>,
     /// The outline column sliding open or shut, with the issue's properties column.
     outline: Ease,
+    /// The pinned tree sliding open or shut.
+    tree_open: Ease,
+    /// While the tree's edge is dragged: its width and the pointer's x when the drag began,
+    /// and its width now.
+    tree_drag: Option<(f32, f32, f32)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +131,8 @@ impl DocsView {
             overlay: None,
             edit_next: None,
             outline: Ease::default(),
+            tree_open: Ease::default(),
+            tree_drag: None,
             _subscriptions: subscriptions,
         };
         view.set_at(at, cx);
@@ -782,7 +788,46 @@ impl DocsView {
 
     // Rendering.
 
-    fn render_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The pinned tree, slid open by `open` and as wide as the settings or a drag say, with
+    /// the edge that resizes it.
+    fn render_tree_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let settings = Settings::get(cx);
+        let collapsed = settings.docs_tree_collapsed;
+        let full = self.tree_drag.map_or(settings.docs_tree_width, |(_, _, w)| w);
+        let open = self.tree_open.amount(!collapsed, window, cx);
+        if open == 0.0 {
+            return div().into_any_element();
+        }
+        let tree = self.render_tree(full, cx);
+        div()
+            .relative()
+            .flex_none()
+            .h_full()
+            .w(px(full * open))
+            .child(div().size_full().overflow_hidden().child(tree))
+            .when(!collapsed, |column| {
+                column.child(
+                    div()
+                        .id("docs-tree-edge")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(-3.0))
+                        .w(px(6.0))
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, e: &MouseDownEvent, _, cx| {
+                                view.tree_drag = Some((full, f32::from(e.position.x), full));
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tree(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
         let replica = &w.replica;
@@ -793,7 +838,7 @@ impl DocsView {
         let mut col = div()
             .id("docs-tree")
             .flex_none()
-            .w(px(TREE_WIDTH))
+            .w(px(width))
             .h_full()
             .overflow_y_scroll()
             .border_r_1()
@@ -970,8 +1015,12 @@ impl DocsView {
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
+        let collapsed = Settings::get(cx).docs_tree_collapsed;
+        let toggle = icon_action("toggle-docs-tree", Icon::LeftSideBar, if collapsed { "Show the tree" } else { "Hide the tree" }, cx)
+            .on_click(|_, _, cx| Settings::update(cx, |s| s.docs_tree_collapsed = !s.docs_tree_collapsed));
         let Some(at) = &self.at else {
-            return page_bar("Docs", Vec::new(), cx).into_any_element();
+            let title = div().flex().flex_row().items_center().gap(px(6.0)).child(toggle).child("Docs");
+            return page_bar(title, Vec::new(), cx).into_any_element();
         };
         // The path, each folder a link to it.
         let mut crumbs: Vec<AnyElement> = Vec::new();
@@ -1000,7 +1049,7 @@ impl DocsView {
                     .into_any_element(),
             );
         }
-        let title = div().flex().flex_row().items_center().gap(px(6.0)).min_w_0().text_size(px(TEXT)).children(crumbs);
+        let title = div().flex().flex_row().items_center().gap(px(6.0)).min_w_0().text_size(px(TEXT)).child(toggle).children(crumbs);
         let mut controls: Vec<AnyElement> = Vec::new();
         if let Some(page) = &self.page {
             let participants = page.text.participants(cx);
@@ -1318,7 +1367,7 @@ impl Render for DocsView {
             });
         }
         let header = self.render_header(cx);
-        let tree = self.render_tree(cx);
+        let tree = self.render_tree_column(window, cx);
         let body = self.render_body(window, cx);
         let pill = self.page.as_ref().and_then(|page| {
             let view = cx.entity().downgrade();
@@ -1335,6 +1384,21 @@ impl Render for DocsView {
             .size_full()
             .flex()
             .flex_row()
+            .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, _, cx| {
+                if let Some((width, from, _)) = view.tree_drag {
+                    let now = (width + f32::from(e.position.x) - from).clamp(*DOCS_TREE_WIDTH.start(), *DOCS_TREE_WIDTH.end());
+                    view.tree_drag = Some((width, from, now));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if let Some((_, _, width)) = view.tree_drag.take() {
+                        Settings::update(cx, |s| s.docs_tree_width = width);
+                    }
+                }),
+            )
             .child(tree)
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().flex().flex_row().child(body)))
             .children(pill)
