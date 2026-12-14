@@ -1,8 +1,8 @@
-//! Search (plan 06): the index of issue and document text and vectors, and hybrid queries
-//! over it.
+//! Search (plan 06): the index of issue, pull request and document text and vectors, and
+//! hybrid queries over it.
 //!
-//! `Tx` marks issues dirty when an issue or comment changes. The indexer rebuilds their
-//! documents a moment later. Queries rank full text and vectors, fuse them with reciprocal rank
+//! `Tx` marks issues and pull requests dirty when they or their comments change (plan 16 §10).
+//! The indexer rebuilds their documents a moment later. Queries rank full text and vectors, fuse them with reciprocal rank
 //! fusion, and apply the query language's filters, the same code the GUI runs (D94).
 
 mod docs;
@@ -21,8 +21,8 @@ use circular_types::api::{
 use circular_types::codes::Code;
 use circular_types::query::{Context, Map, Query, Resolved};
 use circular_types::{
-    CommentId, Document, DocumentId, IssueId, Label, Milestone, Object, ProjectItem, Repo, User, UserId, Workspace,
-    WorkspaceId,
+    CommentId, Document, DocumentId, IssueId, Label, Milestone, Object, ProjectItem, PullHead, PullId, Repo,
+    User, UserId, Workspace, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,20 @@ const RRF_K: f64 = 60.0;
 /// Snippet highlight markers, swapped for byte ranges.
 const START: char = '\u{1}';
 const STOP: char = '\u{2}';
+
+/// The index entries a workspace's search covers: its board's issues and the pull requests
+/// in its replica. Binds the workspace as `$1`; the entry is `d`.
+macro_rules! subjects_in {
+    () => {
+        concat!(
+            "((d.kind = 'issue' AND d.issue IN (
+                SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1))
+              OR (d.kind = 'pull' AND d.issue IN (SELECT id FROM objects WHERE ",
+            crate::replica::pulls_in!(),
+            ")))"
+        )
+    };
+}
 
 /// `[server.search]` (plan 06 §6).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -171,13 +185,19 @@ impl Search {
             return Ok(0);
         }
         let ids: Vec<String> = claimed.iter().map(|c| c.issue.clone()).collect();
-        let texts: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT i.id, coalesce(i.payload->>'title', ''), coalesce(i.payload->>'prose', ''),
+        // An issue's text is its prose; a pull request's, its body, read lazily (gap-fill 9).
+        let texts: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT i.id, CASE i.type WHEN 'issue' THEN 'issue' ELSE 'pull' END,
+                    coalesce(i.payload->>'title', ''),
+                    coalesce(CASE i.type WHEN 'issue' THEN i.payload->>'prose'
+                                         ELSE i.payload->>'body' END, ''),
                     coalesce((SELECT string_agg(c.payload->>'body', E'\n\n'
                                 ORDER BY c.payload->>'github_created_at' DESC)
                               FROM objects c
-                             WHERE c.type = 'comment' AND c.payload->'subject'->>'issue' = i.id), '')
-               FROM objects i WHERE i.type = 'issue' AND i.id = ANY($1)",
+                             WHERE c.type = 'comment'
+                               AND (c.payload->'subject'->>'issue' = i.id
+                                    OR c.payload->'subject'->>'pull' = i.id)), '')
+               FROM objects i WHERE i.type IN ('issue', 'pull_request') AND i.id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(&self.pool)
@@ -196,7 +216,7 @@ impl Search {
         // Embed what changed, in one blocking batch.
         let mut docs = Vec::new();
         let mut to_embed = Vec::new();
-        for (id, title, prose, comments) in &texts {
+        for (id, kind, title, prose, comments) in &texts {
             let (hash, text) = match &self.embedder {
                 Some(e) => {
                     let text = e.truncate(&format!("{title}\n\n{prose}\n\n{comments}"));
@@ -212,7 +232,7 @@ impl Search {
             if let (Some(text), false) = (text, same) {
                 to_embed.push((docs.len(), text));
             }
-            docs.push((id, title, prose, comments, hash, same));
+            docs.push((id, kind, title, prose, comments, hash, same));
         }
         let mut vectors: HashMap<usize, String> = HashMap::new();
         if let Some(e) = &self.embedder
@@ -235,7 +255,7 @@ impl Search {
 
         let model = self.embedder.as_ref().map(|e| e.name());
         let mut tx = self.pool.begin().await?;
-        for (at, (id, title, prose, comments, hash, same)) in docs.iter().enumerate() {
+        for (at, (id, kind, title, prose, comments, hash, same)) in docs.iter().enumerate() {
             // An unchanged embedding is kept by leaving its columns alone.
             if *same {
                 sqlx::query(
@@ -254,10 +274,10 @@ impl Search {
                 continue;
             }
             sqlx::query(
-                "INSERT INTO search_docs (issue, tsv, embedding, text_hash, model)
+                "INSERT INTO search_docs (issue, tsv, embedding, text_hash, model, kind)
                  VALUES ($1, setweight(to_tsvector('english', $2), 'A')
                           || setweight(to_tsvector('english', $3), 'B')
-                          || setweight(to_tsvector('english', $4), 'C'), $5::vector, $6, $7)
+                          || setweight(to_tsvector('english', $4), 'C'), $5::vector, $6, $7, $8)
                  ON CONFLICT (issue) DO UPDATE SET tsv = excluded.tsv, indexed_at = now(),
                    embedding = excluded.embedding, text_hash = excluded.text_hash,
                    model = excluded.model",
@@ -269,13 +289,15 @@ impl Search {
             .bind(vectors.get(&at))
             .bind(hash.as_deref())
             .bind(model)
+            .bind(kind.as_str())
             .execute(&mut *tx)
             .await?;
         }
-        // Issues that are gone lose their documents.
+        // Issues and pull requests that are gone lose their documents.
         sqlx::query(
             "DELETE FROM search_docs d WHERE d.issue = ANY($1)
-               AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.type = 'issue' AND o.id = d.issue)",
+               AND NOT EXISTS (SELECT 1 FROM objects o
+                                WHERE o.type IN ('issue', 'pull_request') AND o.id = d.issue)",
         )
         .bind(&ids)
         .execute(&mut *tx)
@@ -331,8 +353,11 @@ impl Search {
                 .get(id)
                 .is_some_and(|d| resolved.matches_document(&d.spec.repo))
         };
+        // Pull requests in the workspace's replica that pass (plan 16 §10).
+        let pull_passes = |id: &PullId| tables.pulls.get(id).is_some_and(|p| resolved.matches_pull(&p.spec));
         let passes_key = |k: &Key| match k {
             Key::Issue(id) => passes(id),
+            Key::Pull(id) => pull_passes(id),
             Key::Document(id) => docs_pass(id),
         };
 
@@ -348,6 +373,25 @@ impl Search {
                         document: d.id.clone(),
                         section: Section { headings: Vec::new(), offset: 0 },
                     },
+                    score: 0.0,
+                    matched: MatchedBy::Filter,
+                    snippet: None,
+                })
+                .collect();
+            return Ok(SearchResults { hits, semantic });
+        }
+        if !query.has_text() && resolved.pulls_only() {
+            // Pull requests have no board position: the latest updated first, unpaged.
+            let mut pulls: Vec<&Object<PullHead>> =
+                tables.pulls.values().filter(|p| pull_passes(&p.id)).collect();
+            pulls.sort_by(|a, b| {
+                (b.spec.github_updated_at, &a.id).cmp(&(a.spec.github_updated_at, &b.id))
+            });
+            let hits = pulls
+                .into_iter()
+                .take(if after.is_some() { 0 } else { limit })
+                .map(|p| SearchHit {
+                    target: HitTarget::Pull { pull: p.id.clone() },
                     score: 0.0,
                     matched: MatchedBy::Filter,
                     snippet: None,
@@ -377,9 +421,9 @@ impl Search {
         }
 
         let vector = self.query_vector(&query.text).await?;
-        let issue_text: Vec<Key> = self.text_candidates(ws, &query.text).await?.into_iter().map(Key::Issue).collect();
-        let issue_meaning: Vec<Key> = match &vector {
-            Some(v) => self.vector_candidates(ws, v).await?.into_iter().map(Key::Issue).collect(),
+        let issue_text = self.text_candidates(ws, &query.text).await?;
+        let issue_meaning = match &vector {
+            Some(v) => self.vector_candidates(ws, v).await?,
             None => Vec::new(),
         };
         let doc_text = self.doc_text_candidates(ws, &query.text).await?;
@@ -404,7 +448,11 @@ impl Search {
         let issues: Vec<String> = hits
             .iter()
             .filter(texty)
-            .filter_map(|h| h.target.issue().map(|i| i.as_str().to_owned()))
+            .filter_map(|h| match &h.target {
+                HitTarget::Issue { issue } => Some(issue.as_str().to_owned()),
+                HitTarget::Pull { pull } => Some(pull.as_str().to_owned()),
+                HitTarget::Document { .. } => None,
+            })
             .collect();
         let mut snippets = self.snippets(&issues, &query.text).await?;
         let doc_hits: Vec<&docs::SectionHit> = hits
@@ -412,7 +460,7 @@ impl Search {
             .filter(texty)
             .filter_map(|h| match &h.target {
                 HitTarget::Document { document, .. } => sections.get(document).copied(),
-                HitTarget::Issue { .. } => None,
+                HitTarget::Issue { .. } | HitTarget::Pull { .. } => None,
             })
             .collect();
         snippets.extend(self.section_snippets(&doc_hits, &query.text).await?);
@@ -426,6 +474,7 @@ impl Search {
                 }
                 let key = match &h.target {
                     HitTarget::Issue { issue } => issue.as_str(),
+                    HitTarget::Pull { pull } => pull.as_str(),
                     HitTarget::Document { document, .. } => document.as_str(),
                 };
                 h.snippet = snippets.remove(key);
@@ -435,20 +484,20 @@ impl Search {
         Ok(SearchResults { hits, semantic })
     }
 
-    /// Full-text candidates in `ws`, best first.
-    async fn text_candidates(&self, ws: &WorkspaceId, text: &str) -> Result<Vec<IssueId>> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT d.issue FROM search_docs d, websearch_to_tsquery('english', $2) q
-              WHERE d.tsv @@ q AND d.issue IN (
-                SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
-              ORDER BY ts_rank_cd(d.tsv, q) DESC, d.issue LIMIT $3",
-        )
-        .bind(ws.as_str())
-        .bind(text)
-        .bind(CANDIDATES)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(IssueId::from).collect())
+    /// Full-text candidates in `ws`, issues and pull requests, best first.
+    async fn text_candidates(&self, ws: &WorkspaceId, text: &str) -> Result<Vec<Key>> {
+        const SQL: &str = concat!(
+            "SELECT d.issue, d.kind FROM search_docs d, websearch_to_tsquery('english', $2) q
+              WHERE d.tsv @@ q AND ", subjects_in!(), "
+              ORDER BY ts_rank_cd(d.tsv, q) DESC, d.issue LIMIT $3"
+        );
+        let rows: Vec<(String, String)> = sqlx::query_as(SQL)
+            .bind(ws.as_str())
+            .bind(text)
+            .bind(CANDIDATES)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Key::from).collect())
     }
 
     /// The query's embedding as a vector literal, without a model `None`.
@@ -464,26 +513,27 @@ impl Search {
     }
 
     /// Vector candidates in `ws` near `v` above the similarity floor, nearest first.
-    async fn vector_candidates(&self, ws: &WorkspaceId, v: &str) -> Result<Vec<IssueId>> {
-        let rows: Vec<(String, f64)> = sqlx::query_as(
-            "SELECT d.issue, -(d.embedding <#> $2::vector)::float8 AS sim FROM search_docs d
-              WHERE d.embedding IS NOT NULL AND d.issue IN (
-                SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
-              ORDER BY d.embedding <#> $2::vector LIMIT $3",
-        )
-        .bind(ws.as_str())
-        .bind(v)
-        .bind(CANDIDATES)
-        .fetch_all(&self.pool)
-        .await?;
+    async fn vector_candidates(&self, ws: &WorkspaceId, v: &str) -> Result<Vec<Key>> {
+        const SQL: &str = concat!(
+            "SELECT d.issue, d.kind, -(d.embedding <#> $2::vector)::float8 AS sim FROM search_docs d
+              WHERE d.embedding IS NOT NULL AND ", subjects_in!(), "
+              ORDER BY d.embedding <#> $2::vector LIMIT $3"
+        );
+        let rows: Vec<(String, String, f64)> = sqlx::query_as(SQL)
+            .bind(ws.as_str())
+            .bind(v)
+            .bind(CANDIDATES)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, sim)| *sim >= MIN_SIMILARITY)
-            .map(|(i, _)| IssueId::from(i))
+            .filter(|(_, _, sim)| *sim >= MIN_SIMILARITY)
+            .map(|(id, kind, _)| Key::from((id, kind)))
             .collect())
     }
 
-    /// The best-matching passage of each issue: its title, prose or a comment.
+    /// The best-matching passage of each issue or pull request: its title, prose or body, or a
+    /// conversation comment.
     async fn snippets(&self, issues: &[String], text: &str) -> Result<HashMap<String, Snippet>> {
         if issues.is_empty() {
             return Ok(HashMap::new());
@@ -493,13 +543,16 @@ impl Search {
              src AS (
                SELECT id AS issue, 0 AS ord, 'title' AS kind, NULL::text AS comment,
                       coalesce(payload->>'title', '') AS body
-                 FROM objects WHERE type = 'issue' AND id = ANY($1)
+                 FROM objects WHERE type IN ('issue', 'pull_request') AND id = ANY($1)
                UNION ALL
-               SELECT id, 1, 'body', NULL, coalesce(payload->>'prose', '')
-                 FROM objects WHERE type = 'issue' AND id = ANY($1)
+               SELECT id, 1, 'body', NULL,
+                      coalesce(CASE type WHEN 'issue' THEN payload->>'prose' ELSE payload->>'body' END, '')
+                 FROM objects WHERE type IN ('issue', 'pull_request') AND id = ANY($1)
                UNION ALL
-               SELECT payload->'subject'->>'issue', 2, 'comment', id, coalesce(payload->>'body', '')
-                 FROM objects WHERE type = 'comment' AND payload->'subject'->>'issue' = ANY($1)),
+               SELECT coalesce(payload->'subject'->>'issue', payload->'subject'->>'pull'), 2, 'comment', id,
+                      coalesce(payload->>'body', '')
+                 FROM objects WHERE type = 'comment'
+                  AND (payload->'subject'->>'issue' = ANY($1) OR payload->'subject'->>'pull' = ANY($1))),
              ranked AS (
                SELECT src.*, row_number() OVER (PARTITION BY issue
                         ORDER BY ts_rank_cd(to_tsvector('english', body), q.q) DESC, ord) AS rn
@@ -553,11 +606,23 @@ fn snippet(source: SnippetSource, marked: &str) -> Snippet {
     }
 }
 
-/// What a ranked list holds: issues and documents rank against each other (plan 14 §7.4).
+/// What a ranked list holds: issues, pull requests and documents rank against each other
+/// (plan 14 §7.4, plan 16 §10).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Issue(IssueId),
+    Pull(PullId),
     Document(DocumentId),
+}
+
+impl From<(String, String)> for Key {
+    /// An index entry's id and `kind`.
+    fn from((id, kind): (String, String)) -> Self {
+        match kind.as_str() {
+            "pull" => Self::Pull(PullId::from(id)),
+            _ => Self::Issue(IssueId::from(id)),
+        }
+    }
 }
 
 /// Reciprocal rank fusion of the ranked `lists`, each marked whether it ranks by text, after
@@ -616,6 +681,7 @@ impl Key {
     fn target(&self) -> HitTarget {
         match self {
             Self::Issue(issue) => HitTarget::Issue { issue: issue.clone() },
+            Self::Pull(pull) => HitTarget::Pull { pull: pull.clone() },
             Self::Document(document) => HitTarget::Document {
                 document: document.clone(),
                 section: Section { headings: Vec::new(), offset: 0 },
@@ -633,6 +699,8 @@ struct Tables {
     users: Map<User>,
     labels: Map<Label>,
     milestones: Map<Milestone>,
+    /// The pull requests in the workspace's replica.
+    pulls: BTreeMap<PullId, Object<PullHead>>,
     /// The pinned documents of the workspace's docs repos.
     documents: BTreeMap<DocumentId, Object<Document>>,
 }
@@ -659,6 +727,7 @@ impl Tables {
         read?;
         let mut workspace = None;
         let mut documents = BTreeMap::new();
+        let mut pulls = BTreeMap::new();
         let mut t = (
             Map::<IssueHead>::new(),
             Map::<ProjectItem>::new(),
@@ -691,6 +760,9 @@ impl Tables {
                 SnapshotLine::Document(o) => {
                     documents.insert(o.id.clone(), o);
                 }
+                SnapshotLine::PullRequest(o) => {
+                    pulls.insert(o.id.clone(), o);
+                }
                 _ => {}
             }
         }
@@ -705,6 +777,7 @@ impl Tables {
             users: t.3,
             labels: t.4,
             milestones: t.5,
+            pulls,
             documents,
         })
     }

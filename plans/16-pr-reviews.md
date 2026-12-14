@@ -1416,3 +1416,26 @@ that should change.
   auto-merge (refusing a `CLEAN` pull request, as GitHub does), and moves a review pull
   request's head when `createCommitOnBranch` commits to its branch. Forks are never writable
   by the user there.
+
+### Phase 6: Search
+
+- **One table for both.** Migration 12 adds `search_docs.kind` (`issue` or `pull`) and marks
+  every stored pull request dirty. The `issue` columns of `search_docs` and `search_dirty`
+  now hold a pull request's id too; renaming them wasn't worth the churn of every query.
+- **`Tx`** marks a pull request dirty when it is written and when a conversation comment on it
+  is (`subject.pull`). Review comments aren't indexed (§10).
+- **The text** is the title (A), the body (B) and the conversation (C), one vector per pull
+  request, as issues. Snippets come from the same three.
+- **Scope.** Candidates are the board's issues and the pull requests in the workspace's
+  replica (`replica::pulls_in!`, now exported), so a pull request outside every review repo,
+  or closed past `closed_days`, isn't found. Filters run `Resolved::matches_pull` on the
+  replica's heads without the caller's viewer, so in search every pull request counts as
+  unviewed for `viewed:`.
+- **Hits** are `HitTarget::Pull { pull }` (`{"kind": "pull", "pull": "PR_…"}`), with
+  `HitTarget::pull()` beside `issue()`. Text queries rank issues, pull requests and documents
+  together; `is:pr` and `is:issue` narrow them, and pull-request-only filters (`is:draft`,
+  `review:` and the rest) drop issues. A filter-only `is:pr` lists the replica's pull requests
+  by `github_updated_at`, newest first, unpaged: `after` answers nothing more.
+- **Bodies for search (gap-fill 9).** A refetch queues a `pull_body` read when the stored body
+  was never read or the title changed, as an edit does. Pushes and CI churn don't reread it;
+  a body edited alone is read when someone opens the page, as before.

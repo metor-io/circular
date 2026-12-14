@@ -192,7 +192,8 @@ impl QueryBar {
                                     section: section.clone(),
                                     snippet: h.snippet.as_ref().map(|s| s.text.clone()),
                                 }),
-                                circular_types::api::HitTarget::Issue { .. } => None,
+                                circular_types::api::HitTarget::Issue { .. }
+                                | circular_types::api::HitTarget::Pull { .. } => None,
                             })
                             .collect();
                         bar.results = Some(found.hits.into_iter().filter_map(|h| h.target.issue().cloned()).collect());

@@ -35,7 +35,7 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
 /// workspace as `$1`.
 macro_rules! pulls_in {
     () => {
-        pulls_in!("$1")
+        $crate::replica::pulls_in!("$1")
     };
     ($ws:literal) => {
         concat!("type = 'pull_request' AND (
@@ -50,6 +50,8 @@ macro_rules! pulls_in {
               SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = ", $ws, "))")
     };
 }
+
+pub(crate) use pulls_in;
 
 /// The workspace's pull requests, as heads.
 const PULLS: &str = select_objects!(concat!("WHERE ", pulls_in!(), " ORDER BY id"));

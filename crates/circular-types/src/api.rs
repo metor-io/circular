@@ -565,6 +565,8 @@ pub struct SearchHit {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HitTarget {
     Issue { issue: IssueId },
+    /// A pull request (plan 16 §10).
+    Pull { pull: crate::PullId },
     /// A document, at its best-matching section.
     Document {
         document: crate::DocumentId,
@@ -577,7 +579,15 @@ impl HitTarget {
     pub fn issue(&self) -> Option<&IssueId> {
         match self {
             Self::Issue { issue } => Some(issue),
-            Self::Document { .. } => None,
+            Self::Pull { .. } | Self::Document { .. } => None,
+        }
+    }
+
+    /// The pull request found, if one was.
+    pub fn pull(&self) -> Option<&crate::PullId> {
+        match self {
+            Self::Pull { pull } => Some(pull),
+            Self::Issue { .. } | Self::Document { .. } => None,
         }
     }
 }

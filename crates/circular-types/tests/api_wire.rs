@@ -267,6 +267,12 @@ fn search_results() {
                         highlights: vec![[0, 5]],
                     }),
                 },
+                SearchHit {
+                    target: HitTarget::Pull { pull: node("PR_1") },
+                    score: 0.125,
+                    matched: MatchedBy::Meaning,
+                    snippet: None,
+                },
             ],
             semantic: true,
         },
@@ -281,7 +287,8 @@ fn search_results() {
                  "section": {"headings": ["Sync", "Retries"], "offset": 120},
                  "score": 0.25, "matched": "text", "snippet": {
                     "source": {"in": "section"}, "text": "retry with backoff",
-                    "highlights": [[0, 5]]}}
+                    "highlights": [[0, 5]]}},
+                {"kind": "pull", "pull": "PR_1", "score": 0.125, "matched": "meaning"}
             ],
             "semantic": true
         }),

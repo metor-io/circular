@@ -199,6 +199,14 @@ impl SyncEngine {
             let t = Target::new(Kind::PullThreads, id, installation, p.clone());
             store::enqueue(&mut conn, &t, NOW).await?;
         }
+        // Search needs the body (gap-fill 9): read it once, and again when the title changes,
+        // as an edit does; CI churn never rereads it. An open page reads it fresh anyway.
+        let unread = stored.as_ref().is_none_or(|s| s.spec.body_at.is_none());
+        let retitled = stored.as_ref().is_some_and(|s| s.spec.fields.title != spec.fields.title);
+        if unread || retitled {
+            let t = Target::new(Kind::PullBody, id, installation, Provenance::new(FieldSource::Reconcile));
+            store::enqueue(&mut conn, &t, NOW).await?;
+        }
         if old_count != Some(new_count) && (new_count > 0 || old_count.is_some_and(|c| c > 0)) {
             let t = Target::new(Kind::Comments, id, installation, p.clone());
             store::enqueue(&mut conn, &t, NOW).await?;
