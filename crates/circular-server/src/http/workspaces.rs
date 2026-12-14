@@ -141,7 +141,7 @@ pub(super) async fn comments(
     caller.check(&s, Operation::Read, &ws)?;
     check_issue(&s, &ws, &id).await?;
     const SQL: &str = select_objects!(
-        "WHERE type = 'comment' AND payload->>'issue' = $1 ORDER BY payload->>'github_created_at', id"
+        "WHERE type = 'comment' AND payload->'subject'->>'issue' = $1 ORDER BY payload->>'github_created_at', id"
     );
     let mut conn = s.pool.acquire().await?;
     Ok(Json(store::list::<Comment>(&mut conn, SQL, id.as_str()).await?))

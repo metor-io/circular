@@ -7,6 +7,7 @@ mod error;
 pub mod files;
 pub mod mutation;
 mod oauth;
+pub mod pulls;
 pub mod queries;
 mod secret;
 pub mod webhook;

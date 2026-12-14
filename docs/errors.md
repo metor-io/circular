@@ -96,6 +96,7 @@
 | CIR-4014 | `job_failed` | – | a queued write failed; see the job's failures and retry it |
 | CIR-4015 | `github_token_rejected` | 502 | GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server |
 | CIR-4016 | `docs_not_permitted` | 403 | the GitHub App lacks Contents or Pull requests access on this repository; an org owner must approve the App's new permissions |
+| CIR-4017 | `reviews_not_permitted` | 403 | the GitHub App lacks the Checks, Commit statuses or Merge queues read permission review needs (D161); an org owner must approve the App's new permissions |
 
 ## Client (5000–5099)
 

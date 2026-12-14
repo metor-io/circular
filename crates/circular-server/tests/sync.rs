@@ -54,6 +54,7 @@ impl Env {
             access: Default::default(),
             issue_fields: Default::default(),
             docs: None,
+            reviews: None,
         };
         let mut tx = Tx::begin(&pool).await.unwrap();
         tx.insert(ws.clone(), &spec, &Provenance::new(FieldSource::Circular))
@@ -422,7 +423,7 @@ async fn db_sync_issue_transferred(pool: PgPool) -> R {
     );
     // Comments moved with it under new ids.
     let comments: Vec<String> =
-        sqlx::query_scalar("SELECT payload->>'issue' FROM objects WHERE type = 'comment'")
+        sqlx::query_scalar("SELECT payload->'subject'->>'issue' FROM objects WHERE type = 'comment'")
             .fetch_all(&env.pool)
             .await?;
     assert_eq!(comments, std::slice::from_ref(&new));

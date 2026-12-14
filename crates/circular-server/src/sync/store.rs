@@ -13,11 +13,11 @@ use crate::db::{LockMode, Tx};
 use crate::error::{Result, ServerError};
 
 macro_rules! select_objects {
-    ($rest:literal) => {
+    ($($rest:tt)+) => {
         concat!(
             "SELECT id, type::text AS type, workspace, version, payload, created_at, updated_at \
              FROM objects ",
-            $rest
+            $($rest)+
         )
     };
 }
@@ -137,6 +137,17 @@ pub enum Kind {
     Revoked,
     /// A repo's documents and reviews, keyed by the repo (plan 14 §3).
     Docs,
+    /// A pull request's head, keyed by the pull request (plan 16 §4.4).
+    Pull,
+    /// A pull request's body, read only when someone opens it (gap-fill 9).
+    PullBody,
+    /// A pull request's reviews, review threads and review comments.
+    PullThreads,
+    /// A base branch's merge queue, keyed by `repo:branch`.
+    MergeQueue,
+    /// A review repo's pull requests, listed in full and refetched, keyed by the repo; the
+    /// pass that bootstraps review (plan 16 §4.6).
+    PullList,
 }
 
 impl Kind {
@@ -153,6 +164,11 @@ impl Kind {
             Self::Team => "team",
             Self::Revoked => "revoked",
             Self::Docs => "docs",
+            Self::Pull => "pull",
+            Self::PullBody => "pull_body",
+            Self::PullThreads => "pull_threads",
+            Self::MergeQueue => "merge_queue",
+            Self::PullList => "pull_list",
         }
     }
 
@@ -169,6 +185,11 @@ impl Kind {
             "team" => Self::Team,
             "revoked" => Self::Revoked,
             "docs" => Self::Docs,
+            "pull" => Self::Pull,
+            "pull_body" => Self::PullBody,
+            "pull_threads" => Self::PullThreads,
+            "merge_queue" => Self::MergeQueue,
+            "pull_list" => Self::PullList,
             _ => return None,
         })
     }
@@ -435,6 +456,8 @@ pub struct SyncState {
     pub last_full: Option<DateTime<Utc>>,
     pub repo_watermarks: BTreeMap<String, DateTime<Utc>>,
     pub item_updated_at: BTreeMap<String, DateTime<Utc>>,
+    /// Per review repo, the newest pull request `updatedAt` the hourly pass saw (plan 16 §4.6).
+    pub pull_watermarks: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -443,10 +466,12 @@ struct StateRow {
     last_full: Option<DateTime<Utc>>,
     repo_watermarks: Value,
     item_updated_at: Value,
+    pull_watermarks: Value,
 }
 
 pub async fn load_state(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<SyncState> {
-    const SQL: &str = "SELECT last_incremental, last_full, repo_watermarks, item_updated_at
+    const SQL: &str = "SELECT last_incremental, last_full, repo_watermarks, item_updated_at,
+           pull_watermarks
          FROM sync_state WHERE workspace = $1";
     let row: Option<StateRow> = sqlx::query_as(SQL)
         .bind(ws.as_str())
@@ -457,22 +482,24 @@ pub async fn load_state(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<Syn
         last_full: r.last_full,
         repo_watermarks: serde_json::from_value(r.repo_watermarks).unwrap_or_default(),
         item_updated_at: serde_json::from_value(r.item_updated_at).unwrap_or_default(),
+        pull_watermarks: serde_json::from_value(r.pull_watermarks).unwrap_or_default(),
     }))
 }
 
 pub async fn save_state(conn: &mut PgConnection, ws: &WorkspaceId, s: &SyncState) -> Result<()> {
     const SQL: &str = "INSERT INTO sync_state
-         (workspace, last_incremental, last_full, repo_watermarks, item_updated_at)
-         VALUES ($1, $2, $3, $4, $5)
+         (workspace, last_incremental, last_full, repo_watermarks, item_updated_at, pull_watermarks)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (workspace) DO UPDATE SET last_incremental = EXCLUDED.last_incremental,
            last_full = EXCLUDED.last_full, repo_watermarks = EXCLUDED.repo_watermarks,
-           item_updated_at = EXCLUDED.item_updated_at";
+           item_updated_at = EXCLUDED.item_updated_at, pull_watermarks = EXCLUDED.pull_watermarks";
     sqlx::query(SQL)
         .bind(ws.as_str())
         .bind(s.last_incremental)
         .bind(s.last_full)
         .bind(serde_json::to_value(&s.repo_watermarks).expect("map serializes"))
         .bind(serde_json::to_value(&s.item_updated_at).expect("map serializes"))
+        .bind(serde_json::to_value(&s.pull_watermarks).expect("map serializes"))
         .execute(conn)
         .await?;
     Ok(())

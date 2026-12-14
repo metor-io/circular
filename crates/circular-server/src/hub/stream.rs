@@ -19,6 +19,8 @@ use circular_types::api::{
     AnyEvent, ApiError, CLOSE_ERROR, CLOSE_RESYNC, ClientFrame, IssueHead, MAX_OPEN, WatchFrame,
 };
 use circular_types::codes::Code;
+use circular_types::pull::{PullHead, ReviewConfig};
+use circular_types::{PullRequest, PullReview, PullRevision, ReviewComment, ReviewThread};
 use circular_types::{
     Chart, Comment, Event, Issue, Label, Member, Milestone, ObjectType, ProjectItem, Repo, Spec, User,
     Workspace, WorkspaceId, WriteJob,
@@ -75,6 +77,12 @@ pub(super) async fn start(
     let (control, ctl) = mpsc::channel(16);
     let issues = items.values().cloned().collect();
     let doc_repos = replica::doc_repos(&mut *inner.pool.acquire().await?, &ws).await?;
+    let pulls = replica::pulls(&mut *inner.pool.acquire().await?, &ws).await?;
+    let workspace =
+        crate::sync::store::find::<Workspace>(&mut *inner.pool.acquire().await?, &ws).await?;
+    let (reviews, installation) = workspace
+        .map(|w| (w.spec.reviews, w.spec.installation_id))
+        .unwrap_or_default();
     let w = Watcher {
         live,
         access,
@@ -91,6 +99,11 @@ pub(super) async fn start(
         sent: HashSet::new(),
         open: HashSet::new(),
         open_comments: HashMap::new(),
+        reviews,
+        installation,
+        pulls,
+        open_pulls: HashSet::new(),
+        open_pull_parts: HashMap::new(),
     };
     tokio::spawn(w.run(rx, ctl, backfill_to, heartbeat));
     Ok(Stream { out, control })
@@ -156,8 +169,20 @@ struct Watcher {
     /// once per stream; a resumed client may lack ones referenced since its snapshot.
     sent: HashSet<String>,
     open: HashSet<String>,
-    /// Comments sent for open issues, comment id to issue id, so deletes can be routed.
+    /// Comments sent for open issues and pull requests, comment id to subject id, so deletes
+    /// can be routed.
     open_comments: HashMap<String, String>,
+    /// The workspace's review settings, for pull requests joining the replica (plan 16 §6.1).
+    reviews: Option<ReviewConfig>,
+    /// The workspace's installation, for reading an opened pull request's body.
+    installation: u64,
+    /// The pull requests in the replica.
+    pulls: HashSet<String>,
+    /// Pull requests open on this stream (plan 16 §6.2).
+    open_pulls: HashSet<String>,
+    /// Reviews, threads and review comments of open pull requests, id to pull request, so
+    /// deletes can be routed.
+    open_pull_parts: HashMap<String, String>,
 }
 
 impl Watcher {
@@ -308,25 +333,54 @@ impl Watcher {
                 if !self.issues.contains(&id) || self.open.contains(&id) {
                     return Ok(());
                 }
-                if self.open.len() >= MAX_OPEN {
-                    tracing::debug!(ws = %self.ws, "open-issue limit reached; ignoring open");
+                if self.open.len() + self.open_pulls.len() >= MAX_OPEN {
+                    tracing::debug!(ws = %self.ws, "open limit reached; ignoring open");
                     return Ok(());
                 }
-                let comments: Vec<String> = sqlx::query_scalar(
-                    "SELECT id FROM objects WHERE type = 'comment' AND payload->>'issue' = $1",
-                )
-                .bind(&id)
-                .fetch_all(&self.inner.pool)
-                .await?;
-                for c in comments {
-                    self.open_comments.insert(c, id.clone());
-                }
+                self.track_comments(&id).await?;
                 self.open.insert(id);
             }
             ClientFrame::Close { issue } => {
                 let id = issue.as_str();
                 self.open.remove(id);
                 self.open_comments.retain(|_, i| i != id);
+            }
+            ClientFrame::OpenPull { pull } => {
+                let id = pull.as_str().to_owned();
+                if !self.pulls.contains(&id) || self.open_pulls.contains(&id) {
+                    return Ok(());
+                }
+                if self.open.len() + self.open_pulls.len() >= MAX_OPEN {
+                    tracing::debug!(ws = %self.ws, "open limit reached; ignoring open");
+                    return Ok(());
+                }
+                self.track_comments(&id).await?;
+                let parts: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM objects WHERE payload->>'pull' = $1
+                       AND type IN ('pull_review', 'review_thread', 'review_comment', 'pull_revision')",
+                )
+                .bind(&id)
+                .fetch_all(&self.inner.pool)
+                .await?;
+                for p in parts {
+                    self.open_pull_parts.insert(p, id.clone());
+                }
+                self.open_pulls.insert(id);
+                // Its body is read lazily (gap-fill 9); a fresh one arrives as an event.
+                let t = crate::sync::Target::new(
+                    crate::sync::Kind::PullBody,
+                    pull.as_str(),
+                    self.installation,
+                    circular_types::Provenance::new(circular_types::FieldSource::Reconcile),
+                );
+                let mut conn = self.inner.pool.acquire().await?;
+                crate::sync::store::enqueue(&mut conn, &t, Duration::ZERO).await?;
+            }
+            ClientFrame::ClosePull { pull } => {
+                let id = pull.as_str();
+                self.open_pulls.remove(id);
+                self.open_comments.retain(|_, i| i != id);
+                self.open_pull_parts.retain(|_, p| p != id);
             }
             ClientFrame::DocJoin { target, since } => {
                 let file = target.file().filter(|(repo, path)| {
@@ -399,6 +453,12 @@ impl Watcher {
                 let added: Vec<_> = repos.difference(&self.doc_repos).map(|r| (ObjectType::Repo, r.clone())).collect();
                 self.doc_repos = repos;
                 self.fill(&added).await?;
+                if let Some(o) = ws.object() {
+                    self.reviews = o.spec.reviews.clone();
+                    let repos = self.reviews.iter().filter(|r| r.enabled).flat_map(|r| &r.repos);
+                    let added: Vec<_> = repos.map(|r| (ObjectType::Repo, r.to_string())).collect();
+                    self.fill(&added).await?;
+                }
                 AnyEvent::Workspace(ws)
             }
             ObjectType::Member if in_ws => {
@@ -457,9 +517,13 @@ impl Watcher {
                 let on_open = if deleted {
                     self.open_comments.remove(id).is_some()
                 } else {
-                    match str_at("issue") {
-                        Some(issue) if self.open.contains(&issue) => {
-                            self.open_comments.insert(id.to_owned(), issue);
+                    let subject = payload.and_then(|p| {
+                        let s = p.get("subject")?;
+                        s.get("issue").or_else(|| s.get("pull"))?.as_str()
+                    });
+                    match subject {
+                        Some(s) if self.open.contains(s) || self.open_pulls.contains(s) => {
+                            self.open_comments.insert(id.to_owned(), s.to_owned());
                             true
                         }
                         _ => false,
@@ -472,6 +536,62 @@ impl Watcher {
                     self.fill(&[(ObjectType::User, a)]).await?;
                 }
                 AnyEvent::Comment(typed::<Comment>(row)?)
+            }
+            ObjectType::PullRequest => {
+                if deleted {
+                    if !self.pulls.remove(id) {
+                        return Ok(false);
+                    }
+                    self.open_pulls.remove(id);
+                    self.open_comments.retain(|_, s| s != id);
+                    self.open_pull_parts.retain(|_, p| p != id);
+                    AnyEvent::PullRequest(typed::<PullHead>(row)?)
+                } else {
+                    let head = typed::<PullHead>(row)?;
+                    let Some(o) = head.object() else {
+                        return Ok(false);
+                    };
+                    let joins = self.reviews.as_ref().is_some_and(|r| r.includes(&o.spec, chrono::Utc::now()))
+                        || o.spec.closes.iter().any(|i| self.issues.contains(i.as_str()));
+                    if !joins && !self.pulls.contains(id) {
+                        return Ok(false);
+                    }
+                    self.pulls.insert(id.to_owned());
+                    let refs = pull_refs(&o.spec);
+                    self.fill(&refs).await?;
+                    if self.open_pulls.contains(id) {
+                        AnyEvent::PullRequestFull(typed::<PullRequest>(row)?)
+                    } else {
+                        AnyEvent::PullRequest(head)
+                    }
+                }
+            }
+            ObjectType::PullReview | ObjectType::ReviewThread | ObjectType::ReviewComment | ObjectType::PullRevision => {
+                let open = if deleted {
+                    self.open_pull_parts.remove(id).is_some()
+                } else {
+                    match str_at("pull") {
+                        Some(pull) if self.open_pulls.contains(&pull) => {
+                            self.open_pull_parts.insert(id.to_owned(), pull);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !open {
+                    return Ok(false);
+                }
+                for k in ["author", "resolved_by", "pushed_by"] {
+                    if let Some(u) = str_at(k) {
+                        self.fill(&[(ObjectType::User, u)]).await?;
+                    }
+                }
+                match ty {
+                    ObjectType::PullReview => AnyEvent::PullReview(typed::<PullReview>(row)?),
+                    ObjectType::ReviewThread => AnyEvent::ReviewThread(typed::<ReviewThread>(row)?),
+                    ObjectType::ReviewComment => AnyEvent::ReviewComment(typed::<ReviewComment>(row)?),
+                    _ => AnyEvent::PullRevision(typed::<PullRevision>(row)?),
+                }
             }
             ObjectType::Repo | ObjectType::User | ObjectType::Label | ObjectType::Milestone
                 if self.known.contains(id) =>
@@ -493,6 +613,22 @@ impl Watcher {
         };
         self.send(frame(&WatchFrame::Event { event })).await?;
         Ok(true)
+    }
+
+    /// Notes the comments on `subject`, an issue or pull request being opened, so their
+    /// deletes are routed.
+    async fn track_comments(&mut self, subject: &str) -> Result<(), Stop> {
+        let comments: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM objects WHERE type = 'comment'
+               AND (payload->'subject'->>'issue' = $1 OR payload->'subject'->>'pull' = $1)",
+        )
+        .bind(subject)
+        .fetch_all(&self.inner.pool)
+        .await?;
+        for c in comments {
+            self.open_comments.insert(c, subject.to_owned());
+        }
+        Ok(())
     }
 
     /// Sends each object in `refs` that this stream hasn't sent yet, at its current version.
@@ -536,6 +672,18 @@ impl Watcher {
 
 fn typed<T: Spec>(row: &EventRow) -> Result<Event<T>, ConvertError> {
     Event::<T>::try_from(row.clone())
+}
+
+/// The shared objects a pull request references, its repo included.
+fn pull_refs(p: &PullHead) -> Vec<(ObjectType, String)> {
+    let users = p.people().map(|u| (ObjectType::User, u.to_string()));
+    let labels = p.labels.iter().map(|l| (ObjectType::Label, l.to_string()));
+    let milestone = p.milestone.iter().map(|m| (ObjectType::Milestone, m.to_string()));
+    std::iter::once((ObjectType::Repo, p.repo.to_string()))
+        .chain(users)
+        .chain(labels)
+        .chain(milestone)
+        .collect()
 }
 
 /// The shared objects an issue payload references, plus its repo.

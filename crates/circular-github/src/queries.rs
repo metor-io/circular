@@ -34,6 +34,7 @@ fragment IssueFull on Issue {
   blockedBy(first: 50) { totalCount nodes { id } }
   comments { totalCount }
   projectItems(first: 20, includeArchived: true) { nodes { id project { id } } }
+  closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { id } }
 }"
         )
     };
@@ -151,6 +152,20 @@ pub struct NodeData<T> {
 }
 
 impl<T: DeserializeOwned> NodeData<T> {
+    /// The node if it is one of `typenames`, parsed.
+    pub fn into_node_of(self, typenames: &[&str]) -> Result<Option<T>, GitHubError> {
+        let found = self
+            .node
+            .as_ref()
+            .and_then(|n| n.get("__typename")?.as_str())
+            .filter(|t| typenames.contains(t))
+            .map(str::to_owned);
+        match found {
+            Some(t) => self.into_node(&t),
+            None => Ok(None),
+        }
+    }
+
     /// The node if it is a `typename`, parsed.
     pub fn into_node(self, typename: &str) -> Result<Option<T>, GitHubError> {
         let Some(node) = self.node else {
@@ -218,6 +233,10 @@ pub struct GhIssue {
     pub blocked_by: Connection<Node>,
     pub comments: Count,
     pub project_items: Connection<GhIssueItem>,
+    /// Pull requests that close it on merge, the "Development" sidebar's links included
+    /// (plan 16 §4.1).
+    #[serde(default)]
+    pub closed_by_pull_requests_references: Option<Connection<Node>>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,17 +434,23 @@ pub struct GhComment {
     pub updated_at: DateTime<Utc>,
     pub author: Option<GhActor>,
     pub issue: Node,
+    /// Set when the comment is on a pull request's conversation (D163).
+    #[serde(default)]
+    pub pull_request: Option<Node>,
 }
 
-/// An issue's comments, 100 at a time.
+/// An issue's or pull request's conversation comments, 100 at a time (D163).
 pub struct IssueCommentsQuery;
 impl Query for IssueCommentsQuery {
     const NAME: &'static str = "IssueComments";
     const TEXT: &'static str = "query IssueComments($id: ID!, $after: String) {
-  node(id: $id) { __typename ... on Issue { comments(first: 100, after: $after) {
-    totalCount pageInfo { hasNextPage endCursor }
-    nodes { id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } }
-  } } } }";
+  node(id: $id) { __typename
+    ... on Issue { comments(first: 100, after: $after) { ...Comments } }
+    ... on PullRequest { comments(first: 100, after: $after) { ...Comments } } } }
+fragment Comments on IssueCommentConnection {
+  totalCount pageInfo { hasNextPage endCursor }
+  nodes { id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id } }
+}";
     type Vars = ById;
     type Data = NodeData<IssueComments>;
 }
@@ -441,7 +466,7 @@ impl Query for CommentQuery {
     const NAME: &'static str = "Comment";
     const TEXT: &'static str =
         "query Comment($id: ID!) { node(id: $id) { __typename ... on IssueComment {
-  id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id }
+  id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id }
 } } }";
     type Vars = ById;
     type Data = NodeData<GhComment>;

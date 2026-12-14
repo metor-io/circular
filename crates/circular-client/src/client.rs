@@ -387,6 +387,94 @@ impl Client {
         .await
     }
 
+    /// A pull request with its body (plan 16 §6.3).
+    pub async fn pull(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+    ) -> Result<Object<circular_types::PullRequest>> {
+        self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}")).await
+    }
+
+    /// Everything a pull request's page loads: the pull request, its reviews, threads, review
+    /// comments, revisions and conversation.
+    pub async fn pull_detail(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+    ) -> Result<circular_types::api::PullDetail> {
+        self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}/detail"))
+            .await
+    }
+
+    /// The pull request's head commit's checks and statuses, read through from GitHub.
+    pub async fn pull_checks(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+    ) -> Result<circular_types::api::PullChecks> {
+        self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}/checks"))
+            .await
+    }
+
+    /// The pull request's conversation comments, oldest first.
+    pub async fn pull_comments(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+    ) -> Result<Vec<Object<Comment>>> {
+        self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}/comments"))
+            .await
+    }
+
+    /// Comments on a pull request's conversation (D163).
+    pub async fn add_pull_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+        body: &str,
+    ) -> Result<Object<Comment>> {
+        let body = CommentBody { body: body.to_owned() };
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/comments"),
+            &body,
+        )
+        .await
+    }
+
+    /// Replaces a pull request conversation comment's text.
+    pub async fn edit_pull_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+        comment: &CommentId,
+        body: &str,
+    ) -> Result<Object<Comment>> {
+        let body = CommentBody { body: body.to_owned() };
+        self.call(
+            Method::PATCH,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/comments/{comment}"),
+            &body,
+        )
+        .await
+    }
+
+    /// Deletes a pull request conversation comment.
+    pub async fn delete_pull_comment(
+        &self,
+        ws: &WorkspaceId,
+        id: &circular_types::PullId,
+        comment: &CommentId,
+    ) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/comments/{comment}"),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// One write job; the stream carries them too (D92).
     pub async fn job(&self, ws: &WorkspaceId, id: &WriteJobId) -> Result<Object<WriteJob>> {
         self.get(&format!("api/v1/workspaces/{ws}/jobs/{id}")).await

@@ -266,7 +266,7 @@ impl Tx {
         }
         let issue = match ty {
             ObjectType::Issue => id,
-            ObjectType::Comment => match payload.get("issue").and_then(Value::as_str) {
+            ObjectType::Comment => match payload.pointer("/subject/issue").and_then(Value::as_str) {
                 Some(i) => i,
                 None => return Ok(()),
             },

@@ -96,7 +96,7 @@ pub(super) async fn add_comment(
     let token = s.auth.user_token(user).await?;
     let comment = s
         .sync
-        .add_comment(&ws, &id, &c.body, Writer::User(&token), user)
+        .add_comment(&ws, &id.into(), &c.body, Writer::User(&token), user)
         .await?;
     Ok((StatusCode::CREATED, Json(comment)))
 }
@@ -113,7 +113,7 @@ pub(super) async fn edit_comment(
     let token = s.auth.user_token(user).await?;
     let comment = s
         .sync
-        .change_comment(&ws, &id, &cid, Some(&c.body), Writer::User(&token), user)
+        .change_comment(&ws, &id.into(), &cid, Some(&c.body), Writer::User(&token), user)
         .await?
         .ok_or_else(|| ServerError::NotFound {
             what: format!("comment {cid}"),
@@ -131,7 +131,7 @@ pub(super) async fn delete_comment(
     let user = &caller.0.user;
     let token = s.auth.user_token(user).await?;
     s.sync
-        .change_comment(&ws, &id, &cid, None, Writer::User(&token), user)
+        .change_comment(&ws, &id.into(), &cid, None, Writer::User(&token), user)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

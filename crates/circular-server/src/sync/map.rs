@@ -6,8 +6,9 @@ use circular_github::queries::{
     GhActor, GhComment, GhField, GhFieldValue, GhIssue, GhIssueFieldValue, GhIssueState, GhItem, GhLabel, GhMilestone,
     GhProject, GhRepo, GhUser,
 };
+use circular_types::pull::CommentSubject;
 use circular_types::{
-    CloseReason, Comment, CommentId, FieldId, FieldValue, Issue, IssueFieldRef, IssueId, IssueRef, IssueState,
+    CloseReason, Comment, PullId, CommentId, FieldId, FieldValue, Issue, IssueFieldRef, IssueId, IssueRef, IssueState,
     Iteration, IterationId, Label, LabelId, MetaState, Milestone, MilestoneId, OptionId,
     ProjectItem, Repo, RepoId, StatusCategory, StatusOption, User, UserId, Workspace, WorkspaceId,
 };
@@ -117,7 +118,7 @@ pub fn actor(a: &GhActor) -> Option<(UserId, User)> {
     Some((id, user))
 }
 
-fn actor_id(a: &GhActor) -> Option<UserId> {
+pub(super) fn actor_id(a: &GhActor) -> Option<UserId> {
     a.id.as_ref()
         .filter(|_| a.login != "ghost")
         .map(|id| UserId::from(id.clone()))
@@ -157,7 +158,10 @@ pub fn milestone(m: &GhMilestone, repo: &RepoId) -> (MilestoneId, Milestone) {
 
 pub fn comment(c: &GhComment) -> (CommentId, Comment) {
     let comment = Comment {
-        issue: IssueId::from(c.issue.id.clone()),
+        subject: match &c.pull_request {
+            Some(pr) => CommentSubject::Pull(PullId::from(pr.id.clone())),
+            None => CommentSubject::Issue(IssueId::from(c.issue.id.clone())),
+        },
         author: c.author.as_ref().and_then(actor_id),
         body: c.body.clone(),
         github_created_at: c.created_at,
@@ -533,6 +537,7 @@ mod tests {
             default_done: None,
             iterations: Vec::new(),
             estimate_scale: EstimateScale::default(),
+            reviews: None,
             auto_add_repos: Vec::new(),
             access: Default::default(),
             issue_fields: Default::default(),

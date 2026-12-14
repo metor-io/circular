@@ -3,8 +3,9 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{CommentId, IssueId, LabelId, MilestoneId, RepoId, UserId};
+use crate::ids::{CommentId, LabelId, MilestoneId, RepoId, UserId};
 use crate::object::spec;
+use crate::pull::CommentSubject;
 
 /// A GitHub repository holding issues in some workspace's Project.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -62,10 +63,10 @@ pub struct Milestone {
 }
 spec!(Milestone, Milestone, MilestoneId, unscoped);
 
-/// A comment on an issue.
+/// A conversation comment on an issue or a pull request (D163).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
-    pub issue: IssueId,
+    pub subject: CommentSubject,
     /// `None` when GitHub reports a deleted account ("ghost").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<UserId>,

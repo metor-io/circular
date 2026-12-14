@@ -11,8 +11,9 @@ use circular_github::queries::{
     IssueQuery, IssueSubIssuesPage, NodeData, ProjectDefinitionQuery, ProjectItemIdsQuery,
     ProjectItemQuery, RepoQuery,
 };
+use circular_types::pull::CommentSubject;
 use circular_types::{
-    Comment, CommentId, Issue, IssueId, IssueRef, MetaState, Object, ProjectItem, ProjectItemId,
+    PullId, PullRequest, Comment, CommentId, Issue, IssueId, IssueRef, MetaState, Object, ProjectItem, ProjectItemId,
     Provenance, Repo, RepoId, Workspace, WorkspaceId, position,
 };
 use serde::de::DeserializeOwned;
@@ -55,6 +56,14 @@ impl SyncEngine {
             Kind::Team => self.refetch_team(t.installation, id, p).await,
             Kind::Revoked => self.revoke(id, p).await,
             Kind::Docs => self.refetch_docs(t.installation, id, p).await,
+            Kind::Pull => self.refetch_pull(t.installation, id, p).await,
+            Kind::PullBody => {
+                self.refresh_pull_body(t.installation, &circular_types::PullId::from(id.to_owned()))
+                    .await
+            }
+            Kind::PullThreads => self.refetch_pull_threads(t.installation, id, p).await,
+            Kind::MergeQueue => self.refetch_merge_queue(t.installation, id, p).await,
+            Kind::PullList => self.refetch_pull_list(t.installation, id, p).await,
         }
     }
 
@@ -166,6 +175,15 @@ impl SyncEngine {
                 }
             }
         }
+        // Pull requests that close it, the "Development" links included: one not stored yet
+        // joins the replica as a linked pull request (plan 16 §4.1).
+        for pr in gh.closed_by_pull_requests_references.iter().flat_map(Connection::items) {
+            let stored = store::find::<PullRequest>(&mut conn, &PullId::from(pr.id.clone())).await?;
+            if stored.is_none() {
+                let t = Target::new(Kind::Pull, pr.id.as_str(), installation, p.clone());
+                store::enqueue(&mut conn, &t, NOW).await?;
+            }
+        }
         Ok(())
     }
 
@@ -244,9 +262,9 @@ impl SyncEngine {
             async move {
                 match gh {
                     Some(gh) => {
-                        let issue = IssueId::from(gh.issue.id.clone());
-                        // Comments of issues outside every workspace aren't mirrored.
-                        if store::find::<Issue>(tx.conn(), &issue).await?.is_some() {
+                        // Comments of issues and pull requests outside every workspace aren't
+                        // mirrored.
+                        if subject_stored(tx.conn(), &map::comment(&gh).1.subject).await? {
                             write_comment(&mut tx, &gh, p).await?;
                         }
                     }
@@ -260,18 +278,24 @@ impl SyncEngine {
         .await
     }
 
-    /// Mirrors every comment on an issue and deletes stored ones GitHub no longer has.
+    /// Mirrors every comment on an issue or pull request's conversation and deletes stored ones
+    /// GitHub no longer has (D163).
     pub(super) async fn refetch_comments(
         &self,
         installation: u64,
         issue: &str,
         p: &Provenance,
     ) -> Result<()> {
-        let issue_id = IssueId::from(issue.to_owned());
-        if store::find::<Issue>(&mut *self.pool().acquire().await?, &issue_id)
-            .await?
-            .is_none()
-        {
+        let subject = {
+            let mut conn = self.pool().acquire().await?;
+            let pull = CommentSubject::Pull(PullId::from(issue.to_owned()));
+            if subject_stored(&mut conn, &pull).await? {
+                pull
+            } else {
+                CommentSubject::Issue(IssueId::from(issue.to_owned()))
+            }
+        };
+        if !subject_stored(&mut *self.pool().acquire().await?, &subject).await? {
             return Ok(());
         }
         let mut all = Vec::new();
@@ -282,8 +306,8 @@ impl SyncEngine {
                 .github()
                 .graphql::<IssueCommentsQuery>(installation, &vars)
                 .await?;
-            let Some(page) = data.into_node("Issue")? else {
-                // The issue is gone; its own refetch deletes it.
+            let Some(page) = data.into_node_of(&["Issue", "PullRequest"])? else {
+                // The subject is gone; its own refetch deletes it.
                 return Ok(());
             };
             after = page.comments.next().map(str::to_owned);
@@ -294,13 +318,13 @@ impl SyncEngine {
         }
         with_retry(self.pool(), |mut tx| {
             let all = &all;
-            let issue_id = issue_id.clone();
+            let subject = subject.clone();
             async move {
                 let keep: BTreeSet<&str> = all.iter().map(|c| c.id.as_str()).collect();
                 for c in all {
                     write_comment(&mut tx, c, p).await?;
                 }
-                for stale in comments_of(tx.conn(), &issue_id).await? {
+                for stale in comments_of(tx.conn(), subject.as_str()).await? {
                     if !keep.contains(stale.as_str()) {
                         store::remove::<Comment>(&mut tx, &stale, p).await?;
                     }
@@ -701,7 +725,7 @@ async fn write_issue(
 }
 
 /// Writes a repo, recording a rename in `former_names`.
-async fn write_repo(
+pub(super) async fn write_repo(
     tx: &mut Tx,
     id: RepoId,
     gh: &circular_github::queries::GhRepo,
@@ -759,7 +783,7 @@ async fn write_comment(tx: &mut Tx, gh: &GhComment, p: &Provenance) -> Result<()
 pub(super) async fn delete_issue(tx: &mut Tx, id: &IssueId, p: &Provenance) -> Result<()> {
     const ITEMS: &str =
         "SELECT id FROM objects WHERE type = 'project_item' AND payload->>'issue' = $1";
-    for c in comments_of(tx.conn(), id).await? {
+    for c in comments_of(tx.conn(), id.as_str()).await? {
         store::remove::<Comment>(tx, &c, p).await?;
     }
     let items: Vec<String> = sqlx::query_scalar(ITEMS)
@@ -773,13 +797,23 @@ pub(super) async fn delete_issue(tx: &mut Tx, id: &IssueId, p: &Provenance) -> R
     Ok(())
 }
 
-async fn comments_of(conn: &mut PgConnection, issue: &IssueId) -> Result<Vec<CommentId>> {
-    const SQL: &str = "SELECT id FROM objects WHERE type = 'comment' AND payload->>'issue' = $1";
+/// The comments on an issue's or pull request's conversation, by the subject's id.
+pub(super) async fn comments_of(conn: &mut PgConnection, subject: &str) -> Result<Vec<CommentId>> {
+    const SQL: &str = "SELECT id FROM objects WHERE type = 'comment'
+         AND (payload->'subject'->>'issue' = $1 OR payload->'subject'->>'pull' = $1)";
     let ids: Vec<String> = sqlx::query_scalar(SQL)
-        .bind(issue.as_str())
+        .bind(subject)
         .fetch_all(conn)
         .await?;
     Ok(ids.into_iter().map(CommentId::from).collect())
+}
+
+/// Whether the issue or pull request a comment is on is stored.
+pub(super) async fn subject_stored(conn: &mut PgConnection, subject: &CommentSubject) -> Result<bool> {
+    Ok(match subject {
+        CommentSubject::Issue(i) => store::find::<Issue>(conn, i).await?.is_some(),
+        CommentSubject::Pull(p) => store::find::<PullRequest>(conn, p).await?.is_some(),
+    })
 }
 
 async fn items_of_issue(

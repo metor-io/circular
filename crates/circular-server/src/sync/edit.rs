@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use circular_github::{FieldInput, Mutation, MutationError, Writer};
 use circular_types::codes::Code;
+use circular_types::pull::CommentSubject;
 use circular_types::{
     CloseReason, Comment, CommentId, CreateIssue, FieldSource, Issue, IssueId, IssuePatch,
     IssueRef, Meta, MetaState, Object, OptionId, Predecessor, ProjectItem, Provenance, Repo,
@@ -655,17 +656,17 @@ impl SyncEngine {
     pub async fn add_comment(
         &self,
         ws: &WorkspaceId,
-        issue: &IssueId,
+        subject: &CommentSubject,
         body: &str,
         writer: Writer<'_>,
         actor: &UserId,
     ) -> Result<Object<Comment>> {
-        let t = self.target(ws, issue).await?;
+        let installation = self.subject_installation(ws, subject).await?;
         if body.trim().is_empty() {
             return Err(invalid("a comment can't be blank"));
         }
         let m = Mutation::AddComment {
-            subject: issue.as_str().to_owned(),
+            subject: subject.as_str().to_owned(),
             body: body.to_owned(),
         };
         let labels = [label(&m)];
@@ -680,26 +681,25 @@ impl SyncEngine {
             ));
         };
         let p = by(Some(actor));
-        self.refetch_comment(t.installation(), &id, &p).await?;
-        self.refetch_issue(t.installation(), issue.as_str(), None, &p)
-            .await?;
+        self.refetch_comment(installation, &id, &p).await?;
+        self.refetch_subject(installation, subject, &p).await?;
         self.stored_comment(&CommentId::from(id)).await
     }
 
-    /// Edits or deletes (`body` is `None`) a comment on `issue` as the user.
+    /// Edits or deletes (`body` is `None`) a comment on `subject` as the user.
     pub async fn change_comment(
         &self,
         ws: &WorkspaceId,
-        issue: &IssueId,
+        subject: &CommentSubject,
         comment: &CommentId,
         body: Option<&str>,
         writer: Writer<'_>,
         actor: &UserId,
     ) -> Result<Option<Object<Comment>>> {
-        let t = self.target(ws, issue).await?;
+        let installation = self.subject_installation(ws, subject).await?;
         let stored = self.stored_comment(comment).await?;
-        if stored.spec.issue != *issue {
-            return Err(missing(format!("comment {comment} on issue {issue}")));
+        if stored.spec.subject != *subject {
+            return Err(missing(format!("comment {comment} on {subject}")));
         }
         let m = match body {
             Some(b) if b.trim().is_empty() => return Err(invalid("a comment can't be blank")),
@@ -718,15 +718,40 @@ impl SyncEngine {
         }
         let p = by(Some(actor));
         if body.is_some() {
-            self.refetch_comment(t.installation(), comment.as_str(), &p)
+            self.refetch_comment(installation, comment.as_str(), &p)
                 .await?;
             return self.stored_comment(comment).await.map(Some);
         }
-        self.refetch_comments(t.installation(), issue.as_str(), &p)
+        self.refetch_comments(installation, subject.as_str(), &p)
             .await?;
-        self.refetch_issue(t.installation(), issue.as_str(), None, &p)
-            .await?;
+        self.refetch_subject(installation, subject, &p).await?;
         Ok(None)
+    }
+
+    /// The installation that reads `subject` for `ws`. A pull request must be in the
+    /// workspace's replica (plan 16 §6.3).
+    async fn subject_installation(&self, ws: &WorkspaceId, subject: &CommentSubject) -> Result<u64> {
+        match subject {
+            CommentSubject::Issue(issue) => Ok(self.target(ws, issue).await?.installation()),
+            CommentSubject::Pull(pull) => {
+                let mut conn = self.pool().acquire().await?;
+                if !crate::replica::has_pull(&mut conn, ws, pull.as_str()).await? {
+                    return Err(missing(format!("pull request {pull} in workspace {ws}")));
+                }
+                let workspace = store::find::<Workspace>(&mut conn, ws)
+                    .await?
+                    .ok_or_else(|| missing(format!("workspace {ws}")))?;
+                Ok(workspace.spec.installation_id)
+            }
+        }
+    }
+
+    /// Refetches the issue or pull request a comment is on, for its count.
+    async fn refetch_subject(&self, installation: u64, subject: &CommentSubject, p: &Provenance) -> Result<()> {
+        match subject {
+            CommentSubject::Issue(i) => self.refetch_issue(installation, i.as_str(), None, p).await,
+            CommentSubject::Pull(pr) => self.refetch_pull(installation, pr.as_str(), p).await,
+        }
     }
 
     async fn stored_comment(&self, id: &CommentId) -> Result<Object<Comment>> {

@@ -86,6 +86,17 @@ impl GraphQlError {
                 .and_then(|p| p.as_str())
                 .is_some_and(|p| p == "issueField" || p == "issueFieldValue")
     }
+
+    /// A refusal to read a pull request's checks or merge queue entry, which an App without
+    /// the Checks, Commit statuses or Merge queues permission gets (D161). GitHub nulls the field;
+    /// the pull request reads as having none, and review settings say why.
+    fn review_field_refused(&self) -> bool {
+        (self.kind.as_deref() == Some("FORBIDDEN") || self.message.contains("Resource not accessible"))
+            && self.path.iter().any(|p| {
+                p.as_str()
+                    .is_some_and(|p| p == "statusCheckRollup" || p == "mergeQueueEntry")
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -495,10 +506,19 @@ async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> 
             "GitHub refused to read issue fields; the App needs the organization's issue fields permission"
         );
     }
+    if let Some(e) = parsed.errors.iter().find(|e| e.review_field_refused()) {
+        tracing::warn!(
+            operation = Q::NAME,
+            message = %e.message,
+            "GitHub refused to read checks or the merge queue; the App needs the Checks, Commit statuses and Merge queues permissions (D161)"
+        );
+    }
     let errors: Vec<_> = parsed
         .errors
         .into_iter()
-        .filter(|e| e.kind.as_deref() != Some("NOT_FOUND") && !e.issue_field_refused())
+        .filter(|e| {
+            e.kind.as_deref() != Some("NOT_FOUND") && !e.issue_field_refused() && !e.review_field_refused()
+        })
         .collect();
     if errors
         .iter()

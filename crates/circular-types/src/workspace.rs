@@ -55,6 +55,9 @@ pub struct Workspace {
     /// Its documents (plan 14): off until turned on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<crate::document::DocsConfig>,
+    /// Its pull-request review (plan 16): off until turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<crate::pull::ReviewConfig>,
 }
 spec!(Workspace, Workspace, WorkspaceId, unscoped);
 

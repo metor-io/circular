@@ -15,7 +15,9 @@ use crate::codes::Code;
 use crate::ids::{IssueId, IterationId, LabelId, MilestoneId, OptionId, RepoId, UserId};
 use crate::issue::{IssueRef, IssueState};
 use crate::object::{Object, Spec};
+use crate::live::CheckState;
 use crate::project::{Priority, ProjectItem};
+use crate::pull::{PullHead, PullState, QueueState, ReviewDecision};
 use crate::workspace::{StatusCategory, Workspace};
 use crate::{Label, Milestone, Repo, User};
 
@@ -43,10 +45,24 @@ pub enum Key {
     Has,
     Parent,
     Type,
+    /// A pull request's state: `open`, `merged` or `closed` (plan 16 §6.4).
+    State,
+    Draft,
+    /// GitHub's review decision.
+    Review,
+    /// Requested reviewers.
+    Reviewer,
+    /// Authors of submitted reviews.
+    ReviewedBy,
+    /// Author, assignees, requested reviewers and reviewers.
+    Involves,
+    Checks,
+    Queue,
+    Stack,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 15] = [
+    const ALL: [(&'static str, Key); 24] = [
         ("status", Self::Status),
         ("is", Self::Is),
         ("assignee", Self::Assignee),
@@ -62,6 +78,15 @@ impl Key {
         ("has", Self::Has),
         ("parent", Self::Parent),
         ("type", Self::Type),
+        ("state", Self::State),
+        ("draft", Self::Draft),
+        ("review", Self::Review),
+        ("reviewer", Self::Reviewer),
+        ("reviewed-by", Self::ReviewedBy),
+        ("involves", Self::Involves),
+        ("checks", Self::Checks),
+        ("queue", Self::Queue),
+        ("stack", Self::Stack),
     ];
 
     fn parse(s: &str) -> Option<Self> {
@@ -265,7 +290,10 @@ impl Query {
             };
             let filter = body
                 .split_once(':')
-                .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic()));
+                .filter(|(k, _)| {
+                    k.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && k.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+                });
             let Some((key, value)) = filter else {
                 if let Some(r) = RefTerm::parse(term) {
                     q.refs.push(r);
@@ -372,8 +400,57 @@ enum Pred {
     Has(Has),
     ParentIs(IssueId),
     Type(String),
-    /// `is:doc` (true) or `is:issue` (false), plan 14 §7.4.
-    Doc(bool),
+    /// `is:issue`, `is:doc` (plan 14 §7.4) or `is:pr` (plan 16 §6.4).
+    Subject(Subject),
+    /// `is:merged` and `state:merged`.
+    Merged,
+    Draft(bool),
+    /// `review:`; `None` is no decision.
+    Review(Option<ReviewDecision>),
+    Reviewer(UserId),
+    ReviewedBy(UserId),
+    Involves(UserId),
+    /// `checks:`; `None` is no checks.
+    Checks(Option<CheckState>),
+    Queued(bool),
+    QueueState(QueueState),
+    Stacked(bool),
+}
+
+/// What a query result is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subject {
+    Issue,
+    Doc,
+    Pull,
+}
+
+impl Pred {
+    /// Whether the predicate means anything for `s`. A filter with one that doesn't excludes
+    /// `s`, negated or not, so `review:approved` never lists issues and `-review:approved`
+    /// never lists them either.
+    fn applies(&self, s: Subject) -> bool {
+        match self {
+            Self::Subject(_) | Self::Repo(_) => true,
+            Self::Open(_)
+            | Self::Stale(_)
+            | Self::Assignee(_)
+            | Self::Author(_)
+            | Self::Label(_)
+            | Self::Milestone(_)
+            | Self::Involves(_) => s != Subject::Doc,
+            Self::Merged
+            | Self::Draft(_)
+            | Self::Review(_)
+            | Self::Reviewer(_)
+            | Self::ReviewedBy(_)
+            | Self::Checks(_)
+            | Self::Queued(_)
+            | Self::QueueState(_)
+            | Self::Stacked(_) => s == Subject::Pull,
+            _ => s == Subject::Issue,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +475,43 @@ pub struct Resolved {
     blocking: BTreeSet<IssueId>,
 }
 
+/// Whether `pull` satisfies one predicate that applies to pull requests.
+fn test_pull(p: &Pred, pull: &PullHead) -> bool {
+    match p {
+        Pred::Subject(s) => *s == Subject::Pull,
+        Pred::Open(open) => pull.is_open() == *open,
+        Pred::Merged => pull.state == PullState::Merged,
+        Pred::Stale(cutoff) => pull.github_updated_at.date_naive() < *cutoff,
+        Pred::Assignee(None) => pull.assignees.is_empty(),
+        Pred::Assignee(Some(u)) => pull.assignees.contains(u),
+        Pred::Author(u) => pull.author.as_ref() == Some(u),
+        Pred::Repo(r) => pull.repo == *r,
+        Pred::Label(None) => pull.labels.is_empty(),
+        Pred::Label(Some(set)) => pull.labels.iter().any(|l| set.contains(l)),
+        Pred::Milestone(None) => pull.milestone.is_none(),
+        Pred::Milestone(Some(set)) => pull.milestone.as_ref().is_some_and(|m| set.contains(m)),
+        Pred::Draft(d) => pull.draft == *d,
+        Pred::Review(want) => pull.review_decision == *want,
+        Pred::Reviewer(u) => pull.requested(u),
+        Pred::ReviewedBy(u) => pull.reviewed_by(u),
+        Pred::Involves(u) => pull.involves(u),
+        Pred::Checks(want) => pull.checks.map(|c| c.state) == *want,
+        Pred::Queued(q) => pull.queue.is_some() == *q,
+        Pred::QueueState(s) => pull.queue.as_ref().is_some_and(|q| q.state == *s),
+        Pred::Stacked(s) => pull.stack.is_some() == *s,
+        _ => false,
+    }
+}
+
+/// `true`, `yes`, `false` or `no`.
+fn yes_no(t: &str) -> Option<bool> {
+    match t.to_ascii_lowercase().as_str() {
+        "true" | "yes" => Some(true),
+        "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Urgency as a number, so `>=high` reads as "high or more urgent".
 fn urgency(p: Priority) -> u8 {
     match p {
@@ -412,7 +526,25 @@ impl Resolved {
     /// Whether the issue `id`, with `issue` and `item`, passes every filter.
     pub fn matches(&self, id: &IssueId, issue: &IssueHead, item: &ProjectItem) -> bool {
         self.filters.iter().all(|(negated, any_of)| {
-            any_of.iter().any(|p| self.test(p, id, issue, item)) != *negated
+            any_of.iter().all(|p| p.applies(Subject::Issue))
+                && any_of.iter().any(|p| self.test(p, id, issue, item)) != *negated
+        })
+    }
+
+    /// Whether a pull request passes every filter (plan 16 §6.4). Filters only issues have,
+    /// such as `status:` or `priority:`, exclude pull requests, negated or not; `repo:`,
+    /// `label:`, `assignee:` and the like work as for issues.
+    pub fn matches_pull(&self, pull: &PullHead) -> bool {
+        self.filters.iter().all(|(negated, any_of)| {
+            any_of.iter().all(|p| p.applies(Subject::Pull))
+                && any_of.iter().any(|p| test_pull(p, pull)) != *negated
+        })
+    }
+
+    /// Whether the query asks for pull requests only, with `is:pr`.
+    pub fn pulls_only(&self) -> bool {
+        self.filters.iter().any(|(negated, any_of)| {
+            !negated && any_of.iter().all(|p| *p == Pred::Subject(Subject::Pull))
         })
     }
 
@@ -420,9 +552,9 @@ impl Resolved {
     /// documents, negated or not (plan 14 §7.4).
     pub fn matches_document(&self, repo: &RepoId) -> bool {
         self.filters.iter().all(|(negated, any_of)| {
-            let applies = any_of.iter().all(|p| matches!(p, Pred::Doc(_) | Pred::Repo(_)));
+            let applies = any_of.iter().all(|p| p.applies(Subject::Doc));
             let holds = any_of.iter().any(|p| match p {
-                Pred::Doc(doc) => *doc,
+                Pred::Subject(s) => *s == Subject::Doc,
                 Pred::Repo(r) => r == repo,
                 _ => false,
             });
@@ -434,7 +566,7 @@ impl Resolved {
     pub fn documents_only(&self) -> bool {
         self.filters
             .iter()
-            .any(|(negated, any_of)| !negated && any_of.iter().all(|p| *p == Pred::Doc(true)))
+            .any(|(negated, any_of)| !negated && any_of.iter().all(|p| *p == Pred::Subject(Subject::Doc)))
     }
 
     /// Whether the query has no filters.
@@ -487,7 +619,17 @@ impl Resolved {
                 Has::Label => !i.labels.is_empty(),
             },
             Pred::ParentIs(p) => i.parent.as_ref() == Some(p),
-            Pred::Doc(doc) => !doc,
+            Pred::Subject(s) => *s == Subject::Issue,
+            Pred::Involves(u) => i.author.as_ref() == Some(u) || i.assignees.contains(u),
+            Pred::Merged
+            | Pred::Draft(_)
+            | Pred::Review(_)
+            | Pred::Reviewer(_)
+            | Pred::ReviewedBy(_)
+            | Pred::Checks(_)
+            | Pred::Queued(_)
+            | Pred::QueueState(_)
+            | Pred::Stacked(_) => false,
             Pred::Type(t) => i
                 .issue_type
                 .as_deref()
@@ -556,11 +698,14 @@ impl Context<'_> {
                 "parent" => Pred::Parent,
                 "child" => Pred::Child,
                 "stale" => Pred::Stale(self.today - Duration::days(STALE_DAYS)),
-                "doc" => Pred::Doc(true),
-                "issue" => Pred::Doc(false),
+                "doc" => Pred::Subject(Subject::Doc),
+                "issue" => Pred::Subject(Subject::Issue),
+                "pr" => Pred::Subject(Subject::Pull),
+                "merged" => Pred::Merged,
+                "draft" => Pred::Draft(true),
                 _ => {
                     return Err(bad(
-                        "open, closed, blocked, blocking, parent, child, stale, doc or issue",
+                        "open, closed, merged, draft, blocked, blocking, parent, child, stale, doc, issue or pr",
                     ));
                 }
             },
@@ -671,6 +816,38 @@ impl Context<'_> {
                 Pred::ParentIs(self.find_ref(&r).ok_or_else(|| unknown("issue"))?)
             }
             Key::Type => Pred::Type(t.to_owned()),
+            Key::State => match t.to_ascii_lowercase().as_str() {
+                "open" => Pred::Open(true),
+                "closed" => Pred::Open(false),
+                "merged" => Pred::Merged,
+                _ => return Err(bad("open, merged or closed")),
+            },
+            Key::Draft => Pred::Draft(yes_no(t).ok_or_else(|| bad("true or false"))?),
+            Key::Review => Pred::Review(match t.to_ascii_lowercase().as_str() {
+                "requested" | "required" => Some(ReviewDecision::ReviewRequired),
+                "approved" => Some(ReviewDecision::Approved),
+                "changes" | "changes_requested" => Some(ReviewDecision::ChangesRequested),
+                "none" => None,
+                _ => return Err(bad("requested, approved, changes or none")),
+            }),
+            Key::Reviewer => Pred::Reviewer(self.user(t).ok_or_else(|| unknown("user"))?),
+            Key::ReviewedBy => Pred::ReviewedBy(self.user(t).ok_or_else(|| unknown("user"))?),
+            Key::Involves => Pred::Involves(self.user(t).ok_or_else(|| unknown("user"))?),
+            Key::Checks => Pred::Checks(match t.to_ascii_lowercase().as_str() {
+                "failing" | "failure" => Some(CheckState::Failing),
+                "pending" => Some(CheckState::Pending),
+                "passing" | "success" => Some(CheckState::Passing),
+                "none" => None,
+                _ => return Err(bad("failing, pending, passing or none")),
+            }),
+            Key::Queue => match yes_no(t) {
+                Some(b) => Pred::Queued(b),
+                None => Pred::QueueState(
+                    serde_json::from_value(serde_json::Value::String(t.to_ascii_lowercase()))
+                        .map_err(|_| bad("true, false, queued, awaiting_checks, mergeable, unmergeable or locked"))?,
+                ),
+            },
+            Key::Stack => Pred::Stacked(yes_no(t).ok_or_else(|| bad("true or false"))?),
         })
     }
 

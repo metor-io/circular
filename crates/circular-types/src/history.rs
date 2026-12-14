@@ -98,7 +98,7 @@ pub struct FieldEvent {
 /// The issue field whose changes are logged as a bare marker, without the text.
 const BODY: &str = "body";
 /// Fields holding sets that GitHub may report in any order.
-const SET_FIELDS: &[&str] = &["assignees", "labels", "blocked_by"];
+const SET_FIELDS: &[&str] = &["assignees", "labels", "blocked_by", "requests"];
 
 impl FieldChange {
     /// The fields logged for `ty` (plan 01 §5.2). Other kinds log nothing.
@@ -107,6 +107,7 @@ impl FieldChange {
             ObjectType::ProjectItem => &[
                 "status", "priority", "estimate", "start", "target", "cycle", "archived",
             ],
+            ObjectType::PullRequest => &["state", "draft", "review_decision", "requests"],
             ObjectType::Issue => &[
                 "state",
                 "title",

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use circular_types::api::{CLIENT_SILENCE_SECS, CLOSE_RESYNC, ClientFrame, MAX_OPEN, WatchFrame};
 use circular_types::codes::Code;
-use circular_types::{DocId, IssueId, WorkspaceId};
+use circular_types::{DocId, IssueId, PullId, WorkspaceId};
 use circular_types::live::Target;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
@@ -37,6 +37,8 @@ pub struct Watch {
     ws: WorkspaceId,
     since: Option<i64>,
     open: BTreeSet<IssueId>,
+    /// Pull requests open on this watch; they count toward [`MAX_OPEN`] with issues.
+    open_pulls: BTreeSet<PullId>,
     socket: Option<Socket>,
     /// Whether the current socket has delivered a frame; the open set goes out on the first.
     heard: bool,
@@ -66,6 +68,7 @@ impl Watch {
             ws,
             since,
             open: BTreeSet::new(),
+            open_pulls: BTreeSet::new(),
             socket: None,
             heard: false,
             outbox: mpsc::unbounded(),
@@ -88,7 +91,7 @@ impl Watch {
     /// Opens `issue`: its events carry the body, and its comments are delivered (plan 04 §5.4).
     /// Past [`MAX_OPEN`] the server ignores further opens.
     pub async fn open(&mut self, issue: IssueId) -> Result<()> {
-        if self.open.len() >= MAX_OPEN || !self.open.insert(issue.clone()) {
+        if self.open.len() + self.open_pulls.len() >= MAX_OPEN || !self.open.insert(issue.clone()) {
             return Ok(());
         }
         self.send(&ClientFrame::Open { issue }).await
@@ -100,6 +103,28 @@ impl Watch {
             return Ok(());
         }
         self.send(&ClientFrame::Close { issue }).await
+    }
+
+    /// The pull requests open on this watch.
+    pub fn open_pulls(&self) -> &BTreeSet<PullId> {
+        &self.open_pulls
+    }
+
+    /// Opens `pull`: its events carry the body, and its reviews, threads, review comments,
+    /// revisions and conversation are delivered (plan 16 §6.2).
+    pub async fn open_pull(&mut self, pull: PullId) -> Result<()> {
+        if self.open.len() + self.open_pulls.len() >= MAX_OPEN || !self.open_pulls.insert(pull.clone()) {
+            return Ok(());
+        }
+        self.send(&ClientFrame::OpenPull { pull }).await
+    }
+
+    /// Closes `pull`.
+    pub async fn close_pull(&mut self, pull: PullId) -> Result<()> {
+        if !self.open_pulls.remove(&pull) {
+            return Ok(());
+        }
+        self.send(&ClientFrame::ClosePull { pull }).await
     }
 
     /// A handle that sends frames on this watch from elsewhere, such as live documents' ops.
@@ -221,6 +246,9 @@ impl Watch {
                         self.backoff.reset();
                         for issue in self.open.clone() {
                             self.send(&ClientFrame::Open { issue }).await?;
+                        }
+                        for pull in self.open_pulls.clone() {
+                            self.send(&ClientFrame::OpenPull { pull }).await?;
                         }
                         // Joins with no cursor: the document merges the state it gets with what
                         // it has, so the host never joins twice.

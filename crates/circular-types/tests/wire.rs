@@ -282,7 +282,7 @@ fn small_mirror_kinds() {
     golden(
         "IC_kwDOc",
         Comment {
-            issue: node("I_kwDOAbc"),
+            subject: CommentSubject::Issue(node("I_kwDOAbc")),
             author: None,
             body: "LGTM".into(),
             github_created_at: t("2026-12-01T00:00:00Z"),
@@ -290,7 +290,7 @@ fn small_mirror_kinds() {
         },
         envelope(
             "IC_kwDOc",
-            json!({"issue": "I_kwDOAbc", "body": "LGTM",
+            json!({"subject": {"issue": "I_kwDOAbc"}, "body": "LGTM",
                    "github_created_at": "2026-12-01T00:00:00Z",
                    "github_updated_at": "2026-12-01T00:00:00Z"}),
         ),
@@ -357,6 +357,12 @@ fn workspace_and_member() {
                 enabled: true,
                 repos: BTreeMap::from([(node("R_kgDOrepo"), vec!["docs".to_owned()])]),
             }),
+            reviews: Some(ReviewConfig {
+                enabled: true,
+                repos: vec![node("R_kgDOrepo")],
+                closed_days: 14,
+                ai_reviewers: vec!["coderabbitai".into()],
+            }),
         },
         envelope(
             ws_id.as_str(),
@@ -383,6 +389,8 @@ fn workspace_and_member() {
                 "issue_fields": {"PVTSSF_prio": {"id": "IFSS_kwDOprio",
                                                  "options": {"o1": "IFSSO_urgent"}}},
                 "docs": {"enabled": true, "repos": {"R_kgDOrepo": ["docs"]}},
+                "reviews": {"enabled": true, "repos": ["R_kgDOrepo"], "closed_days": 14,
+                            "ai_reviewers": ["coderabbitai"]},
             }),
         ),
     );
@@ -770,4 +778,308 @@ fn live_docs() {
     );
     let got = json!({"doc": doc, "frames": frames});
     assert_eq!(got, want);
+}
+
+#[test]
+fn pull_requests() {
+    use circular_types::live::CheckState;
+    use circular_types::pull::*;
+
+    let head = PullHead {
+        repo: node("R_kgDOrepo"),
+        number: 7,
+        title: "Speed up sync".into(),
+        state: PullState::Open,
+        draft: false,
+        author: Some(node("U_kgDOme")),
+        assignees: vec![node("U_kgDOme")],
+        labels: vec![node("LA_kwDOx")],
+        milestone: None,
+        base: BranchTip {
+            name: "main".into(),
+            oid: "b1".into(),
+        },
+        head: HeadRef {
+            name: "fast".into(),
+            repo: Some(node("R_kgDOrepo")),
+            owner: Some("metor-io".into()),
+            oid: "h1".into(),
+        },
+        merge_base: None,
+        revision: None,
+        revisions: 0,
+        changed_files: 3,
+        additions: 10,
+        deletions: 2,
+        mergeable: Mergeable::Mergeable,
+        merge_state: Some(MergeState::Blocked),
+        review_decision: Some(ReviewDecision::ReviewRequired),
+        requests: vec![
+            ReviewRequest {
+                reviewer: Reviewer::User(node("U_kgDOyou")),
+                requested_at: Some(t("2026-12-01T00:00:00Z")),
+                by: Some(node("U_kgDOme")),
+            },
+            ReviewRequest {
+                reviewer: Reviewer::Team {
+                    id: node("T_kwDOteam"),
+                    slug: "eng".into(),
+                },
+                requested_at: None,
+                by: None,
+            },
+        ],
+        latest_reviews: vec![ReviewSummary {
+            review: node("PRR_1"),
+            author: node("U_kgDOthem"),
+            state: ReviewState::Commented,
+            commit: Some("h0".into()),
+            submitted_at: t("2026-12-02T00:00:00Z"),
+        }],
+        threads: ThreadSummary {
+            total: 2,
+            unresolved: 1,
+        },
+        checks: Some(CheckSummary {
+            state: CheckState::Failing,
+            total: 4,
+            failing: 1,
+            pending: 1,
+            required_failing: 1,
+        }),
+        queue: Some(QueueEntry {
+            position: 2,
+            state: QueueState::AwaitingChecks,
+            enqueued_at: t("2026-12-03T00:00:00Z"),
+            eta_secs: Some(600),
+        }),
+        auto_merge: Some(AutoMerge {
+            method: MergeMethod::Squash,
+            enabled_by: Some(node("U_kgDOme")),
+            enabled_at: None,
+        }),
+        stack: Some(StackPlace {
+            stack: "ST_1".into(),
+            position: 1,
+            size: 2,
+        }),
+        closes: vec![node("I_kwDOAbc")],
+        comment_count: 3,
+        github_created_at: t("2026-12-01T00:00:00Z"),
+        github_updated_at: t("2026-12-03T00:00:00Z"),
+        closed_at: None,
+        merged_at: None,
+        merged_by: None,
+    };
+    let head_json = json!({
+        "repo": "R_kgDOrepo", "number": 7, "title": "Speed up sync", "state": "open",
+        "draft": false, "author": "U_kgDOme", "assignees": ["U_kgDOme"], "labels": ["LA_kwDOx"],
+        "base": {"name": "main", "oid": "b1"},
+        "head": {"name": "fast", "repo": "R_kgDOrepo", "owner": "metor-io", "oid": "h1"},
+        "revisions": 0, "changed_files": 3, "additions": 10, "deletions": 2,
+        "mergeable": "mergeable", "merge_state": "blocked", "review_decision": "review_required",
+        "requests": [
+            {"reviewer": {"user": "U_kgDOyou"}, "requested_at": "2026-12-01T00:00:00Z",
+             "by": "U_kgDOme"},
+            {"reviewer": {"team": {"id": "T_kwDOteam", "slug": "eng"}}},
+        ],
+        "latest_reviews": [{"review": "PRR_1", "author": "U_kgDOthem", "state": "commented",
+                            "commit": "h0", "submitted_at": "2026-12-02T00:00:00Z"}],
+        "threads": {"total": 2, "unresolved": 1},
+        "checks": {"state": "failing", "total": 4, "failing": 1, "pending": 1,
+                   "required_failing": 1},
+        "queue": {"position": 2, "state": "awaiting_checks",
+                  "enqueued_at": "2026-12-03T00:00:00Z", "eta_secs": 600},
+        "auto_merge": {"method": "squash", "enabled_by": "U_kgDOme"},
+        "stack": {"stack": "ST_1", "position": 1, "size": 2},
+        "closes": ["I_kwDOAbc"],
+        "comment_count": 3,
+        "github_created_at": "2026-12-01T00:00:00Z",
+        "github_updated_at": "2026-12-03T00:00:00Z",
+    });
+    golden("PR_kwDO7", head.clone(), envelope("PR_kwDO7", head_json.clone()));
+    let mut full_json = head_json;
+    full_json["body"] = json!("Faster.");
+    full_json["body_at"] = json!("2026-12-03T00:00:00Z");
+    golden(
+        "PR_kwDO7",
+        PullRequest {
+            fields: head,
+            body: "Faster.".into(),
+            body_at: Some(t("2026-12-03T00:00:00Z")),
+        },
+        envelope("PR_kwDO7", full_json),
+    );
+    golden(
+        "PRR_1",
+        PullReview {
+            pull: node("PR_kwDO7"),
+            author: Some(node("U_kgDOthem")),
+            state: ReviewState::ChangesRequested,
+            body: "Needs tests.".into(),
+            commit: Some("h0".into()),
+            submitted_at: t("2026-12-02T00:00:00Z"),
+        },
+        envelope(
+            "PRR_1",
+            json!({"pull": "PR_kwDO7", "author": "U_kgDOthem", "state": "changes_requested",
+                   "body": "Needs tests.", "commit": "h0",
+                   "submitted_at": "2026-12-02T00:00:00Z"}),
+        ),
+    );
+    golden(
+        "PRRT_1",
+        ReviewThread {
+            pull: node("PR_kwDO7"),
+            path: "src/sync.rs".into(),
+            subject: ThreadSubject::Line {
+                side: Side::Right,
+                line: 12,
+                start: Some(LineRef {
+                    side: Side::Right,
+                    line: 10,
+                }),
+            },
+            original: ThreadSubject::File,
+            original_commit: Some("h0".into()),
+            outdated: false,
+            resolved: true,
+            resolved_by: Some(node("U_kgDOme")),
+            comments: vec![node("PRRC_1")],
+        },
+        envelope(
+            "PRRT_1",
+            json!({"pull": "PR_kwDO7", "path": "src/sync.rs",
+                   "subject": {"on": "line", "side": "right", "line": 12,
+                               "start": {"side": "right", "line": 10}},
+                   "original": {"on": "file"}, "original_commit": "h0",
+                   "outdated": false, "resolved": true, "resolved_by": "U_kgDOme",
+                   "comments": ["PRRC_1"]}),
+        ),
+    );
+    golden(
+        "PRRC_1",
+        ReviewComment {
+            pull: node("PR_kwDO7"),
+            thread: node("PRRT_1"),
+            review: Some(node("PRR_1")),
+            author: Some(node("U_kgDOthem")),
+            body: "Why?".into(),
+            commit: Some("h0".into()),
+            minimized: Some("outdated".into()),
+            github_created_at: t("2026-12-02T00:00:00Z"),
+            github_updated_at: t("2026-12-02T00:00:00Z"),
+        },
+        envelope(
+            "PRRC_1",
+            json!({"pull": "PR_kwDO7", "thread": "PRRT_1", "review": "PRR_1",
+                   "author": "U_kgDOthem", "body": "Why?", "commit": "h0",
+                   "minimized": "outdated",
+                   "github_created_at": "2026-12-02T00:00:00Z",
+                   "github_updated_at": "2026-12-02T00:00:00Z"}),
+        ),
+    );
+    golden(
+        "prv_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        PullRevision {
+            pull: node("PR_kwDO7"),
+            ordinal: 2,
+            head: "h1".into(),
+            base_tip: "b1".into(),
+            merge_base: "m1".into(),
+            kind: RevisionKind::ForcePush,
+            pushed_by: None,
+            observed_at: t("2026-12-03T00:00:00Z"),
+            files: vec![RevisionFile {
+                path: "src/sync.rs".into(),
+                previous_path: None,
+                status: FileStatus::Modified,
+                base_blob: Some("bb".into()),
+                head_blob: Some("hb".into()),
+                additions: 10,
+                deletions: 2,
+                size: 4096,
+                binary: false,
+                generated: false,
+                hunks: Some(vec![Hunk {
+                    old_start: 1,
+                    old_lines: 3,
+                    new_start: 1,
+                    new_lines: 11,
+                }]),
+            }],
+            truncated: false,
+        },
+        envelope(
+            "prv_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"pull": "PR_kwDO7", "ordinal": 2, "head": "h1", "base_tip": "b1",
+                   "merge_base": "m1", "kind": "force_push",
+                   "observed_at": "2026-12-03T00:00:00Z",
+                   "files": [{"path": "src/sync.rs", "status": "modified", "base_blob": "bb",
+                              "head_blob": "hb", "additions": 10, "deletions": 2, "size": 4096,
+                              "binary": false, "generated": false,
+                              "hunks": [{"old_start": 1, "old_lines": 3, "new_start": 1,
+                                         "new_lines": 11}]}],
+                   "truncated": false}),
+        ),
+    );
+    golden(
+        "pvw_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+        PullViewer {
+            owner: node("U_kgDOme"),
+            pull: node("PR_kwDO7"),
+            viewed: BTreeMap::from([("src/sync.rs".to_owned(), ViewedState::Viewed)]),
+            pending: Some(PendingReview {
+                id: "PRR_pending".into(),
+                body: String::new(),
+                commit: "h1".into(),
+                threads: vec![PendingThread {
+                    id: "PRRC_p".into(),
+                    path: "src/sync.rs".into(),
+                    subject: ThreadSubject::File,
+                    body: "Hm".into(),
+                }],
+                replies: vec![PendingReply {
+                    id: "PRRC_r".into(),
+                    thread: node("PRRT_1"),
+                    body: "Ok".into(),
+                }],
+            }),
+            can: ViewerCan {
+                update: true,
+                ..ViewerCan::default()
+            },
+            permission: RepoPermission::Write,
+            head: "h1".into(),
+            read_at: t("2026-12-03T00:00:00Z"),
+        },
+        envelope(
+            "pvw_01JF8ZQK3V7W9X2Y4Z6A8B0C1D",
+            json!({"owner": "U_kgDOme", "pull": "PR_kwDO7",
+                   "viewed": {"src/sync.rs": "viewed"},
+                   "pending": {"id": "PRR_pending", "body": "", "commit": "h1",
+                               "threads": [{"id": "PRRC_p", "path": "src/sync.rs",
+                                            "subject": {"on": "file"}, "body": "Hm"}],
+                               "replies": [{"id": "PRRC_r", "thread": "PRRT_1", "body": "Ok"}]},
+                   "can": {"update": true, "merge_as_admin": false, "enable_auto_merge": false,
+                           "apply_suggestions": false},
+                   "permission": "write", "head": "h1", "read_at": "2026-12-03T00:00:00Z"}),
+        ),
+    );
+    golden(
+        "IC_kwDOpr",
+        Comment {
+            subject: CommentSubject::Pull(node("PR_kwDO7")),
+            author: None,
+            body: "Ship it".into(),
+            github_created_at: t("2026-12-01T00:00:00Z"),
+            github_updated_at: t("2026-12-01T00:00:00Z"),
+        },
+        envelope(
+            "IC_kwDOpr",
+            json!({"subject": {"pull": "PR_kwDO7"}, "body": "Ship it",
+                   "github_created_at": "2026-12-01T00:00:00Z",
+                   "github_updated_at": "2026-12-01T00:00:00Z"}),
+        ),
+    );
 }

@@ -145,6 +145,32 @@ fn watch_frames() {
         ClientFrame::Open { issue: node("I_1") },
         json!({"frame": "open", "issue": "I_1"}),
     );
+    golden(
+        ClientFrame::OpenPull { pull: node("PR_1") },
+        json!({"frame": "open_pull", "pull": "PR_1"}),
+    );
+    golden(
+        ClientFrame::ClosePull { pull: node("PR_1") },
+        json!({"frame": "close_pull", "pull": "PR_1"}),
+    );
+    golden(
+        WatchFrame::Event {
+            event: AnyEvent::PullRequest(Event::Delete {
+                seq: 11,
+                id: node("PR_1"),
+            }),
+        },
+        json!({"frame": "event", "event": {"kind": "pull_request", "op": "delete", "seq": 11, "id": "PR_1"}}),
+    );
+    golden(
+        WatchFrame::Event {
+            event: AnyEvent::ReviewThread(Event::Delete {
+                seq: 12,
+                id: node("PRRT_1"),
+            }),
+        },
+        json!({"frame": "event", "event": {"kind": "review_thread", "op": "delete", "seq": 12, "id": "PRRT_1"}}),
+    );
 }
 
 #[test]
@@ -174,6 +200,19 @@ fn update_workspace_distinguishes_null() {
         },
         json!({"default_done": "o1"}),
     );
+    golden(
+        UpdateWorkspace {
+            reviews: Some(circular_types::ReviewConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..UpdateWorkspace::default()
+        },
+        json!({"reviews": {"enabled": true, "repos": [], "closed_days": 14}}),
+    );
+    let reviews: UpdateWorkspace =
+        serde_json::from_value(json!({"reviews": {"enabled": true}})).unwrap();
+    assert_eq!(reviews.reviews.unwrap().closed_days, 14);
     golden(
         Invite {
             login: "octo".into(),

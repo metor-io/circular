@@ -175,6 +175,7 @@ impl FoundProject {
             access: Default::default(),
             issue_fields: Default::default(),
             docs: None,
+            reviews: None,
         };
         let mut ws = map::definition(&self.project, &stored);
         if ws.default_done.is_none() {

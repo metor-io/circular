@@ -180,6 +180,22 @@ node_id!(
     MilestoneId
 );
 node_id!(
+    /// The node id of a [`PullRequest`](crate::pull::PullRequest), such as `PR_kwDO…`.
+    PullId
+);
+node_id!(
+    /// The node id of a submitted [`PullReview`](crate::pull::PullReview), such as `PRR_kwDO…`.
+    PullReviewId
+);
+node_id!(
+    /// The node id of a [`ReviewThread`](crate::pull::ReviewThread), such as `PRRT_kwDO…`.
+    ThreadId
+);
+node_id!(
+    /// The node id of a [`ReviewComment`](crate::pull::ReviewComment), such as `PRRC_kwDO…`.
+    ReviewCommentId
+);
+node_id!(
     /// The node id of a GitHub Project (v2), such as `PVT_kwDO…`.
     ProjectId
 );
@@ -237,6 +253,16 @@ local_id!(
     /// The id of a mirrored [`Document`](crate::document::Document). A blob's node id changes
     /// with every edit, so documents get their own.
     DocumentId, "document", "docf"
+);
+local_id!(
+    /// The id of a [`PullRevision`](crate::pull::PullRevision): one head of a pull request as
+    /// Circular saw it. Revisions are Circular's own record, so they get Circular's ids.
+    RevisionId, "revision", "prv"
+);
+local_id!(
+    /// The id of a [`PullViewer`](crate::pull::PullViewer): one user's GitHub state on one
+    /// pull request.
+    ViewerId, "pull viewer", "pvw"
 );
 
 #[cfg(test)]

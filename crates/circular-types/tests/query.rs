@@ -373,3 +373,77 @@ fn refs_resolve_when_unambiguous() {
     assert!(refs("#1").is_empty());
     assert!(refs("core#99").is_empty());
 }
+
+#[test]
+fn pull_request_filters() {
+    use circular_types::pull::PullHead;
+
+    let w = World::new();
+    let pull = |extra: serde_json::Value| -> PullHead {
+        let mut v = json!({
+            "repo": "R_core", "number": 9, "title": "Fix", "state": "open", "draft": false,
+            "author": "U_ann",
+            "base": {"name": "main", "oid": "b"}, "head": {"name": "fix", "oid": "h"},
+            "changed_files": 1, "additions": 1, "deletions": 0, "mergeable": "mergeable",
+            "comment_count": 0,
+            "github_created_at": "2026-12-01T00:00:00Z", "github_updated_at": "2026-12-10T00:00:00Z",
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        from(v)
+    };
+    let pulls = [
+        ("asked", pull(json!({"requests": [{"reviewer": {"user": "U_me"}}],
+                               "review_decision": "review_required",
+                               "checks": {"state": "failing", "total": 2, "failing": 1,
+                                          "pending": 0, "required_failing": 1}}))),
+        ("draft", pull(json!({"draft": true, "author": "U_me", "repo": "R_web"}))),
+        ("merged", pull(json!({"state": "merged", "merged_at": "2026-12-09T00:00:00Z",
+                               "latest_reviews": [{"review": "PRR_1", "author": "U_me",
+                                   "state": "approved", "submitted_at": "2026-12-08T00:00:00Z"}],
+                               "review_decision": "approved"}))),
+        ("queued", pull(json!({"queue": {"position": 1, "state": "awaiting_checks",
+                                         "enqueued_at": "2026-12-09T00:00:00Z"},
+                               "stack": {"stack": "S", "position": 1, "size": 2},
+                               "labels": ["LA_bug_core"]}))),
+    ];
+    let ctx = w.ctx();
+    let run = |q: &str| -> Vec<&str> {
+        let r = Query::parse(q).unwrap().resolve(&ctx).unwrap();
+        pulls
+            .iter()
+            .filter(|(_, p)| r.matches_pull(p))
+            .map(|(name, _)| *name)
+            .collect()
+    };
+    assert_eq!(run("is:pr"), ["asked", "draft", "merged", "queued"]);
+    assert_eq!(run("is:open"), ["asked", "draft", "queued"]);
+    assert_eq!(run("is:merged"), ["merged"]);
+    assert_eq!(run("state:merged"), ["merged"]);
+    assert_eq!(run("state:closed"), ["merged"]);
+    assert_eq!(run("is:draft"), ["draft"]);
+    assert_eq!(run("draft:no"), ["asked", "merged", "queued"]);
+    assert_eq!(run("review:requested"), ["asked"]);
+    assert_eq!(run("review:approved"), ["merged"]);
+    assert_eq!(run("reviewer:@me"), ["asked"]);
+    assert_eq!(run("reviewed-by:@me"), ["merged"]);
+    assert_eq!(run("involves:@me"), ["asked", "draft", "merged"]);
+    assert_eq!(run("author:@me"), ["draft"]);
+    assert_eq!(run("checks:failing"), ["asked"]);
+    assert_eq!(run("queue:yes"), ["queued"]);
+    assert_eq!(run("queue:awaiting_checks"), ["queued"]);
+    assert_eq!(run("stack:yes"), ["queued"]);
+    assert_eq!(run("repo:web"), ["draft"]);
+    assert_eq!(run("label:bug"), ["queued"]);
+    // Issue-only filters leave pull requests out, negated or not.
+    assert!(run("status:todo").is_empty());
+    assert!(run("-status:todo").is_empty());
+    assert!(run("is:issue").is_empty());
+    assert!(Query::parse("is:pr").unwrap().resolve(&ctx).unwrap().pulls_only());
+    // And pull request filters leave issues out.
+    assert!(w.run("is:pr").is_empty());
+    assert!(w.run("review:requested").is_empty());
+    assert_eq!(w.run("is:issue"), ["I_1", "I_2", "I_3", "I_4"]);
+    assert_eq!(w.run("involves:@me"), ["I_1", "I_3"]);
+}

@@ -83,6 +83,20 @@ pub enum Signal {
     /// A repo's documents (plan 14), by repo node id: a push to its default branch or a
     /// review branch, or a change to a review's pull request, reviews or checks.
     Docs(String),
+    /// A pull request, with its repo so the inbox can check scope (plan 16 §4.1).
+    Pull { pull: String, repo: String },
+    /// A pull request's reviews, review threads and review comments.
+    PullThreads { pull: String, repo: String },
+    /// The pull requests a check or status is about: by number in `repo`, or, when GitHub
+    /// names none (a fork's head), by head commit. Refetched after a longer wait, since CI
+    /// sends bursts (gap-fill 7).
+    Checks {
+        repo: String,
+        numbers: Vec<u64>,
+        sha: Option<String>,
+    },
+    /// A base branch's merge queue, by repo and branch name.
+    MergeQueue { repo: String, branch: String },
 }
 
 /// A parsed delivery.
@@ -125,8 +139,8 @@ impl Delivery {
         self.payload.get("sender")?.get("node_id")?.as_str()
     }
 
-    /// What to refetch. Events sync doesn't follow yield nothing, and so do pull requests and
-    /// drafts (D69).
+    /// What to refetch. Events sync doesn't follow yield nothing, and so do Project items that
+    /// hold pull requests or drafts (D69); pull requests come by repo instead (D149).
     pub fn signals(&self) -> Vec<Signal> {
         let p = &self.payload;
         let id = |ptr: &str| {
@@ -135,6 +149,36 @@ impl Delivery {
                 .map(str::to_owned)
         };
         let issue = |ptr: &str| id(ptr).map(Signal::Issue);
+        let repo = id("/repository");
+        let pull = |pull: Option<String>| {
+            Some(Signal::Pull { pull: pull?, repo: repo.clone()? })
+        };
+        let threads = |pull: Option<String>| {
+            Some(Signal::PullThreads { pull: pull?, repo: repo.clone()? })
+        };
+        let queue = |base: Option<&Value>| {
+            let base = base?.as_str()?;
+            Some(Signal::MergeQueue {
+                repo: repo.clone()?,
+                branch: base.strip_prefix("refs/heads/").unwrap_or(base).to_owned(),
+            })
+        };
+        // A check run or suite names its pull requests by number; a fork's names none.
+        let checks = |ptr: &str| {
+            let run = p.pointer(ptr)?;
+            let numbers = run
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|pr| pr.get("number")?.as_u64())
+                .collect();
+            Some(Signal::Checks {
+                repo: repo.clone()?,
+                numbers,
+                sha: run.get("head_sha").and_then(Value::as_str).map(str::to_owned),
+            })
+        };
         let signals: Vec<Option<Signal>> = match self.event.as_str() {
             "issues" if self.action() == Some("transferred") => {
                 vec![
@@ -144,8 +188,16 @@ impl Delivery {
                 ]
             }
             "issues" => vec![issue("/issue")],
-            // `issue_comment` fires for PR comments too.
-            "issue_comment" if p.pointer("/issue/pull_request").is_some() => vec![],
+            // `issue_comment` fires for PR conversation comments too (D163); `issue` is then
+            // the pull request.
+            "issue_comment" if p.pointer("/issue/pull_request").is_some() => {
+                let pull = pull(id("/issue"));
+                if self.action() == Some("deleted") {
+                    vec![id("/issue").map(Signal::Comments), pull]
+                } else {
+                    vec![id("/comment").map(Signal::Comment), pull]
+                }
+            }
             "issue_comment" if self.action() == Some("deleted") => {
                 vec![id("/issue").map(Signal::Comments), issue("/issue")]
             }
@@ -199,8 +251,36 @@ impl Delivery {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let ours = head.starts_with(circular_types::document::REVIEW_PREFIX);
-                vec![id("/repository").filter(|_| ours).map(Signal::Docs)]
+                let mut v = vec![id("/repository").filter(|_| ours).map(Signal::Docs)];
+                match self.event.as_str() {
+                    "pull_request" => {
+                        v.push(pull(id("/pull_request")));
+                        if matches!(self.action(), Some("enqueued" | "dequeued")) {
+                            v.push(queue(p.pointer("/pull_request/base/ref")));
+                        }
+                    }
+                    "pull_request_review" => {
+                        v.push(pull(id("/pull_request")));
+                        v.push(threads(id("/pull_request")));
+                    }
+                    _ => v.push(checks("/check_suite")),
+                }
+                v
             }
+            "pull_request_review_comment" | "pull_request_review_thread" => {
+                vec![threads(id("/pull_request"))]
+            }
+            "check_run" => vec![checks("/check_run")],
+            "status" => vec![
+                repo.clone()
+                    .zip(p.get("sha").and_then(Value::as_str))
+                    .map(|(repo, sha)| Signal::Checks {
+                        repo,
+                        numbers: Vec::new(),
+                        sha: Some(sha.to_owned()),
+                    }),
+            ],
+            "merge_group" => vec![queue(p.pointer("/merge_group/base_ref"))],
             _ => vec![],
         };
         signals.into_iter().flatten().collect()
@@ -282,9 +362,82 @@ mod tests {
         let d = delivery(
             "issue_comment",
             json!({"action": "created",
-            "issue": {"node_id": "PR_1", "pull_request": {}}, "comment": {"node_id": "IC_1"}}),
+            "issue": {"node_id": "PR_1", "pull_request": {}}, "comment": {"node_id": "IC_1"},
+            "repository": {"node_id": "R_1"}}),
         );
-        assert!(d.signals().is_empty());
+        assert_eq!(d.signals(), [Signal::Comment("IC_1".into()), pull("PR_1")]);
+    }
+
+    fn pull(id: &str) -> Signal {
+        Signal::Pull {
+            pull: id.into(),
+            repo: "R_1".into(),
+        }
+    }
+
+    #[test]
+    fn pull_request_signals() {
+        let pr = |event: &str, action: &str| {
+            delivery(
+                event,
+                json!({"action": action, "repository": {"node_id": "R_1"},
+                "pull_request": {"node_id": "PR_1", "head": {"ref": "fix"}, "base": {"ref": "main"}}}),
+            )
+        };
+        let threads = Signal::PullThreads {
+            pull: "PR_1".into(),
+            repo: "R_1".into(),
+        };
+        assert_eq!(pr("pull_request", "opened").signals(), [pull("PR_1")]);
+        assert_eq!(
+            pr("pull_request", "enqueued").signals(),
+            [
+                pull("PR_1"),
+                Signal::MergeQueue {
+                    repo: "R_1".into(),
+                    branch: "main".into()
+                }
+            ]
+        );
+        assert_eq!(
+            pr("pull_request_review", "submitted").signals(),
+            [pull("PR_1"), threads.clone()]
+        );
+        assert_eq!(
+            pr("pull_request_review_comment", "created").signals(),
+            std::slice::from_ref(&threads)
+        );
+        assert_eq!(pr("pull_request_review_thread", "resolved").signals(), [threads]);
+        let d = delivery(
+            "check_run",
+            json!({"action": "completed", "repository": {"node_id": "R_1"},
+            "check_run": {"head_sha": "abc", "pull_requests": [{"number": 4}]}}),
+        );
+        let checks = |numbers: Vec<u64>| Signal::Checks {
+            repo: "R_1".into(),
+            numbers,
+            sha: Some("abc".into()),
+        };
+        assert_eq!(d.signals(), [checks(vec![4])]);
+        let d = delivery("status", json!({"sha": "abc", "repository": {"node_id": "R_1"}}));
+        assert_eq!(d.signals(), [checks(Vec::new())]);
+        let d = delivery(
+            "merge_group",
+            json!({"action": "checks_requested", "repository": {"node_id": "R_1"},
+            "merge_group": {"base_ref": "refs/heads/main"}}),
+        );
+        let queue = Signal::MergeQueue {
+            repo: "R_1".into(),
+            branch: "main".into(),
+        };
+        assert_eq!(d.signals(), [queue]);
+        // A document review branch keeps its docs signal too.
+        let d = delivery(
+            "pull_request",
+            json!({"action": "closed", "repository": {"node_id": "R_1"},
+            "pull_request": {"node_id": "PR_1", "head": {"ref": "circular/docs/x"}}}),
+        );
+        assert_eq!(d.signals(), [Signal::Docs("R_1".into()), pull("PR_1")]);
     }
 
     #[test]

@@ -74,6 +74,7 @@
 4014 job_failed
 4015 github_token_rejected
 4016 docs_not_permitted
+4017 reviews_not_permitted
 5010 client_unknown_code
 5011 client_transport
 5012 client_decode

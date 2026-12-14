@@ -8,8 +8,9 @@ use chrono::{TimeDelta, Utc};
 use circular_github::queries::{
     ById, ByIds, GhIssue, GhItem, IssuesQuery, IssuesSince, ProjectItemsQuery, RepoIssuesSinceQuery,
 };
+use circular_types::pull::PullHead;
 use circular_types::{
-    Comment, FieldSource, Issue, IssueId, Label, MetaState, Milestone, Object, ProjectItem,
+    PullReview, ReviewComment, ReviewThread, Comment, FieldSource, Issue, IssueId, Label, MetaState, Milestone, Object, ProjectItem,
     ProjectItemId, Provenance, Repo, Spec, User, Workspace, WorkspaceId, position,
 };
 use sqlx::PgConnection;
@@ -155,6 +156,8 @@ impl SyncEngine {
         state.item_updated_at = latest.item_updated_at;
         state.last_incremental = Some(started);
         store::save_state(&mut conn, ws, &state).await?;
+        drop(conn);
+        self.reconcile_pulls(ws, false).await?;
         self.inner.wake.notify_waiters();
         Ok(())
     }
@@ -293,6 +296,8 @@ impl SyncEngine {
         state.last_full = Some(started);
         state.last_incremental = Some(started);
         store::save_state(&mut conn, ws, &state).await?;
+        drop(conn);
+        self.reconcile_pulls(ws, true).await?;
         Ok(())
     }
 
@@ -311,8 +316,9 @@ impl SyncEngine {
     }
 
     /// Deletes mirror objects nothing references (gap-fill 4): issues outside every workspace
-    /// that no kept issue names as a predecessor, comments of deleted issues, and repos, users,
-    /// labels and milestones no remaining object points to.
+    /// that no kept issue names as a predecessor, pull requests outside every review window
+    /// that close no kept issue (plan 16 §4.6), comments of deleted issues and pull requests,
+    /// and repos, users, labels and milestones no remaining object points to.
     pub async fn collect_garbage(&self) -> Result<()> {
         let p = Provenance::new(FieldSource::Reconcile);
         let mut conn = self.pool().acquire().await?;
@@ -352,13 +358,20 @@ impl SyncEngine {
             self.issue_gone(id, &p).await?;
         }
 
+        let doomed_pulls = self.collect_pulls().await?;
+
         let mut conn = self.pool().acquire().await?;
         let issues: Vec<Object<Issue>> = all(&mut conn).await?;
+        let pulls: Vec<Object<PullHead>> = all(&mut conn).await?;
         let comments: Vec<Object<Comment>> = all(&mut conn).await?;
-        let issue_ids: BTreeSet<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+        let subjects: BTreeSet<&str> = issues
+            .iter()
+            .map(|i| i.id.as_str())
+            .chain(pulls.iter().map(|p| p.id.as_str()))
+            .collect();
         let orphan_comments: Vec<_> = comments
             .iter()
-            .filter(|c| !issue_ids.contains(c.spec.issue.as_str()))
+            .filter(|c| !subjects.contains(c.spec.subject.as_str()))
             .map(|c| c.id.clone())
             .collect();
         self.remove_all::<Comment>(&orphan_comments, &p).await?;
@@ -366,10 +379,12 @@ impl SyncEngine {
         let labels: BTreeSet<&str> = issues
             .iter()
             .flat_map(|i| i.spec.labels.iter().map(|l| l.as_str()))
+            .chain(pulls.iter().flat_map(|p| p.spec.labels.iter().map(|l| l.as_str())))
             .collect();
         let milestones: BTreeSet<&str> = issues
             .iter()
             .filter_map(|i| i.spec.milestone.as_ref().map(|m| m.as_str()))
+            .chain(pulls.iter().filter_map(|p| p.spec.milestone.as_ref().map(|m| m.as_str())))
             .collect();
         let stale_labels: Vec<_> = all::<Label>(&mut conn)
             .await?
@@ -389,11 +404,15 @@ impl SyncEngine {
         let mut repos: BTreeSet<String> = issues
             .iter()
             .map(|i| i.spec.repo.as_str().to_owned())
+            .chain(pulls.iter().map(|p| p.spec.repo.as_str().to_owned()))
             .collect();
         for w in all::<Workspace>(&mut conn).await? {
             repos.extend(w.spec.auto_add_repos.iter().map(|r| r.as_str().to_owned()));
             if let Some(docs) = &w.spec.docs {
                 repos.extend(docs.repos.keys().map(|r| r.as_str().to_owned()));
+            }
+            if let Some(reviews) = &w.spec.reviews {
+                repos.extend(reviews.repos.iter().map(|r| r.as_str().to_owned()));
             }
         }
         let documents = all::<circular_types::Document>(&mut conn).await?;
@@ -434,6 +453,18 @@ impl SyncEngine {
                 .iter()
                 .filter_map(|c| c.spec.author.as_ref().map(|u| u.as_str().to_owned())),
         );
+        for pull in &pulls {
+            users.extend(pull.spec.people().map(|u| u.as_str().to_owned()));
+        }
+        for r in all::<PullReview>(&mut conn).await? {
+            users.extend(r.spec.author.map(|u| u.as_str().to_owned()));
+        }
+        for c in all::<ReviewComment>(&mut conn).await? {
+            users.extend(c.spec.author.map(|u| u.as_str().to_owned()));
+        }
+        for t in all::<ReviewThread>(&mut conn).await? {
+            users.extend(t.spec.resolved_by.map(|u| u.as_str().to_owned()));
+        }
         users.extend(
             all::<circular_types::Member>(&mut conn)
                 .await?
@@ -449,6 +480,7 @@ impl SyncEngine {
             .collect();
         self.remove_all::<User>(&stale_users, &p).await?;
         let total = doomed.len()
+            + doomed_pulls
             + orphan_comments.len()
             + stale_labels.len()
             + stale_milestones.len()

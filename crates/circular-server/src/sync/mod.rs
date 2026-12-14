@@ -7,6 +7,7 @@
 mod docs;
 pub(crate) use docs::by_path as docs_by_path;
 mod map;
+mod pulls;
 mod reconcile;
 mod edit;
 mod fields;
@@ -242,6 +243,8 @@ struct Inner {
     /// Live documents, which a docs refetch brings up to GitHub. Set once the live workers
     /// start.
     live: std::sync::OnceLock<crate::live::Live>,
+    /// Pull requests' checks as last read, for 30 s (plan 16 §6.3).
+    checks: pulls::ChecksCache,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -279,6 +282,7 @@ impl SyncEngine {
                 wake: Notify::new(),
                 job_wake: Notify::new(),
                 live: std::sync::OnceLock::new(),
+                checks: std::sync::Mutex::default(),
             }),
         }
     }
@@ -397,6 +401,13 @@ impl SyncEngine {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Turns every pending delivery into queued targets without running them, so a test can
+    /// see what a burst of deliveries queues.
+    pub async fn drain_inbox(&self) -> Result<()> {
+        while self.process_delivery().await? {}
+        Ok(())
     }
 
     /// Finds the issue `r` names: by current repo name, then by a repo's former names, then by
@@ -541,6 +552,10 @@ impl SyncEngine {
         };
         let target = |kind, id: &str| Target::new(kind, id, installation, provenance.clone());
         let mut targets = Vec::new();
+        // Pull request signals count only for repos some workspace reviews, or for pull
+        // requests already stored, such as ones linked to an issue (plan 16 §4.1).
+        let mut scope: Option<pulls::ReviewScope> = None;
+        let mut checked = Vec::new();
         for s in signals {
             match s {
                 Signal::Issue(id) => targets.push(target(Kind::Issue, &id)),
@@ -585,6 +600,26 @@ impl SyncEngine {
                 }
                 Signal::AuthorizationRevoked(user) => targets.push(target(Kind::Revoked, &user)),
                 Signal::Docs(repo) => targets.push(target(Kind::Docs, &repo)),
+                Signal::Pull { pull, repo } => {
+                    if pulls::in_scope(conn, &mut scope, &pull, &repo).await? {
+                        targets.push(target(Kind::Pull, &pull));
+                    }
+                }
+                Signal::PullThreads { pull, repo } => {
+                    if pulls::in_scope(conn, &mut scope, &pull, &repo).await? {
+                        targets.push(target(Kind::PullThreads, &pull));
+                    }
+                }
+                Signal::Checks { repo, numbers, sha } => {
+                    for id in SyncEngine::pulls_checked(conn, &repo, &numbers, sha.as_deref()).await? {
+                        checked.push(target(Kind::Pull, &id));
+                    }
+                }
+                Signal::MergeQueue { repo, branch } => {
+                    if pulls::scope(conn, &mut scope).await?.covers(&circular_types::RepoId::from(repo.clone())) {
+                        targets.push(target(Kind::MergeQueue, &format!("{repo}:{branch}")));
+                    }
+                }
                 Signal::Milestone(id) => {
                     const SQL: &str = "SELECT id FROM objects WHERE type = 'issue' AND payload->>'milestone' = $1";
                     for issue in sqlx::query_scalar::<_, String>(SQL)
@@ -600,6 +635,9 @@ impl SyncEngine {
         for t in &targets {
             let delay = if t.kind == Kind::Order { ORDER_DEBOUNCE } else { COALESCE };
             store::enqueue(conn, t, delay).await?;
+        }
+        for t in &checked {
+            store::enqueue(conn, t, pulls::CHECKS_COALESCE).await?;
         }
         Ok(())
     }

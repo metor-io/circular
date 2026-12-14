@@ -205,7 +205,7 @@ fn applies_each_kind() {
         CommentId::from("IC_1".to_owned()),
         17,
         Comment {
-            issue: i1.clone(),
+            subject: i1.clone().into(),
             author: None,
             body: "Hi".into(),
             github_created_at: t(),

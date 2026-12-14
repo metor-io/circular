@@ -24,6 +24,7 @@ pub mod meta;
 pub mod object;
 pub mod position;
 pub mod project;
+pub mod pull;
 pub mod query;
 pub mod reserved;
 pub mod schedule;
@@ -40,13 +41,18 @@ pub use github::{Comment, Label, Milestone, Repo, User};
 pub use history::{FieldChange, FieldEvent, FieldSource, Provenance};
 pub use ids::{
     BadLocalId, ChartId, CommentId, DocId, DocumentId, EmptyNodeId, FieldId, IssueId, IterationId, LabelId, MemberId,
-    MilestoneId, OptionId, ProjectId, ProjectItemId, RepoId, SessionId, TeamId, UserId,
-    UserTokenId, ViewId, WorkspaceId, WriteJobId,
+    MilestoneId, OptionId, ProjectId, ProjectItemId, PullId, PullReviewId, RepoId, ReviewCommentId,
+    RevisionId, SessionId, TeamId, ThreadId, UserId, UserTokenId, ViewId, ViewerId, WorkspaceId,
+    WriteJobId,
 };
 pub use issue::{BadIssueRef, CloseReason, Issue, IssueRef, IssueState};
 pub use meta::{LinkKind, META_VERSION, Meta, MetaError, MetaState, Predecessor};
 pub use object::{DeriveCtx, NoDerived, Object, ObjectType, Spec};
 pub use project::{FieldValue, Priority, ProjectItem};
+pub use pull::{
+    CommentSubject, PullHead, PullRequest, PullReview, PullRevision, PullState, PullViewer, ReviewComment,
+    ReviewConfig, ReviewThread,
+};
 pub use chart::{Chart, CreateChart, UpdateChart};
 pub use reserved::View;
 pub use slug::{Slug, SlugError};

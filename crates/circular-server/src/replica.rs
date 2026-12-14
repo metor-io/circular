@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use circular_types::api::{IssueHead, SnapshotLine};
+use circular_types::pull::PullHead;
 use circular_types::{
     Chart, Label, Member, Milestone, Object, ObjectType, ProjectItem, Repo, Spec, User, Workspace,
     WorkspaceId, WriteJob,
@@ -28,6 +29,30 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
      WHERE o.type = 'issue' AND o.id IN (
        SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
      ORDER BY o.id";
+
+/// The pull requests in the workspace's replica (plan 16 §6.1): those of its review repos that
+/// are open or ended within `closed_days`, and those that close one of its issues. Binds the
+/// workspace as `$1`.
+macro_rules! pulls_in {
+    () => {
+        "type = 'pull_request' AND (
+           (payload->>'repo' IN (
+              SELECT jsonb_array_elements_text(payload->'reviews'->'repos') FROM objects
+              WHERE type = 'workspace' AND id = $1 AND (payload->'reviews'->>'enabled')::boolean)
+            AND (payload->>'state' = 'open'
+              OR COALESCE(payload->>'merged_at', payload->>'closed_at')::timestamptz > now() - make_interval(
+                   days => (SELECT COALESCE((payload->'reviews'->>'closed_days')::int, 14)
+                            FROM objects WHERE type = 'workspace' AND id = $1))))
+           OR COALESCE(payload->'closes', '[]'::jsonb) ?| ARRAY(
+              SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1))"
+    };
+}
+
+/// The workspace's pull requests, as heads.
+const PULLS: &str = select_objects!(concat!("WHERE ", pulls_in!(), " ORDER BY id"));
+
+/// The ids of the workspace's pull requests.
+const PULL_IDS: &str = concat!("SELECT id FROM objects WHERE ", pulls_in!());
 
 /// The repos whose documents the workspace's Docs section covers (plan 14).
 macro_rules! doc_repos {
@@ -62,7 +87,8 @@ pub async fn doc_repos(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<Hash
 }
 
 /// The shared objects the replica references, of the kind `$2`.
-const SHARED: &str = "WITH issues AS (
+const SHARED: &str = concat!("WITH pulls AS (SELECT payload FROM objects WHERE ", pulls_in!(), "),
+     issues AS (
        SELECT o.payload FROM objects o
        WHERE o.type = 'issue' AND o.id IN (
          SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)),
@@ -72,6 +98,18 @@ const SHARED: &str = "WITH issues AS (
        UNION SELECT jsonb_array_elements_text(payload->'assignees') FROM issues
        UNION SELECT jsonb_array_elements_text(payload->'labels') FROM issues
        UNION SELECT payload->>'milestone' FROM issues
+       UNION SELECT payload->>'repo' FROM pulls
+       UNION SELECT payload->>'author' FROM pulls
+       UNION SELECT payload->>'merged_by' FROM pulls
+       UNION SELECT jsonb_array_elements_text(payload->'assignees') FROM pulls
+       UNION SELECT jsonb_array_elements_text(payload->'labels') FROM pulls
+       UNION SELECT payload->>'milestone' FROM pulls
+       UNION SELECT r->'reviewer'->>'user' FROM pulls, jsonb_array_elements(payload->'requests') r
+       UNION SELECT r->>'by' FROM pulls, jsonb_array_elements(payload->'requests') r
+       UNION SELECT r->>'author' FROM pulls, jsonb_array_elements(payload->'latest_reviews') r
+       UNION SELECT payload->'auto_merge'->>'enabled_by' FROM pulls
+       UNION SELECT jsonb_array_elements_text(payload->'reviews'->'repos') FROM objects
+         WHERE type = 'workspace' AND id = $1 AND (payload->'reviews'->>'enabled')::boolean
        UNION SELECT payload->>'user' FROM objects WHERE type = 'member' AND workspace = $1
        UNION SELECT jsonb_object_keys(payload->'docs'->'repos') FROM objects
          WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean
@@ -81,7 +119,7 @@ const SHARED: &str = "WITH issues AS (
            WHERE type = 'workspace' AND id = $1 AND (payload->'docs'->>'enabled')::boolean))
      SELECT id, type::text AS type, workspace, version, payload, created_at, updated_at
      FROM objects WHERE type = $2::object_type AND id IN (SELECT id FROM refs WHERE id IS NOT NULL)
-     ORDER BY id";
+     ORDER BY id");
 
 /// The kinds a replica's shared objects come in.
 pub const SHARED_KINDS: [ObjectType; 4] = [
@@ -144,6 +182,8 @@ pub async fn read(
     emit(charts.into_iter().map(SnapshotLine::Chart).collect()).await?;
     let issues = typed::<IssueHead>(rows(conn, ISSUES, ws, None).await?)?;
     emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
+    let pulls = typed::<PullHead>(rows(conn, PULLS, ws, None).await?)?;
+    emit(pulls.into_iter().map(SnapshotLine::PullRequest).collect()).await?;
     let docs = typed::<circular_types::live::Doc>(rows(conn, DOCS, ws, None).await?)?;
     emit(docs.into_iter().map(SnapshotLine::Doc).collect()).await?;
     let documents = typed::<circular_types::Document>(rows(conn, DOCUMENTS, ws, None).await?)?;
@@ -183,6 +223,18 @@ pub async fn routing(
     Ok((items.into_iter().collect(), shared))
 }
 
+/// The ids of the pull requests in the replica of `ws`.
+pub async fn pulls(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(PULL_IDS).bind(ws.as_str()).fetch_all(conn).await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether `pull` is in the replica of `ws`, as routes check before answering (plan 16 §6.3).
+pub async fn has_pull(conn: &mut PgConnection, ws: &WorkspaceId, pull: &str) -> Result<bool> {
+    const SQL: &str = concat!("SELECT EXISTS (SELECT 1 FROM objects WHERE id = $2 AND ", pulls_in!(), ")");
+    Ok(sqlx::query_scalar(SQL).bind(ws.as_str()).bind(pull).fetch_one(conn).await?)
+}
+
 /// One object as a snapshot line, by type and id, if it exists. Issues come as heads.
 pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<Option<SnapshotLine>> {
     let Some(row) = sqlx::query_as::<_, ObjectRow>(ONE)
@@ -206,6 +258,10 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         ObjectType::Chart => SnapshotLine::Chart(Object::try_from(row)?),
         ObjectType::Doc => SnapshotLine::Doc(Object::try_from(row)?),
         ObjectType::Document => SnapshotLine::Document(Object::try_from(row)?),
+        ObjectType::PullRequest => SnapshotLine::PullRequest(Object::try_from(row)?),
+        ObjectType::PullReview => SnapshotLine::PullReview(Object::try_from(row)?),
+        ObjectType::ReviewThread => SnapshotLine::ReviewThread(Object::try_from(row)?),
+        ObjectType::ReviewComment => SnapshotLine::ReviewComment(Object::try_from(row)?),
         _ => return Ok(None),
     }))
 }

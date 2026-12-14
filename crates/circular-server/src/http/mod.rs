@@ -7,6 +7,7 @@ mod extract;
 mod files;
 mod lookup;
 mod me;
+mod pulls;
 mod setup;
 mod search;
 mod signin;
@@ -220,6 +221,17 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/workspaces/{ws}/issues/{id}/comments/{cid}",
             patch(writes::edit_comment).delete(writes::delete_comment),
+        )
+        .route("/workspaces/{ws}/pulls/{id}", get(pulls::pull))
+        .route("/workspaces/{ws}/pulls/{id}/detail", get(pulls::detail))
+        .route("/workspaces/{ws}/pulls/{id}/checks", get(pulls::checks))
+        .route(
+            "/workspaces/{ws}/pulls/{id}/comments",
+            get(pulls::comments).post(pulls::add_comment),
+        )
+        .route(
+            "/workspaces/{ws}/pulls/{id}/comments/{cid}",
+            patch(pulls::edit_comment).delete(pulls::delete_comment),
         )
         .route(
             "/workspaces/{ws}/jobs/{id}",

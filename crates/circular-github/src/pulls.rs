@@ -1,0 +1,567 @@
+//! The GraphQL operations pull-request sync runs (plan 16 §4.2), with their response shapes.
+//!
+//! As in [`queries`](crate::queries), every lookup goes through `node(id:)`, so a deleted pull
+//! request reads as a null node. Enumerations stay GitHub's strings here; sync maps them.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::client::Query;
+use crate::queries::{
+    ById, Connection, Count, GhActor, GhLabel, GhMilestone, GhRepo, GhUser, Login, Node, NodeData,
+};
+
+/// Pastes the fragments the pull request operations share after an operation.
+macro_rules! with_fragments {
+    ($op:literal) => {
+        concat!(
+            $op,
+            "
+fragment Actor on Actor { __typename login avatarUrl ... on Node { id } }
+fragment Reviewer on RequestedReviewer { __typename
+  ... on User { id login name avatarUrl } ... on Bot { id login avatarUrl }
+  ... on Mannequin { id login avatarUrl } ... on Team { id slug } }
+fragment ReviewStamp on PullRequestReview { id state submittedAt createdAt commit { oid } author { ...Actor } }
+fragment PullFields on PullRequest {
+  id number title state isDraft createdAt updatedAt closedAt mergedAt
+  repository { id name owner { login } isPrivate isArchived }
+  author { ...Actor }
+  mergedBy { ...Actor }
+  assignees(first: 20) { totalCount nodes { id login name avatarUrl } }
+  labels(first: 50) { totalCount nodes { id name color description } }
+  milestone { id number title dueOn state }
+  baseRefName baseRefOid headRefName headRefOid
+  headRepository { id owner { login } }
+  changedFiles additions deletions mergeable mergeStateStatus reviewDecision
+  comments { totalCount }
+  reviewRequests(first: 50) { nodes { requestedReviewer { ...Reviewer } } }
+  latestOpinionatedReviews(first: 50) { nodes { ...ReviewStamp } }
+  latestReviews(first: 50) { nodes { ...ReviewStamp } }
+  mergeQueueEntry { position state enqueuedAt estimatedTimeToMerge }
+  autoMergeRequest { mergeMethod enabledAt enabledBy { ...Actor } }
+  stack { id size }
+  stackEntry { position }
+  closingIssuesReferences(first: 25) { nodes { id } }
+  commits(last: 1) { nodes { commit { oid statusCheckRollup { state
+    contexts(first: 100) { totalCount nodes { __typename
+      ... on CheckRun { status conclusion isRequired(pullRequestId: $id) }
+      ... on StatusContext { state isRequired(pullRequestId: $id) } } } } } } }
+  timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 50) { nodes {
+    ... on ReviewRequestedEvent { createdAt actor { ...Actor } requestedReviewer { ...Reviewer } } } }
+}"
+        )
+    };
+}
+
+/// A commit, by oid.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Oid {
+    pub oid: String,
+}
+
+// --- The head ----------------------------------------------------------------------------------
+
+/// One pull request with everything its head stores (plan 16 §4.2), body aside.
+pub struct PullHeadQuery;
+impl Query for PullHeadQuery {
+    const NAME: &'static str = "PullHead";
+    const TEXT: &'static str = with_fragments!(
+        "query PullHead($id: ID!) { node(id: $id) { __typename ... on PullRequest { ...PullFields } } }"
+    );
+    type Vars = ById;
+    type Data = NodeData<GhPull>;
+}
+
+/// A pull request as `PullFields` returns it.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPull {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    pub is_draft: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub repository: GhRepo,
+    pub author: Option<GhActor>,
+    pub merged_by: Option<GhActor>,
+    pub assignees: Connection<GhUser>,
+    pub labels: Option<Connection<GhLabel>>,
+    pub milestone: Option<GhMilestone>,
+    pub base_ref_name: String,
+    pub base_ref_oid: String,
+    pub head_ref_name: String,
+    pub head_ref_oid: String,
+    pub head_repository: Option<GhHeadRepo>,
+    pub changed_files: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
+    pub mergeable: String,
+    pub merge_state_status: Option<String>,
+    pub review_decision: Option<String>,
+    pub comments: Count,
+    pub review_requests: Connection<GhReviewRequest>,
+    pub latest_opinionated_reviews: Connection<GhReviewStamp>,
+    pub latest_reviews: Connection<GhReviewStamp>,
+    pub merge_queue_entry: Option<GhQueueEntry>,
+    pub auto_merge_request: Option<GhAutoMerge>,
+    #[serde(default)]
+    pub stack: Option<GhStack>,
+    #[serde(default)]
+    pub stack_entry: Option<GhStackEntry>,
+    pub closing_issues_references: Connection<Node>,
+    pub commits: Connection<GhPullCommit>,
+    pub timeline_items: Connection<GhRequestedEvent>,
+}
+
+/// The repo a head branch lives in.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhHeadRepo {
+    pub id: String,
+    pub owner: Login,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhReviewRequest {
+    pub requested_reviewer: Option<GhReviewer>,
+}
+
+/// A user, bot, mannequin or team asked for a review. Teams have a slug and no login.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhReviewer {
+    #[serde(rename = "__typename")]
+    pub typename: String,
+    pub id: Option<String>,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub slug: Option<String>,
+}
+
+/// A review as the head summarizes it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhReviewStamp {
+    pub id: String,
+    /// `PENDING`, `COMMENTED`, `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`.
+    pub state: String,
+    pub submitted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub commit: Option<Oid>,
+    pub author: Option<GhActor>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhQueueEntry {
+    pub position: u32,
+    /// GitHub's `MergeQueueEntryState`, such as `AWAITING_CHECKS`.
+    pub state: String,
+    pub enqueued_at: DateTime<Utc>,
+    pub estimated_time_to_merge: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhAutoMerge {
+    /// `MERGE`, `SQUASH` or `REBASE`.
+    pub merge_method: String,
+    pub enabled_at: Option<DateTime<Utc>>,
+    pub enabled_by: Option<GhActor>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhStack {
+    pub id: String,
+    pub size: u32,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhStackEntry {
+    pub position: u32,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhPullCommit {
+    pub commit: GhRollupCommit,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRollupCommit {
+    pub oid: String,
+    pub status_check_rollup: Option<GhRollup>,
+}
+
+/// A commit's checks and statuses, rolled up.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhRollup {
+    /// `SUCCESS`, `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`.
+    pub state: String,
+    pub contexts: Connection<GhContext>,
+}
+
+/// A check run or status context, as the head counts it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhContext {
+    #[serde(rename = "__typename")]
+    pub typename: String,
+    /// A check run's `status`, such as `COMPLETED`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// A completed check run's `conclusion`.
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    /// A status context's `state`.
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub is_required: Option<bool>,
+}
+
+/// A `ReviewRequestedEvent`, for when each request was made.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRequestedEvent {
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub actor: Option<GhActor>,
+    #[serde(default)]
+    pub requested_reviewer: Option<GhReviewer>,
+}
+
+/// A pull request's body, read lazily (gap-fill 9).
+pub struct PullBodyQuery;
+impl Query for PullBodyQuery {
+    const NAME: &'static str = "PullBody";
+    const TEXT: &'static str =
+        "query PullBody($id: ID!) { node(id: $id) { __typename ... on PullRequest { body updatedAt } } }";
+    type Vars = ById;
+    type Data = NodeData<GhPullBody>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPullBody {
+    pub body: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+// --- Reviews and threads -----------------------------------------------------------------------
+
+/// Variables of [`PullThreadsQuery`]: one cursor per connection.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadsPage {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<String>,
+}
+
+/// A pull request's submitted reviews and review threads, 50 of each a page, with each thread's
+/// first 30 comments.
+pub struct PullThreadsQuery;
+impl Query for PullThreadsQuery {
+    const NAME: &'static str = "PullThreads";
+    const TEXT: &'static str = "query PullThreads($id: ID!, $reviews: String, $threads: String) {
+  node(id: $id) { __typename ... on PullRequest {
+    reviews(first: 50, after: $reviews) { pageInfo { hasNextPage endCursor }
+      nodes { id state body submittedAt createdAt commit { oid } author { __typename login avatarUrl ... on Node { id } } } }
+    reviewThreads(first: 50, after: $threads) { pageInfo { hasNextPage endCursor }
+      nodes { id path line startLine diffSide startDiffSide originalLine originalStartLine
+        subjectType isOutdated isResolved resolvedBy { __typename login avatarUrl ... on Node { id } }
+        comments(first: 30) { totalCount pageInfo { hasNextPage endCursor } nodes { ...ReviewCommentFields } } } }
+  } } }
+fragment ReviewCommentFields on PullRequestReviewComment {
+  id body createdAt updatedAt isMinimized minimizedReason author { __typename login avatarUrl ... on Node { id } }
+  commit { oid } originalCommit { oid } pullRequestReview { id }
+}";
+    type Vars = ThreadsPage;
+    type Data = NodeData<GhThreadsPage>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhThreadsPage {
+    pub reviews: Connection<GhReview>,
+    pub review_threads: Connection<GhThread>,
+}
+
+/// A review with its summary text.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhReview {
+    pub id: String,
+    pub state: String,
+    pub body: String,
+    pub submitted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub commit: Option<Oid>,
+    pub author: Option<GhActor>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub start_line: Option<u32>,
+    /// `LEFT` or `RIGHT`.
+    pub diff_side: Option<String>,
+    pub start_diff_side: Option<String>,
+    pub original_line: Option<u32>,
+    pub original_start_line: Option<u32>,
+    /// `LINE` or `FILE`.
+    pub subject_type: Option<String>,
+    pub is_outdated: bool,
+    pub is_resolved: bool,
+    pub resolved_by: Option<GhActor>,
+    pub comments: Connection<GhReviewComment>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhReviewComment {
+    pub id: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub is_minimized: bool,
+    pub minimized_reason: Option<String>,
+    pub author: Option<GhActor>,
+    pub commit: Option<Oid>,
+    pub original_commit: Option<Oid>,
+    pub pull_request_review: Option<Node>,
+}
+
+/// The rest of a thread's comments, past the first 30.
+pub struct ThreadCommentsQuery;
+impl Query for ThreadCommentsQuery {
+    const NAME: &'static str = "ThreadComments";
+    const TEXT: &'static str = "query ThreadComments($id: ID!, $after: String) {
+  node(id: $id) { __typename ... on PullRequestReviewThread {
+    comments(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { ...ReviewCommentFields } } } } }
+fragment ReviewCommentFields on PullRequestReviewComment {
+  id body createdAt updatedAt isMinimized minimizedReason author { __typename login avatarUrl ... on Node { id } }
+  commit { oid } originalCommit { oid } pullRequestReview { id }
+}";
+    type Vars = ById;
+    type Data = NodeData<GhThreadComments>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhThreadComments {
+    pub comments: Connection<GhReviewComment>,
+}
+
+// --- Listings ----------------------------------------------------------------------------------
+
+/// Variables of [`RepoPullsQuery`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PullsPage {
+    pub id: String,
+    /// `OPEN`, `CLOSED`, `MERGED`.
+    pub states: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// A repo's pull requests, most recently updated first, 100 a page (plan 16 §4.6).
+pub struct RepoPullsQuery;
+impl Query for RepoPullsQuery {
+    const NAME: &'static str = "RepoPulls";
+    const TEXT: &'static str = "query RepoPulls($id: ID!, $states: [PullRequestState!], $after: String) {
+  node(id: $id) { __typename ... on Repository {
+    pullRequests(first: 100, after: $after, states: $states, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor } nodes { id number state updatedAt closedAt mergedAt headRefOid } } } } }";
+    type Vars = PullsPage;
+    type Data = NodeData<GhRepoPulls>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRepoPulls {
+    pub pull_requests: Connection<GhPullStamp>,
+}
+
+/// A pull request in a listing.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPullStamp {
+    pub id: String,
+    pub number: u64,
+    pub state: String,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub head_ref_oid: String,
+}
+
+/// Variables of [`MergeQueueQuery`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct QueueOf {
+    /// The repo's node id.
+    pub id: String,
+    pub branch: String,
+}
+
+/// A base branch's merge queue.
+pub struct MergeQueueQuery;
+impl Query for MergeQueueQuery {
+    const NAME: &'static str = "MergeQueue";
+    const TEXT: &'static str = "query MergeQueue($id: ID!, $branch: String!) {
+  node(id: $id) { __typename ... on Repository { mergeQueue(branch: $branch) {
+    entries(first: 100) { nodes { position state enqueuedAt estimatedTimeToMerge pullRequest { id } } } } } } }";
+    type Vars = QueueOf;
+    type Data = NodeData<GhRepoQueue>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRepoQueue {
+    pub merge_queue: Option<GhMergeQueue>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhMergeQueue {
+    pub entries: Connection<GhQueuedPull>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhQueuedPull {
+    pub position: u32,
+    pub state: String,
+    pub enqueued_at: DateTime<Utc>,
+    pub estimated_time_to_merge: Option<u64>,
+    pub pull_request: Option<Node>,
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// The head commit's check runs and status contexts in full, for `GET …/pulls/{id}/checks`.
+pub struct PullChecksQuery;
+impl Query for PullChecksQuery {
+    const NAME: &'static str = "PullChecks";
+    const TEXT: &'static str = "query PullChecks($id: ID!) {
+  node(id: $id) { __typename ... on PullRequest { headRefOid
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { state
+      contexts(first: 100) { nodes { __typename
+        ... on CheckRun { name status conclusion detailsUrl startedAt completedAt title
+          isRequired(pullRequestId: $id) checkSuite { app { name } } }
+        ... on StatusContext { context state description targetUrl createdAt
+          isRequired(pullRequestId: $id) } } } } } } } } } }";
+    type Vars = ById;
+    type Data = NodeData<GhPullChecks>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPullChecks {
+    pub head_ref_oid: String,
+    pub commits: Connection<GhChecksCommit>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhChecksCommit {
+    pub commit: GhChecksRollupCommit,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhChecksRollupCommit {
+    pub oid: String,
+    pub status_check_rollup: Option<GhChecksRollup>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhChecksRollup {
+    pub contexts: Connection<GhCheck>,
+}
+
+/// A check run or status context in full.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhCheck {
+    #[serde(rename = "__typename")]
+    pub typename: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub details_url: Option<String>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_required: Option<bool>,
+    #[serde(default)]
+    pub check_suite: Option<GhCheckSuite>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhCheckSuite {
+    pub app: Option<GhApp>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhApp {
+    pub name: String,
+}
+
+/// Probes what review reads of a repo needs beyond D142: its default branch's checks and
+/// statuses, and its merge queue (D161). An installation that hasn't approved them answers
+/// with `FORBIDDEN` errors.
+pub struct ReviewAccessQuery;
+impl Query for ReviewAccessQuery {
+    const NAME: &'static str = "ReviewAccess";
+    const TEXT: &'static str = "query ReviewAccess($id: ID!) {
+  node(id: $id) { __typename ... on Repository {
+    defaultBranchRef { target { ... on Commit { checkSuites(first: 1) { totalCount } status { state } } } }
+    mergeQueue { id } } } }";
+    type Vars = ById;
+    type Data = NodeData<serde_json::Value>;
+}
+
+impl GhReviewer {
+    /// The reviewer as an actor, when it is one rather than a team.
+    pub fn actor(&self) -> Option<GhActor> {
+        (self.typename != "Team").then(|| GhActor {
+            typename: self.typename.clone(),
+            login: self.login.clone().unwrap_or_default(),
+            avatar_url: self.avatar_url.clone().unwrap_or_default(),
+            id: self.id.clone(),
+        })
+    }
+}

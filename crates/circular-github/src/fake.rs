@@ -17,7 +17,9 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use crate::webhook::WebhookSecret;
 
 mod git;
+mod pulls;
 pub use git::FakePull;
+pub use pulls::{FakeCheck, FakePr, FakeQueue, FakeRequest, FakeReviewer};
 use crate::{AppCredentials, Credentials, GitHub, Secret};
 
 /// The test App's id.
@@ -66,6 +68,8 @@ struct State {
     server_token_rejected: bool,
     /// Repository contents (plan 14).
     git: git::Git,
+    /// Review pull requests (plan 16).
+    pr: pulls::Prs,
 }
 
 struct Team {
@@ -113,7 +117,8 @@ struct Issue {
 }
 
 struct Comment {
-    issue: String,
+    /// The issue or pull request it is on.
+    subject: String,
     body: String,
     author: Option<String>,
     created_at: DateTime<Utc>,
@@ -489,7 +494,7 @@ impl FakeGitHub {
     pub fn delete_issue(&self, issue: &str) {
         let mut s = self.lock();
         s.issues.remove(issue);
-        s.comments.retain(|_, c| c.issue != issue);
+        s.comments.retain(|_, c| c.subject != issue);
         let items: Vec<String> = s
             .items
             .iter()
@@ -520,12 +525,12 @@ impl FakeGitHub {
         let comments: Vec<String> = s
             .comments
             .iter()
-            .filter(|(_, c)| c.issue == issue)
+            .filter(|(_, c)| c.subject == issue)
             .map(|(id, _)| id.clone())
             .collect();
         for id in comments {
             let mut c = s.comments.remove(&id).expect("comment");
-            c.issue = new.clone();
+            c.subject = new.clone();
             let cid = s.next_id("IC");
             s.comments.insert(cid, c);
         }
@@ -542,7 +547,7 @@ impl FakeGitHub {
 
     // --- Comments ----------------------------------------------------------------------------
 
-    /// Comments on an issue and returns the comment's id.
+    /// Comments on an issue or a pull request and returns the comment's id.
     pub fn add_comment(&self, issue: &str, author: Option<&str>, body: &str) -> String {
         let mut s = self.lock();
         let id = s.next_id("IC");
@@ -550,7 +555,7 @@ impl FakeGitHub {
         s.comments.insert(
             id.clone(),
             Comment {
-                issue: issue.into(),
+                subject: issue.into(),
                 body: body.into(),
                 author: author.map(str::to_owned),
                 created_at: now,
@@ -853,7 +858,7 @@ impl State {
         let repo = &self.repos[&i.repo];
         let page = |ids: Vec<Value>| json!({"totalCount": ids.len(), "nodes": ids});
         let node = |id: &String| json!({"id": id});
-        let comments = self.comments.values().filter(|c| c.issue == id).count();
+        let comments = self.comments.values().filter(|c| c.subject == id).count();
         let items: Vec<Value> = self
             .items
             .iter()
@@ -880,6 +885,7 @@ impl State {
             "blockedBy": page(i.blocked_by.iter().map(node).collect()),
             "comments": {"totalCount": comments},
             "projectItems": {"nodes": items},
+            "closedByPullRequestsReferences": {"nodes": self.pr.closing(id)},
         })
     }
 
@@ -887,7 +893,8 @@ impl State {
         let c = &self.comments[id];
         json!({"__typename": "IssueComment", "id": id, "body": c.body,
             "createdAt": c.created_at, "updatedAt": c.updated_at,
-            "author": self.actor(c.author.as_ref()), "issue": {"id": c.issue}})
+            "author": self.actor(c.author.as_ref()), "issue": {"id": c.subject},
+            "pullRequest": self.pr.pulls.contains_key(&c.subject).then(|| json!({"id": c.subject}))})
     }
 
     fn item_json(&self, id: &str) -> Value {
@@ -1041,17 +1048,21 @@ impl State {
                 ))
             }
             "IssueComments" => {
-                if !self.issues.contains_key(id) {
+                let typename = if self.issues.contains_key(id) {
+                    "Issue"
+                } else if self.pr.pulls.contains_key(id) {
+                    "PullRequest"
+                } else {
                     return typed(None);
-                }
+                };
                 let all: Vec<Value> = self
                     .comments
                     .iter()
-                    .filter(|(_, c)| c.issue == id)
+                    .filter(|(_, c)| c.subject == id)
                     .map(|(cid, _)| self.comment_json(cid))
                     .collect();
                 typed(Some(
-                    json!({"__typename": "Issue", "comments": self.page(all, after)}),
+                    json!({"__typename": typename, "comments": self.page(all, after)}),
                 ))
             }
             "Comment" => typed(
@@ -1183,6 +1194,13 @@ impl Respond for GraphQl {
                 json!({"__typename": "Repository", "viewerPermission": if write { "WRITE" } else { "READ" }})
             });
             return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
+        }
+        if let Some((data, errors)) = self.0.lock().expect("fake lock").answer_pulls(op, &body["variables"]) {
+            let mut out = json!({"data": data});
+            if !errors.is_empty() {
+                out["errors"] = json!(errors);
+            }
+            return ResponseTemplate::new(200).set_body_json(out);
         }
         if let Some(data) = self.0.lock().expect("fake lock").answer_git(op, &body["variables"]) {
             return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
@@ -1645,16 +1663,16 @@ impl State {
             }
             "addComment" => {
                 let issue = s("subjectId");
-                let i = self
-                    .issues
-                    .get_mut(&issue)
-                    .ok_or_else(|| missing("issue", &issue))?;
-                i.updated_at = now;
+                match (self.issues.get_mut(&issue), self.pr.pulls.get_mut(&issue)) {
+                    (Some(i), _) => i.updated_at = now,
+                    (None, Some(p)) => p.updated_at = now,
+                    (None, None) => return Err(missing("issue", &issue)),
+                }
                 let id = self.next_id("IC");
                 self.comments.insert(
                     id.clone(),
                     Comment {
-                        issue,
+                        subject: issue,
                         body: s("body"),
                         author: (actor != "installation").then(|| actor.to_owned()),
                         created_at: now,

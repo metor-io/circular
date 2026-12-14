@@ -9,7 +9,7 @@ use crate::codes::Code;
 use crate::event::Event;
 use crate::github::{Comment, Label, Milestone, Repo, User};
 use crate::ids::{
-    CommentId, FieldId, IssueId, LabelId, MilestoneId, OptionId, RepoId, SessionId, UserId,
+    CommentId, FieldId, IssueId, LabelId, MilestoneId, OptionId, PullId, RepoId, SessionId, UserId,
     WorkspaceId,
 };
 use crate::ids::DocId;
@@ -19,6 +19,7 @@ use crate::text::{Lamport, Op};
 use crate::meta::MetaState;
 use crate::object::{Object, spec};
 use crate::project::ProjectItem;
+use crate::pull::{PullHead, PullRequest, PullReview, PullRevision, PullViewer, ReviewComment, ReviewThread};
 use crate::workspace::{
     EstimateScale, FieldMapping, Member, ProjectRef, Role, StatusOption, Workspace,
 };
@@ -35,7 +36,7 @@ pub const CLIENT_SILENCE_SECS: u64 = 45;
 pub const CLOSE_RESYNC: u16 = 4410;
 /// The close code sent after a fatal `error` frame.
 pub const CLOSE_ERROR: u16 = 4400;
-/// How many issues a stream may hold open at once (plan 04 §5.4).
+/// How many issues and pull requests a stream may hold open at once (plan 04 §5.4).
 pub const MAX_OPEN: usize = 20;
 
 /// The body of every non-2xx response, and of `error` frames.
@@ -177,6 +178,16 @@ pub enum SnapshotLine {
     Doc(Object<Doc>),
     /// A document under one of the workspace's pinned folders (plan 14).
     Document(Object<crate::document::Document>),
+    /// A pull request of the workspace's review repos or linked to its issues, without its
+    /// body (plan 16 §6.1).
+    PullRequest(Object<PullHead>),
+    /// The kinds below never appear in a snapshot; fill-ins may carry them.
+    PullReview(Object<PullReview>),
+    ReviewThread(Object<ReviewThread>),
+    ReviewComment(Object<ReviewComment>),
+    PullRevision(Object<PullRevision>),
+    /// The caller's own state on a pull request in the replica (D150).
+    PullViewer(Object<PullViewer>),
     End {
         /// Object lines sent.
         count: u64,
@@ -204,6 +215,17 @@ pub enum AnyEvent {
     Chart(Event<Chart>),
     Doc(Event<Doc>),
     Document(Event<crate::document::Document>),
+    /// A pull request change for one that isn't open on the stream.
+    PullRequest(Event<PullHead>),
+    /// A pull request change for an open one, body included (plan 16 §6.2).
+    PullRequestFull(Event<PullRequest>),
+    /// A review of an open pull request.
+    PullReview(Event<PullReview>),
+    ReviewThread(Event<ReviewThread>),
+    ReviewComment(Event<ReviewComment>),
+    PullRevision(Event<PullRevision>),
+    /// The caller's own state on a pull request, delivered only to its owner (D150).
+    PullViewer(Event<PullViewer>),
 }
 
 impl AnyEvent {
@@ -223,6 +245,13 @@ impl AnyEvent {
             Self::Chart(e) => e.seq(),
             Self::Doc(e) => e.seq(),
             Self::Document(e) => e.seq(),
+            Self::PullRequest(e) => e.seq(),
+            Self::PullRequestFull(e) => e.seq(),
+            Self::PullReview(e) => e.seq(),
+            Self::ReviewThread(e) => e.seq(),
+            Self::ReviewComment(e) => e.seq(),
+            Self::PullRevision(e) => e.seq(),
+            Self::PullViewer(e) => e.seq(),
         }
     }
 }
@@ -280,6 +309,10 @@ pub enum ClientFrame {
     /// Deliver this issue's body and comments until `close`.
     Open { issue: IssueId },
     Close { issue: IssueId },
+    /// Deliver this pull request's body, reviews, threads, review comments, revisions and
+    /// conversation until `close_pull` (plan 16 §6.2). Counts toward [`MAX_OPEN`] with issues.
+    OpenPull { pull: PullId },
+    ClosePull { pull: PullId },
     /// Join a target's document, or rejoin from where the client's copy stands.
     DocJoin {
         target: Target,
@@ -468,6 +501,9 @@ pub struct UpdateWorkspace {
     /// Documents' repos and pinned folders (plan 14).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<crate::document::DocsConfig>,
+    /// Pull-request review (plan 16 §2.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<crate::pull::ReviewConfig>,
 }
 
 /// `PUT /api/v1/workspaces/{ws}/teams`: team slugs in the Project's org, `None` to clear.
@@ -705,4 +741,67 @@ pub struct FoundIssue {
     pub number: u64,
     pub title: String,
     pub open: bool,
+}
+
+// --- Pull requests (plan 16) -------------------------------------------------------------------
+
+/// `GET …/pulls/{id}/detail`: everything a pull request's page loads, in one response (plan 16
+/// §6.3).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PullDetail {
+    /// The pull request, body included.
+    pub pull: Object<PullRequest>,
+    /// Submitted reviews, oldest first.
+    pub reviews: Vec<Object<PullReview>>,
+    pub threads: Vec<Object<ReviewThread>>,
+    /// Review comments, oldest first.
+    pub comments: Vec<Object<ReviewComment>>,
+    /// Revisions, oldest first.
+    pub revisions: Vec<Object<PullRevision>>,
+    /// Conversation comments, oldest first.
+    pub conversation: Vec<Object<Comment>>,
+}
+
+/// `GET …/pulls/{id}/checks`: the head commit's checks, read through from GitHub.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PullChecks {
+    /// The commit the checks ran on.
+    pub head: String,
+    pub checks: Vec<Check>,
+}
+
+/// One check run or commit status context.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Check {
+    pub kind: CheckKind,
+    /// The check run's name or the status context.
+    pub name: String,
+    pub state: crate::live::CheckState,
+    /// GitHub's own word: a check run's conclusion or status, or a context's state, such as
+    /// `SUCCESS`, `SKIPPED` or `IN_PROGRESS`.
+    pub outcome: String,
+    /// Whether branch protection requires it.
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The details page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The app that ran a check run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Where a check comes from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// A Checks API run.
+    Run,
+    /// A legacy commit status context.
+    Status,
 }

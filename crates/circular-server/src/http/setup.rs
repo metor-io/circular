@@ -170,6 +170,20 @@ pub(super) async fn update(
         }
         spec.docs = Some(docs);
     }
+    if let Some(mut reviews) = u.reviews {
+        if reviews.enabled && reviews.repos.is_empty() {
+            reviews.repos = workspace_repos(&s, &ws).await?;
+        }
+        let was = spec.reviews.as_ref().filter(|r| r.enabled);
+        let added: Vec<_> = reviews
+            .repos
+            .iter()
+            .filter(|r| reviews.enabled && !was.is_some_and(|w| w.repos.contains(r)))
+            .cloned()
+            .collect();
+        s.sync.check_review_access(spec.installation_id, &added).await?;
+        spec.reviews = Some(reviews);
+    }
     let mut tx = Tx::begin(&s.pool).await?;
     let old = tx
         .lock::<Workspace>(&ws, LockMode::NoKeyUpdate, Some(current.version))
@@ -187,6 +201,7 @@ pub(super) async fn update(
     let slug = spec.slug.clone();
     let docs_changed = spec.docs != old.spec.docs;
     let old_docs = old.spec.docs.clone();
+    let reviews_changed = spec.reviews != old.spec.reviews;
     let saved = if spec == old.spec {
         old
     } else {
@@ -198,6 +213,10 @@ pub(super) async fn update(
     if remap {
         spawn_sweep(&s, ws);
     }
+    if reviews_changed {
+        // Bootstraps the repos turned on; ones turned off are collected by the next sweep.
+        s.sync.bootstrap_reviews(&saved).await?;
+    }
     if docs_changed {
         // Both the old repos and the new: one no longer covered loses its mirror.
         let repos: std::collections::BTreeSet<&circular_types::RepoId> = [&old_docs, &saved.spec.docs]
@@ -208,6 +227,21 @@ pub(super) async fn update(
         s.sync.enqueue_docs(saved.spec.installation_id, repos, &by(&caller)).await?;
     }
     Ok(Json(saved))
+}
+
+/// The repos of the workspace's issues, which review covers unless told otherwise (plan 16
+/// §2.5).
+async fn workspace_repos(s: &AppState, ws: &WorkspaceId) -> Result<Vec<circular_types::RepoId>> {
+    let repos: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT i.payload->>'repo' FROM objects i
+          WHERE i.type = 'issue' AND i.id IN (
+            SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1)
+          ORDER BY 1",
+    )
+    .bind(ws.as_str())
+    .fetch_all(&s.pool)
+    .await?;
+    Ok(repos.into_iter().map(circular_types::RepoId::from).collect())
 }
 
 /// Pins `docs` in each repo of `config` that has that folder and pins nothing yet (gap-fill

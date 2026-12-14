@@ -152,6 +152,7 @@ codes! {
     JobFailed = 4014, "job_failed", -, "a queued write failed; see the job's failures and retry it";
     GithubTokenRejected = 4015, "github_token_rejected", 502, "GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server";
     DocsNotPermitted = 4016, "docs_not_permitted", 403, "the GitHub App lacks Contents or Pull requests access on this repository; an org owner must approve the App's new permissions";
+    ReviewsNotPermitted = 4017, "reviews_not_permitted", 403, "the GitHub App lacks the Checks, Commit statuses or Merge queues read permission review needs (D161); an org owner must approve the App's new permissions";
     // 5000–5099: client (plan 04)
     ClientUnknownCode = 5010, "client_unknown_code", -, "the server sent an error code this client does not know; upgrade Circular";
     ClientTransport = 5011, "client_transport", -, "the server couldn't be reached; check the URL and network";

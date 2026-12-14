@@ -1130,3 +1130,67 @@ Recorded in `00-overview.md` on 2026-12-14.
   the fallback if this matters.
 - **Pending reviews across clients.** A user drafting on github.com and in Circular at once sees
   the other's comments only on the next viewer read.
+
+## Implementation notes (phase 1)
+
+Small choices made while building read-only sync. Flag any that should change.
+
+- **Two migrations.** `m20261214_000010_pull_kinds` adds the six enum values and
+  `m20261214_000011_pulls` the rest: sea-orm runs each migration in its own transaction, and a
+  value added to an enum can't be used in the transaction that adds it, so indexes whose
+  predicates name `pull_request` must come after. An extra index, `objects_pull_head` on
+  `head.oid`, finds the pull requests a `status` delivery (or a fork's `check_run`) is about.
+- **`git_blobs.is_binary`,** not `binary`: `binary` is reserved in Postgres. The table is
+  created now and stays empty until phase 2.
+- **`Comment.subject`** is externally tagged: `{"issue": "I_…"}` or `{"pull": "PR_…"}`. The
+  migration rewrites stored payloads and the payloads of kept `events`, and replaces
+  `objects_comment_issue` with two indexes on `subject.issue` and `subject.pull`. The comment
+  writers, `Tx`'s search marking, the hub, search's SQL and garbage collection all read the
+  subject. `IssueComments` and `Comment` ask for `pullRequest { id }` and work on either.
+- **`PullRequest` is `PullHead` flattened plus `body` and `body_at`.** The replica, snapshot
+  lines and closed-stream events carry `PullHead`; open streams get `pull_request_full`.
+- **A `pull_body` target kind** (beside plan 16's list) reads the body lazily: `OpenPull`
+  queues it, and `GET …/pulls/{id}` and `…/detail` read it through. It reads only when
+  `body_at` is older than the head's `updatedAt`. The `pull` writer never reads bodies.
+- **The merge queue target is keyed `repo:branch`.** Git forbids `:` in branch names.
+- **Signals.** `Pull` and `PullThreads` carry the repo so the inbox can drop pull requests no
+  workspace covers and that aren't stored. `Checks { repo, numbers, sha }` is resolved in
+  the inbox against stored pull requests by number or head oid and queued with a 10 s delay.
+  `pull_request.enqueued/dequeued` and `merge_group.*` queue `merge_queue`. An `issue_comment`
+  on a pull request queues the comment (or the conversation, when deleted) and the pull
+  request, for its count.
+- **Check and merge-queue refusals are tolerated.** GraphQL `FORBIDDEN` on
+  `statusCheckRollup` or `mergeQueueEntry` reads as none, with a warning, as issue fields
+  are. `reviews_not_permitted` (CIR-4017) comes from a `ReviewAccess` probe when review is
+  turned on or a repo is added: a refusal there fails the settings change.
+- **Turning review on with no repos** fills in the repos of the workspace's issues at
+  `PATCH` time, as documents do, and queues a `pull_list` target per repo: the bootstrap
+  pass, which lists open pull requests and those updated within `closed_days`.
+- **Watermarks.** The hourly pass keeps `sync_state.pull_watermarks` per workspace and repo,
+  from the newest `updatedAt` listed minus 5 minutes, never older than the window. The daily
+  sweep refetches every listed pull request. Stored open pull requests missing from the open
+  listing are refetched and so deleted or closed.
+- **Scope is decided twice.** Sync stores a pull request if any workspace's window includes
+  it or it closes a stored issue. The replica and hub decide per workspace; the hub lets a
+  pull request join on an event (window or linked issue) and keeps it until the next snapshot.
+  Garbage collection removes stored pull requests outside every window that close no stored
+  issue, with their reviews, threads, comments and conversation.
+- **Reviews and threads.** `latest_reviews` comes from `latestOpinionatedReviews` plus
+  `latestReviews` on the head, and is recomputed from all reviews by `pull_threads`, both via
+  `ReviewSummary::latest`. A thread is written before its comments so streams deliver it first.
+- **Checks route.** `GET …/pulls/{id}/checks` keeps reads 30 s in the sync engine's memory.
+  `Check.outcome` is GitHub's word, uppercase.
+- **Query.** `is:issue`, `is:pr`, `is:merged`, `is:draft`, `state:`, `draft:`, `review:`
+  (`requested`, `approved`, `changes`, `none`), `reviewer:`, `reviewed-by:`, `involves:`,
+  `checks:`, `queue:` (yes/no or a queue state) and `stack:`. `Resolved::matches_pull` applies
+  them; a filter only one kind has excludes the other kind, negated or not, as documents
+  already do. `involves:` on issues means author or assignee.
+- **Client.** `Replica` gains `pulls`, `pull_bodies`, `reviews`, `threads`,
+  `review_comments`, `revisions` and `viewers`, with `put_pull`, `put_pull_detail`,
+  `forget_pull`, `pulls_closing`, `comments_on_pull`, `threads_on` and `filter_pulls`.
+  `Client` gains `pull`, `pull_detail`, `pull_checks`, `pull_comments` and the conversation
+  writes; `Watch` gains `open_pull` and `close_pull`, sharing `MAX_OPEN` with issues and
+  resent on reconnect.
+- **Not built yet:** revisions, blobs and diffs (phase 2), `PullViewer` sync and routing
+  (phase 3; the kind and index exist), `ReviewerKind` (phase 4). `SyncEngine::drain_inbox`
+  exists for tests that look at what a burst queues.

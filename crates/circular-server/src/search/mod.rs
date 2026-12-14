@@ -176,7 +176,7 @@ impl Search {
                     coalesce((SELECT string_agg(c.payload->>'body', E'\n\n'
                                 ORDER BY c.payload->>'github_created_at' DESC)
                               FROM objects c
-                             WHERE c.type = 'comment' AND c.payload->>'issue' = i.id), '')
+                             WHERE c.type = 'comment' AND c.payload->'subject'->>'issue' = i.id), '')
                FROM objects i WHERE i.type = 'issue' AND i.id = ANY($1)",
         )
         .bind(&ids)
@@ -498,8 +498,8 @@ impl Search {
                SELECT id, 1, 'body', NULL, coalesce(payload->>'prose', '')
                  FROM objects WHERE type = 'issue' AND id = ANY($1)
                UNION ALL
-               SELECT payload->>'issue', 2, 'comment', id, coalesce(payload->>'body', '')
-                 FROM objects WHERE type = 'comment' AND payload->>'issue' = ANY($1)),
+               SELECT payload->'subject'->>'issue', 2, 'comment', id, coalesce(payload->>'body', '')
+                 FROM objects WHERE type = 'comment' AND payload->'subject'->>'issue' = ANY($1)),
              ranked AS (
                SELECT src.*, row_number() OVER (PARTITION BY issue
                         ORDER BY ts_rank_cd(to_tsvector('english', body), q.q) DESC, ord) AS rn

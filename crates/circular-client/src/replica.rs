@@ -4,12 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use circular_types::api::{AnyEvent, IssueHead, SnapshotLine, WatchFrame};
+use circular_types::api::{AnyEvent, IssueHead, PullDetail, SnapshotLine, WatchFrame};
+use circular_types::pull::{PullHead, PullViewer};
 use circular_types::query::{Context, Resolved};
 use circular_types::{
     Chart, Comment, Event, Issue, IssueId, IssueRef, Label, Member, Milestone, Object, ObjectType, OptionId,
-    ProjectItem, ProjectItemId, Repo, RepoId, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
+    ProjectItem, ProjectItemId, PullId, PullRequest, PullReview, PullRevision, Repo, RepoId, ReviewComment,
+    ReviewThread, Spec, User, UserId, Workspace, WorkspaceId, WriteJob,
 };
+use circular_types::pull::CommentSubject;
 
 use crate::{Error, Result};
 
@@ -47,6 +50,20 @@ pub struct Replica {
     pub documents: Table<circular_types::Document>,
     /// Live documents of the workspace's issues (plan 13).
     pub docs: Table<circular_types::live::Doc>,
+    /// Pull requests of the workspace's review repos and those linked to its issues (plan 16).
+    pub pulls: Table<PullHead>,
+    /// Bodies of pull requests read in full or open on the watch, with the version they're from.
+    pub pull_bodies: BTreeMap<PullId, (i64, String)>,
+    /// Reviews of pull requests read in full or open on the watch.
+    pub reviews: Table<PullReview>,
+    /// Review threads of pull requests read in full or open on the watch.
+    pub threads: Table<ReviewThread>,
+    /// Review comments of pull requests read in full or open on the watch.
+    pub review_comments: Table<ReviewComment>,
+    /// Revisions of pull requests read in full or open on the watch.
+    pub revisions: Table<PullRevision>,
+    /// The caller's own state on pull requests (D150).
+    pub viewers: Table<PullViewer>,
     index: Index,
     deleted: Tombstones,
 }
@@ -190,7 +207,8 @@ impl Replica {
     /// Forgets an issue's body and comments, when the view showing it closes.
     pub fn forget_body(&mut self, issue: &IssueId) {
         self.bodies.remove(issue);
-        self.comments.retain(|_, c| c.spec.issue != *issue);
+        self.comments
+            .retain(|_, c| c.spec.subject != CommentSubject::Issue(issue.clone()));
     }
 
     // Indexes.
@@ -291,11 +309,90 @@ impl Replica {
         let mut v: Vec<_> = self
             .comments
             .values()
-            .filter(|c| c.spec.issue == *issue)
+            .filter(|c| c.spec.subject.issue() == Some(issue))
             .collect();
         v.sort_by(|a, b| {
             (a.spec.github_created_at, &a.id).cmp(&(b.spec.github_created_at, &b.id))
         });
+        v
+    }
+
+    // Pull requests (plan 16).
+
+    /// Stores a pull request read with `GET …/pulls/{id}`.
+    pub fn put_pull(&mut self, pull: Object<PullRequest>) -> bool {
+        self.full_pull(pull)
+    }
+
+    /// Stores everything `GET …/pulls/{id}/detail` returns.
+    pub fn put_pull_detail(&mut self, detail: PullDetail) -> bool {
+        let mut changed = self.full_pull(detail.pull);
+        for o in detail.reviews {
+            changed |= self.deleted.upsert(&mut self.reviews, o).1;
+        }
+        for o in detail.threads {
+            changed |= self.deleted.upsert(&mut self.threads, o).1;
+        }
+        for o in detail.comments {
+            changed |= self.deleted.upsert(&mut self.review_comments, o).1;
+        }
+        for o in detail.revisions {
+            changed |= self.deleted.upsert(&mut self.revisions, o).1;
+        }
+        changed | self.put_comments(detail.conversation)
+    }
+
+    /// Forgets a pull request's body, reviews, threads, comments and revisions, when the view
+    /// showing it closes. Its head stays.
+    pub fn forget_pull(&mut self, pull: &PullId) {
+        self.pull_bodies.remove(pull);
+        self.reviews.retain(|_, o| o.spec.pull != *pull);
+        self.threads.retain(|_, o| o.spec.pull != *pull);
+        self.review_comments.retain(|_, o| o.spec.pull != *pull);
+        self.revisions.retain(|_, o| o.spec.pull != *pull);
+        self.comments
+            .retain(|_, c| c.spec.subject != CommentSubject::Pull(pull.clone()));
+    }
+
+    /// Pull requests that close `issue` on merge, newest first.
+    pub fn pulls_closing(&self, issue: &IssueId) -> Vec<&Object<PullHead>> {
+        let mut v: Vec<_> = self
+            .pulls
+            .values()
+            .filter(|p| p.spec.closes.contains(issue))
+            .collect();
+        v.sort_by_key(|p| std::cmp::Reverse(p.spec.github_created_at));
+        v
+    }
+
+    /// Conversation comments on `pull`, oldest first.
+    pub fn comments_on_pull(&self, pull: &PullId) -> Vec<&Object<Comment>> {
+        let mut v: Vec<_> = self
+            .comments
+            .values()
+            .filter(|c| c.spec.subject.pull() == Some(pull))
+            .collect();
+        v.sort_by(|a, b| {
+            (a.spec.github_created_at, &a.id).cmp(&(b.spec.github_created_at, &b.id))
+        });
+        v
+    }
+
+    /// Review threads on `pull`, by path, then line, then id.
+    pub fn threads_on(&self, pull: &PullId) -> Vec<&Object<ReviewThread>> {
+        let mut v: Vec<_> = self.threads.values().filter(|t| t.spec.pull == *pull).collect();
+        v.sort_by(|a, b| (&a.spec.path, &a.id).cmp(&(&b.spec.path, &b.id)));
+        v
+    }
+
+    /// The pull requests that pass `query`, most recently updated first.
+    pub fn filter_pulls(&self, query: &Resolved) -> Vec<&Object<PullHead>> {
+        let mut v: Vec<_> = self
+            .pulls
+            .values()
+            .filter(|p| query.matches_pull(&p.spec))
+            .collect();
+        v.sort_by_key(|p| std::cmp::Reverse(p.spec.github_updated_at));
         v
     }
 
@@ -336,6 +433,12 @@ impl Replica {
             SnapshotLine::Chart(o) => self.deleted.upsert(&mut self.charts, o).1,
             SnapshotLine::Doc(o) => self.deleted.upsert(&mut self.docs, o).1,
             SnapshotLine::Document(o) => self.deleted.upsert(&mut self.documents, o).1,
+            SnapshotLine::PullRequest(o) => self.deleted.upsert(&mut self.pulls, o).1,
+            SnapshotLine::PullReview(o) => self.deleted.upsert(&mut self.reviews, o).1,
+            SnapshotLine::ReviewThread(o) => self.deleted.upsert(&mut self.threads, o).1,
+            SnapshotLine::ReviewComment(o) => self.deleted.upsert(&mut self.review_comments, o).1,
+            SnapshotLine::PullRevision(o) => self.deleted.upsert(&mut self.revisions, o).1,
+            SnapshotLine::PullViewer(o) => self.deleted.upsert(&mut self.viewers, o).1,
         }
     }
 
@@ -390,7 +493,37 @@ impl Replica {
             AnyEvent::Chart(e) => self.deleted.apply(&mut self.charts, e).1,
             AnyEvent::Doc(e) => self.deleted.apply(&mut self.docs, e).1,
             AnyEvent::Document(e) => self.deleted.apply(&mut self.documents, e).1,
+            AnyEvent::PullRequest(e) => {
+                let gone = matches!(e, Event::Delete { .. }).then(|| e.id().clone());
+                let changed = self.deleted.apply(&mut self.pulls, e).1;
+                if let Some(id) = gone.filter(|_| changed) {
+                    self.forget_pull(&id);
+                }
+                changed
+            }
+            AnyEvent::PullRequestFull(e) => match e {
+                Event::Create { object, .. } | Event::Update { object, .. } => self.full_pull(object),
+                Event::Delete { seq, id } => self.event(AnyEvent::PullRequest(Event::Delete { seq, id })),
+            },
+            AnyEvent::PullReview(e) => self.deleted.apply(&mut self.reviews, e).1,
+            AnyEvent::ReviewThread(e) => self.deleted.apply(&mut self.threads, e).1,
+            AnyEvent::ReviewComment(e) => self.deleted.apply(&mut self.review_comments, e).1,
+            AnyEvent::PullRevision(e) => self.deleted.apply(&mut self.revisions, e).1,
+            AnyEvent::PullViewer(e) => self.deleted.apply(&mut self.viewers, e).1,
         }
+    }
+
+    fn full_pull(&mut self, pull: Object<PullRequest>) -> bool {
+        let stale_body = self
+            .pull_bodies
+            .get(&pull.id)
+            .is_some_and(|(v, _)| *v >= pull.version);
+        if !stale_body {
+            self.pull_bodies
+                .insert(pull.id.clone(), (pull.version, pull.spec.body.clone()));
+        }
+        let changed = self.deleted.upsert(&mut self.pulls, pull.into()).1;
+        changed || !stale_body
     }
 
     fn full(&mut self, issue: Object<Issue>) -> bool {

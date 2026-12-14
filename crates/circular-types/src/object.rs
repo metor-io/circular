@@ -32,11 +32,20 @@ pub enum ObjectType {
     Doc,
     // Mirrored, but keyed by Circular: a file has no stable node id.
     Document,
+    // Pull requests and their reviews (plan 16), mirrored.
+    PullRequest,
+    PullReview,
+    ReviewThread,
+    ReviewComment,
+    // Derived from GitHub but keyed by Circular.
+    PullRevision,
+    // One user's GitHub state on one pull request, delivered only to them (D150).
+    PullViewer,
 }
 
 impl ObjectType {
     /// Every object type, in the order of the database enum.
-    pub const ALL: [ObjectType; 16] = [
+    pub const ALL: [ObjectType; 22] = [
         Self::Issue,
         Self::ProjectItem,
         Self::Comment,
@@ -53,6 +62,12 @@ impl ObjectType {
         Self::WriteJob,
         Self::Doc,
         Self::Document,
+        Self::PullRequest,
+        Self::PullReview,
+        Self::ReviewThread,
+        Self::ReviewComment,
+        Self::PullRevision,
+        Self::PullViewer,
     ];
 
     /// The database enum value, such as `"project_item"`.
@@ -75,6 +90,12 @@ impl ObjectType {
             Self::WriteJob => "write_job",
             Self::Doc => "doc",
             Self::Document => "document",
+            Self::PullRequest => "pull_request",
+            Self::PullReview => "pull_review",
+            Self::ReviewThread => "review_thread",
+            Self::ReviewComment => "review_comment",
+            Self::PullRevision => "pull_revision",
+            Self::PullViewer => "pull_viewer",
         }
     }
 
@@ -96,6 +117,12 @@ impl ObjectType {
                 | Self::Label
                 | Self::Milestone
                 | Self::Document
+                | Self::PullRequest
+                | Self::PullReview
+                | Self::ReviewThread
+                | Self::ReviewComment
+                | Self::PullRevision
+                | Self::PullViewer
         )
     }
 
