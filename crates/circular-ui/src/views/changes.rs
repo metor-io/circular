@@ -347,11 +347,18 @@ impl Rows {
         for (k, c) in card.comments.iter().enumerate() {
             let (login, avatar) = self.person(c.author.as_ref());
             let mine = c.author.as_ref() == Some(&self.me);
-            let when = c.at.map(|at| crate::views::issue::ago(at, platform::now()));
+            // A comment on its way is drawn as it will be once GitHub has it (D103): one posted
+            // at once is from just now, and its menu waits, inert, until it has an id.
+            let at = c.at.or((c.sending && !c.pending).then(platform::now));
+            let when = at.map(|at| crate::views::issue::ago(at, platform::now()));
+            let sending = c.sending;
             let menu = {
                 let (host, card, comment) = (host.clone(), id.clone(), c.id.clone());
                 icon_action(("comment-menu", ix * 1000 + k), Icon::VerticalChevrons, "More", cx).on_click(move |e, window, cx| {
                     cx.stop_propagation();
+                    if sending {
+                        return;
+                    }
                     let at = e.position();
                     let _ = host.update(cx, |h, cx| h.open_comment_menu(card.clone(), comment.clone(), at, window, cx));
                 })
@@ -365,7 +372,6 @@ impl Rows {
                 .child(div().text_color(theme.text_primary).child(login))
                 .children(c.pill().map(|t| pill(t, theme.text_secondary, &theme)))
                 .when(c.pending, |r| r.child(pill("Pending", theme.state_color(StateTone::Queued), &theme)))
-                .when(c.sending, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Sending…")))
                 .children(when.map(|w| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(w)))
                 .when(c.edited, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("edited")))
                 .child(div().flex_1())
@@ -376,7 +382,7 @@ impl Rows {
                         let _ = host.update(cx, |h, cx| h.toggle_batch(&comment, cx));
                     })
                 }))
-                .when(!c.sending, |r| r.child(menu));
+                .child(menu);
             let body: AnyElement = match &editing {
                 Some((composer, ComposerFor::Edit { comment, .. })) if *comment == c.id => composer.clone().into_any_element(),
                 _ => {
@@ -393,7 +399,7 @@ impl Rows {
                         .into_any_element()
                 }
             };
-            col = col.child(div().flex().flex_col().gap(px(4.0)).when(c.sending, |d| d.opacity(0.7)).child(byline).child(body));
+            col = col.child(div().flex().flex_col().gap(px(4.0)).child(byline).child(body));
         }
         if card.draft {
             return col.into_any_element();

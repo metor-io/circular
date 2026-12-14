@@ -917,9 +917,9 @@ impl PullPage {
         for (ix, body) in self.sending.clone().iter().enumerate() {
             let text = reader(&mut self.readers, &self.links, &format!("sending-{ix}"), body, cx);
             col = col.child(
+                // Drawn as it will be once GitHub has it (D103): a comment from just now.
                 card(&theme)
-                    .opacity(0.7)
-                    .child(line(me.0.clone(), me.1.clone(), "commented".into(), "Sending…".into()))
+                    .child(line(me.0.clone(), me.1.clone(), "commented".into(), AccountPage::when(platform::now(), cx)))
                     .child(text),
             );
         }
