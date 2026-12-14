@@ -1699,9 +1699,19 @@ impl Changes {
             let r = d.delegate_mut();
             r.counts = counts;
             let (start, end) = (r.starts[files.start], r.starts[files.end]);
+            // Only the rows that differ are handed to the list: one spliced over the row at the
+            // top would move the scroll there, so a new card would jump the view.
+            let same = |a: (&DiffRow, &RowRef), b: (&DiffRow, &RowRef)| a == b;
+            let old = || r.rows[start..end].iter().zip(&r.refs[start..end]);
+            let new = || rows.iter().zip(&refs);
+            let prefix = old().zip(new()).take_while(|(a, b)| same(*a, *b)).count();
+            let room = (end - start).min(rows.len()) - prefix;
+            let suffix = old().rev().zip(new().rev()).take(room).take_while(|(a, b)| same(*a, *b)).count();
             let added = rows.len();
             r.rows.splice(start..end, rows);
             r.refs.splice(start..end, refs);
+            let changed = start + prefix..end - suffix;
+            let changed_added = added - prefix - suffix;
             let mut at = start;
             for (i, len) in lens.iter().enumerate() {
                 r.starts[files.start + i] = at;
@@ -1711,7 +1721,7 @@ impl Changes {
             for s in &mut r.starts[files.end..] {
                 *s = (*s as isize + shift) as usize;
             }
-            d.splice(start..end, added, cx);
+            d.splice(changed, changed_added, cx);
         });
         let tree_files = self.tree_files(cx);
         self.tree.update(cx, |t, cx| t.delegate_mut(cx).files = tree_files);
@@ -1768,6 +1778,12 @@ impl Changes {
             self.sync_batch(cx);
             return false;
         }
+        // A card that kept its thread keeps its row, so only its height can change.
+        let changed: Vec<ThreadId> = cards
+            .iter()
+            .filter(|(t, c)| self.cards.iter().any(|(o, old)| o == t && old != c))
+            .map(|(t, _)| t.clone())
+            .collect();
         self.cards = cards;
         let counts = self.thread_counts();
         let map: HashMap<ThreadId, Card> = self.cards.iter().cloned().collect();
@@ -1776,6 +1792,16 @@ impl Changes {
             r.cards = map;
             r.counts = counts;
             r.people.extend(people);
+            let rows: Vec<usize> = r
+                .refs
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| matches!(x, RowRef::Thread { thread, .. } if changed.contains(thread)))
+                .map(|(i, _)| i)
+                .collect();
+            for row in rows {
+                d.remeasure(row, cx);
+            }
             cx.notify();
         });
         let files = self.tree_files(cx);
