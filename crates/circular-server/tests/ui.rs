@@ -1331,6 +1331,28 @@ impl Ui {
 }
 
 #[sqlx::test(migrations = false)]
+async fn db_ui_docs_page_opens_from_a_pasted_url(pool: PgPool) {
+    use circular_types::DocsConfig;
+
+    // The app starts at the file's URL, before the first snapshot names the repo.
+    Ui::run(pool, "/metor/docs/metor-io/ci/docs/a.md", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/a.md", "# Alpha\n");
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let w = ui.open();
+        ui.wait_doc(w, "docs/a.md", |t| t == "# Alpha");
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
 async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
     use circular_types::live::{ReviewState, Target};
     use circular_types::{DocsConfig, RepoId};

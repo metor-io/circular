@@ -85,6 +85,9 @@ pub struct DocsView {
     /// The root's focus, where keys go back to when editing ends.
     home: FocusHandle,
     at: Option<DocPath>,
+    /// The route names a repo the replica doesn't list yet: a pasted URL arrives before the
+    /// first snapshot, so the route is followed again when the workspace changes.
+    unresolved: bool,
     listings: HashMap<(RepoId, String), Listing>,
     /// Folders open in the browser, a repo's root as the empty path.
     open: HashSet<(RepoId, String)>,
@@ -115,6 +118,7 @@ impl DocsView {
             slug,
             home,
             at: None,
+            unresolved: false,
             listings: HashMap::new(),
             open: HashSet::new(),
             page: None,
@@ -165,6 +169,7 @@ impl DocsView {
             return;
         }
         self.at = at.clone();
+        self.unresolved = at.as_ref().is_some_and(|at| repo_id(&self.workspace.read(cx).replica, &at.owner, &at.repo).is_none());
         let file = at.filter(DocPath::is_file).and_then(|at| {
             let repo = repo_id(&self.workspace.read(cx).replica, &at.owner, &at.repo)?;
             Some((repo, at.path))
@@ -296,6 +301,10 @@ impl DocsView {
     /// Reads the open file again when a push changed its mirror and nobody has joined it, and
     /// brings an open editor up to the draft.
     fn workspace_changed(&mut self, cx: &mut Context<Self>) {
+        if self.unresolved {
+            let at = self.at.take();
+            self.set_at(at, cx);
+        }
         let Some(page) = &self.page else {
             cx.notify();
             return;
