@@ -1870,17 +1870,20 @@ async fn db_ui_pulls_review(pool: PgPool) {
 
 
 #[sqlx::test(migrations = false)]
-async fn db_ui_pulls_merge(pool: PgPool) {
+async fn db_ui_pulls_merge_and_find(pool: PgPool) {
     use circular_types::pull::{MergeMethod, ReviewConfig};
     use circular_ui::review::merge::MergeAction;
-    use circular_ui::route::{IssuePath, PullView};
+    use circular_ui::route::{IssuePath, PullView, PullsTab};
     use circular_ui::views::merge::MergeIssue;
 
     Ui::run(pool, "/metor/issues", alice, |ui| {
         let repo = ui.env.repo.clone();
         let bob = ui.env.gh.add_user("bob");
-        let pr = ui.env.gh.add_pr(&repo, 30, "Merge me", "main", "g");
-        ui.env.gh.with_pr(&pr, |p| p.author = Some(bob.clone()));
+        let pr = ui.env.gh.add_pr(&repo, 30, "Zebra crossing", "main", "g");
+        ui.env.gh.with_pr(&pr, |p| {
+            p.author = Some(bob.clone());
+            p.body = "Teaches the giraffe to merge.".into();
+        });
         let u = UpdateWorkspace {
             reviews: Some(ReviewConfig { enabled: true, ..ReviewConfig::default() }),
             ..UpdateWorkspace::default()
@@ -1901,7 +1904,25 @@ async fn db_ui_pulls_merge(pool: PgPool) {
         let path = IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 30 };
         let w = ui.open();
         ui.live(w);
-        ui.cx.update(|cx| navigate(Route::Pull { ws, pull: path, view: PullView::Overview }, cx));
+        let overview = Route::Pull { ws: ws.clone(), pull: path, view: PullView::Overview };
+        ui.wait("the pull request in the replica", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().is_some_and(|ws| !ws.read(cx).replica.pulls.is_empty())).unwrap()
+        });
+
+        // ⌘K finds the pull request by its title and opens it.
+        ui.primary(w, "k");
+        ui.cx.simulate_input(w.into(), "Zebra crossing");
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w), overview);
+
+        // The Pull requests view's words go to the server's search, which finds the body.
+        rt.block_on(ui.env.search.index_now()).unwrap();
+        ui.cx.update(|cx| navigate(Route::Pulls { ws: ws.clone(), tab: PullsTab::Open, q: "giraffe".into() }, cx));
+        ui.wait("the search's hit", |cx| pull_rows(w, cx) == ["# ci 1", "#30"]);
+        ui.cx.update(|cx| navigate(Route::Pulls { ws: ws.clone(), tab: PullsTab::Open, q: "okapi".into() }, cx));
+        ui.wait("no hits", |cx| pull_rows(w, cx).is_empty());
+        ui.cx.update(|cx| navigate(overview.clone(), cx));
         let control = |w: WindowHandle<Root>, cx: &TestAppContext| {
             w.read_with(cx, |root, cx| root.pull().and_then(|p| p.read(cx).merge_bar().read(cx).control(cx))).unwrap()
         };

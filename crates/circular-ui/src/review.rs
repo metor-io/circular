@@ -6,7 +6,7 @@
 //! window, as [`layout`](crate::layout) is to the issue list.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use circular_client::Replica;
@@ -313,9 +313,12 @@ pub struct Inputs<'a> {
     pub tab: PullsTab,
     /// The bar's query, resolved; `None` filters nothing.
     pub filter: Option<&'a Resolved>,
-    /// The bar's words that aren't filters, matched against keys and titles until pull
-    /// requests are searchable (plan 16 phase 6).
+    /// The bar's words that aren't filters, matched against keys and titles until the
+    /// server's search answers.
     pub text: &'a str,
+    /// The pull requests the server's search found for the words (plan 17 §9): once it has
+    /// answered they replace the local match, keeping a `repo#12` key's.
+    pub hits: Option<&'a HashSet<PullId>>,
     pub display: &'a PullDisplay,
     /// Folded headers, by key, for the tab shown. A section folded by default is listed when
     /// unfolded instead.
@@ -334,7 +337,10 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
     };
     let resolve = |q: &str| Query::parse(q).ok()?.resolve(&ctx).ok();
     let passes = |p: &Object<PullHead>| {
-        i.filter.is_none_or(|f| f.matches_pull(&p.spec)) && matches_text(i.replica, &p.spec, i.text)
+        i.filter.is_none_or(|f| f.matches_pull(&p.spec)) && match i.hits {
+                Some(hits) => hits.contains(&p.id) || matches_key(i.replica, &p.spec, i.text),
+                None => matches_text(i.replica, &p.spec, i.text),
+            }
     };
     match i.tab {
         PullsTab::ForMe => {
@@ -502,6 +508,15 @@ pub fn matches_text(replica: &Replica, pull: &PullHead, text: &str) -> bool {
     text.split_whitespace()
         .map(|w| w.trim_matches('"').to_lowercase())
         .all(|w| hay.contains(&w))
+}
+
+/// Whether `text` is `pull`'s key, `repo#12` or `#12`, which the search doesn't index.
+pub fn matches_key(replica: &Replica, pull: &PullHead, text: &str) -> bool {
+    let Some((repo, number)) = text.trim().split_once('#') else {
+        return false;
+    };
+    let name = replica.repos.get(&pull.repo).map_or("", |r| r.spec.name.as_str());
+    number.parse() == Ok(pull.number) && (repo.is_empty() || repo.eq_ignore_ascii_case(name))
 }
 
 /// How many open pull requests ask `me` for a review: the sidebar's count and For me's first
@@ -999,6 +1014,7 @@ mod tests {
             tab,
             filter: Some(&filter),
             text: &parsed.text,
+            hits: None,
             display: &PullDisplay::default(),
             folded,
         }))

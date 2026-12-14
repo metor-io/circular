@@ -62,7 +62,7 @@ impl PullList {
             let _ = weak.update(cx, |list, cx| list.open_display(at, window, cx));
         });
         let placeholder = "Filter: reviewer:@me author:@me checks:failing, or words of a title…";
-        let bar = cx.new(|cx| QueryBar::local(workspace.clone(), q, placeholder, home.clone(), cx).with_display(display));
+        let bar = cx.new(|cx| QueryBar::pulls(workspace.clone(), q, placeholder, home.clone(), cx).with_display(display));
         let subscriptions = vec![
             cx.subscribe(&bar, |list, _, event: &QueryEvent, cx| match event {
                 QueryEvent::Changed => list.relayout(cx),
@@ -127,6 +127,7 @@ impl PullList {
             tab: self.tab,
             filter: bar.query.as_ref(),
             text: &text,
+            hits: bar.pull_hits.as_ref(),
             display: &display,
             folded: &folded,
         });

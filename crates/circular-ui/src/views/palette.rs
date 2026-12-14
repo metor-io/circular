@@ -139,6 +139,23 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
         for (key, id, title) in issues {
             add("Issues", item(Command::Issue(id), title).with_tag(key));
         }
+        // Pull requests by title, as issues are (plan 17 §2.3): those the replica holds, open
+        // ones and those closed within the window.
+        if let Some(slug) = c.slug {
+            let mut pulls: Vec<(String, Route, String)> = replica
+                .pulls
+                .values()
+                .filter_map(|p| {
+                    let route = review::pull_route(slug, replica, &p.id, PullView::Overview)?;
+                    let repo = replica.repos.get(&p.spec.repo)?;
+                    Some((format!("{}#{}", repo.spec.name, p.spec.number), route, p.spec.title.clone()))
+                })
+                .collect();
+            pulls.sort_by(|a, b| a.0.cmp(&b.0));
+            for (key, route, title) in pulls {
+                add("Pull requests", item(Command::Go(route), title).with_tag(key));
+            }
+        }
         // Pinned documents by title, as issues are (plan 14 §7.4).
         let mut documents: Vec<(String, DocumentId, String)> =
             replica.documents.values().map(|d| (d.spec.path.clone(), d.id.clone(), d.spec.title.clone())).collect();

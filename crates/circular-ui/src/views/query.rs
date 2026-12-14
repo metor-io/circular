@@ -41,9 +41,10 @@ pub struct QueryBar {
     /// Whether the server's search could use meaning, not just words.
     pub semantic: bool,
     search: Option<Task<()>>,
-    /// Whether the text is matched in the page, without the server's search: pull requests
-    /// aren't searchable until plan 16 phase 6.
-    local: bool,
+    /// Whether the bar is over pull requests: its words search them, with `is:pr`.
+    pulls: bool,
+    /// The pull requests the search found for the words, once it has answered.
+    pub pull_hits: Option<std::collections::HashSet<circular_types::PullId>>,
     display: Option<OpenDisplay>,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,8 +73,8 @@ impl QueryBar {
         Self::build(workspace, q, "Filter: status:todo assignee:@me label:bug, or search…", false, home, cx)
     }
 
-    /// A bar whose words the page matches itself, never sent to the server's search.
-    pub fn local(
+    /// A bar over pull requests (plan 17 §9): its words search pull requests only.
+    pub fn pulls(
         workspace: Entity<WorkspaceState>,
         q: &str,
         placeholder: &str,
@@ -87,7 +88,7 @@ impl QueryBar {
         workspace: Entity<WorkspaceState>,
         q: &str,
         placeholder: &str,
-        local: bool,
+        pulls: bool,
         home: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -109,7 +110,8 @@ impl QueryBar {
             documents: Vec::new(),
             semantic: true,
             search: None,
-            local,
+            pulls,
+            pull_hits: None,
             display: None,
             _subscriptions: subscriptions,
         };
@@ -143,11 +145,15 @@ impl QueryBar {
         match Query::parse(&text) {
             Ok(q) => {
                 self.error = None;
-                if q.has_text() && !self.local {
+                if q.has_text() && self.pulls {
+                    // Only the words: the page applies the filters itself.
+                    self.schedule_search(format!("is:pr {}", q.text), cx);
+                } else if q.has_text() {
                     self.schedule_search(text, cx);
                 } else {
                     self.search = None;
                     self.results = None;
+                    self.pull_hits = None;
                     self.documents.clear();
                     self.snippets.clear();
                 }
@@ -193,12 +199,13 @@ impl QueryBar {
             let w = self.workspace.read(cx);
             (w.client.clone(), w.id.clone())
         };
+        let asked = self.field.text.clone();
         self.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_AFTER).await;
             let found = client.search(&ws, &text, Some(200), None).await;
             let _ = this.update(cx, |bar, cx| {
                 // A stale answer for text the field no longer holds is dropped.
-                if bar.field.text != text {
+                if bar.field.text != asked {
                     return;
                 }
                 match found {
@@ -222,6 +229,11 @@ impl QueryBar {
                                 | circular_types::api::HitTarget::Pull { .. } => None,
                             })
                             .collect();
+                        if bar.pulls {
+                            bar.pull_hits = Some(found.hits.iter().filter_map(|h| h.target.pull().cloned()).collect());
+                            cx.emit(QueryEvent::Changed);
+                            return;
+                        }
                         bar.results = Some(found.hits.into_iter().filter_map(|h| h.target.issue().cloned()).collect());
                     }
                     Err(e) => {
