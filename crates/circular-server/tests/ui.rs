@@ -14,6 +14,7 @@ use circular_ui::app::{Root, navigate};
 use circular_ui::platform;
 use circular_ui::route::Route;
 use circular_ui::session::Session;
+use circular_ui::settings::Settings;
 use circular_ui::layout::Row;
 use circular_ui::workspace::Status;
 use circular_types::IssueId;
@@ -1389,6 +1390,54 @@ async fn db_ui_docs_page_draws_code_tables_and_diagrams(pool: PgPool) {
             assert_eq!(languages, ["rust", "mermaid"]);
             let fn_keyword = highlight.runs.iter().find(|r| r.style.token == Some(Token::Keyword));
             assert_eq!(fn_keyword.map(|r| &PAGE[r.range.clone()]), Some("fn"), "Rust is highlighted");
+        })
+        .unwrap();
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
+    use circular_types::DocsConfig;
+    use metor_gpui::Misspelling;
+
+    const PAGE: &str = "# Notes\n\nTeh metor rocket.\n";
+    Ui::run(pool, "/metor/docs/metor-io/ci/docs/notes.md", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/notes.md", PAGE);
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let w = ui.open();
+        ui.wait_doc(w, "docs/notes.md", |t| t.trim_end() == PAGE.trim_end());
+        let at = PAGE.find("Teh").unwrap();
+        let teh = Misspelling { range: at..at + 3, word: "Teh".into(), suggestions: vec!["The".into(), "Ten".into()] };
+        w.update(&mut ui.cx, |root, _, cx| {
+            let docs = root.docs().unwrap().clone();
+            docs.update(cx, |d, cx| d.spelling_pick(&teh, "fix-0", cx));
+        })
+        .unwrap();
+        ui.wait_doc(w, "docs/notes.md", |t| t.starts_with("# Notes\n\nThe metor rocket."));
+
+        // A fix whose word has changed since the menu opened does nothing.
+        w.update(&mut ui.cx, |root, _, cx| {
+            let docs = root.docs().unwrap().clone();
+            docs.update(cx, |d, cx| d.spelling_pick(&teh, "fix-1", cx));
+        })
+        .unwrap();
+        ui.wait_doc(w, "docs/notes.md", |t| t.starts_with("# Notes\n\nThe metor rocket."));
+
+        let at = PAGE.find("metor").unwrap();
+        let metor = Misspelling { range: at..at + 5, word: "metor".into(), suggestions: Vec::new() };
+        w.update(&mut ui.cx, |root, _, cx| {
+            let docs = root.docs().unwrap().clone();
+            docs.update(cx, |d, cx| d.spelling_pick(&metor, "add", cx));
+            assert!(Settings::get(cx).dictionary.contains("metor"), "the word is learned");
         })
         .unwrap();
     })

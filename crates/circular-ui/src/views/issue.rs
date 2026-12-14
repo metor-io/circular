@@ -121,7 +121,13 @@ impl IssueView {
             .map_or(0, |i| i.version);
         let load = Self::load(&workspace, &issue, cx);
         let target = Target::IssueBody { issue: issue.clone() };
-        let text = LiveText::new(workspace.clone(), target, "Add description…", cx);
+        let spelling: metor_gpui::SpellHandler = {
+            let view = cx.entity().downgrade();
+            std::rc::Rc::new(move |misspelling, at, window, cx| {
+                let _ = view.update(cx, |v, cx| v.open_spelling(misspelling, at, window, cx));
+            })
+        };
+        let text = LiveText::new(workspace.clone(), target, "Add description…", cx).with_spelling(spelling);
         let mut view = Self {
             workspace,
             slug,
@@ -503,6 +509,20 @@ impl IssueView {
                 );
         };
         let menu = menu::open(items, menu::Spec { kind: Kind::One, placeholder: "Blocked by…", at }, on_pick, Self::close, window, cx);
+        self.overlay = Some(Overlay::Menu(menu));
+        cx.notify();
+    }
+
+    /// A misspelled word in the description's menu, at the right-click.
+    fn open_spelling(&mut self, misspelling: metor_gpui::Misspelling, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = LiveText::spelling_choices(&misspelling);
+        let on_pick = move |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            if let Pick::Chose(id) = pick {
+                view.text.spelling_pick(&misspelling, &id, cx);
+                cx.notify();
+            }
+        };
+        let menu = menu::open(choices, menu::Spec { kind: Kind::One, placeholder: "Spelling…", at: Some(at) }, on_pick, Self::close, window, cx);
         self.overlay = Some(Overlay::Menu(menu));
         cx.notify();
     }

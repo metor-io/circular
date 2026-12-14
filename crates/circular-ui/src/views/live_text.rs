@@ -15,11 +15,13 @@ use gpui::{
     Task, WeakEntity, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    CONTROL_HEIGHT, Editor, LinkHandler, StateTone, TextFieldHost, Toasts, TooltipText,
-    primary_modifier, theme,
+    CONTROL_HEIGHT, Editor, LinkHandler, Misspelling, SpellHandler, StateTone, TextFieldHost,
+    Toasts, TooltipText, primary_modifier, theme,
 };
 
 use crate::platform;
+use crate::settings::Settings;
+use crate::views::menu::Choice;
 use crate::views::common::{PROSE, SMALL};
 use crate::workspace::WorkspaceState;
 
@@ -54,6 +56,7 @@ pub struct LiveText {
     /// Repaints when a collaborator's name flag is due to go, and whether it is still to fire.
     flag_timer: Option<(Task<()>, Rc<Cell<bool>>)>,
     links: Option<LinkHandler>,
+    spelling: Option<SpellHandler>,
 }
 
 impl LiveText {
@@ -68,7 +71,65 @@ impl LiveText {
             shared: None,
             flag_timer: None,
             links: None,
+            spelling: None,
         }
+    }
+
+    /// Hands right-clicks on misspelled words to `handler`, which opens their menu.
+    #[must_use]
+    pub fn with_spelling(mut self, handler: SpellHandler) -> Self {
+        self.reader.on_misspelling(handler.clone());
+        self.spelling = Some(handler);
+        self
+    }
+
+    /// A misspelling's menu: its suggestions, then adding the word to the dictionary.
+    pub fn spelling_choices(misspelling: &Misspelling) -> Vec<Choice> {
+        let mut choices: Vec<Choice> = misspelling
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(ix, s)| Choice::new(format!("fix-{ix}"), s.clone()))
+            .collect();
+        choices.push(Choice::new("add", format!("Add \u{201c}{}\u{201d} to the dictionary", misspelling.word)));
+        choices
+    }
+
+    /// Does what the pick `id` in a misspelling's menu says.
+    pub fn spelling_pick(&mut self, misspelling: &Misspelling, id: &str, cx: &mut App) {
+        if id == "add" {
+            let word = misspelling.word.clone();
+            Settings::update(cx, |s| {
+                s.dictionary.insert(word);
+            });
+            return;
+        }
+        let fix = id.strip_prefix("fix-").and_then(|ix| ix.parse::<usize>().ok());
+        if let Some(with) = fix.and_then(|ix| misspelling.suggestions.get(ix)) {
+            self.replace(misspelling.range.clone(), with, &misspelling.word, cx);
+        }
+    }
+
+    /// Replaces `range`, which must still read `expect`, as one edit to the draft: what a
+    /// task's box and a spelling fix do. Returns whether it did.
+    pub fn replace(&mut self, range: std::ops::Range<usize>, with: &str, expect: &str, cx: &mut App) -> bool {
+        self.send_edits(cx);
+        let text = match &self.editor {
+            Some(editor) => editor.field.text.clone(),
+            None => self.reader.field.text.clone(),
+        };
+        if text.get(range.clone()) != Some(expect) || !self.can_type(cx) {
+            return false;
+        }
+        self.join(&text, cx);
+        let target = self.target.clone();
+        self.workspace.update(cx, |w, cx| {
+            w.live_break(&target);
+            w.live_edit(&target, &[(range, with)], cx);
+            w.live_break(&target);
+        });
+        self.follow(cx);
+        true
     }
 
     /// Lets `handler` claim clicked links before they open as URLs.
@@ -155,6 +216,9 @@ impl LiveText {
         if let Some(links) = &self.links {
             editor.on_link(links.clone());
         }
+        if let Some(spelling) = &self.spelling {
+            editor.on_misspelling(spelling.clone());
+        }
         editor.field.set_text(text);
         let at = at.unwrap_or(text.len()).min(text.len());
         editor.field.press(at, 1, false);
@@ -217,18 +281,9 @@ impl LiveText {
         let Some(task) = task else {
             return Some(offset);
         };
-        if !self.can_type(cx) {
-            return None;
-        }
-        let text = self.reader.field.text.clone();
-        self.join(&text, cx);
         let (range, with) = task.toggle();
-        let target = self.target.clone();
-        self.workspace.update(cx, |w, cx| {
-            w.live_break(&target);
-            w.live_edit(&target, &[(range, with)], cx);
-            w.live_break(&target);
-        });
+        let expect = self.reader.field.text[range.clone()].to_owned();
+        self.replace(range, with, &expect, cx);
         None
     }
 

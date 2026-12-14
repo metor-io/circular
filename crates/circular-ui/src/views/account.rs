@@ -105,6 +105,23 @@ impl Render for AccountPage {
             cx,
             |ix, _, cx| Settings::update(cx, |s| s.absolute_times = ix == 1),
         );
+        let spelling = choice(
+            "spelling",
+            &["On", "Off"],
+            Some(usize::from(!settings.spell_check)),
+            true,
+            cx,
+            |ix, _, cx| Settings::update(cx, |s| s.spell_check = ix == 0),
+        );
+        let added = settings.dictionary.len();
+        let dictionary = (added > 0).then(|| {
+            let words = if added == 1 { "1 added word".to_owned() } else { format!("{added} added words") };
+            row(
+                words,
+                button("clear-dictionary", "Clear", false, true, cx).on_click(|_, _, cx| Settings::update(cx, |s| s.dictionary.clear())),
+                cx,
+            )
+        });
         let mut sessions = div().flex().flex_col().gap(px(4.0));
         match &self.sessions {
             None => sessions = sessions.child(note("Loading…", cx)),
@@ -159,6 +176,9 @@ impl Render for AccountPage {
             .child(row("Theme", themes, cx))
             .child(row("Motion", motion, cx))
             .child(row("Timestamps", times, cx))
+            .child(heading("Writing", cx))
+            .child(row("Spell check", spelling, cx))
+            .children(dictionary)
             .child(note("These are kept in this browser.", cx))
             .child(heading("Sessions", cx))
             .child(sessions)

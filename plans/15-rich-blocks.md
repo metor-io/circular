@@ -303,3 +303,40 @@ The user took every recommendation on 2026-12-14. The options are kept for the r
     broken-then-rested.
 - **Circular:** `db_ui_docs_page_draws_code_tables_and_diagrams` opens a page with all three
   blocks and checks the reader's fences and tokens.
+
+### After the first pass (2026-12-14)
+
+**Docs tree.**
+- Its right edge drags its width, from 180 to 520 px.
+- A toggle at the left of the page bar folds it away.
+- Both the width and whether it's folded are kept with the other settings, as the main
+  sidebar's are.
+
+**Code blocks** are padded above and below by their 8 px left inset, and wrap that far short
+of the right edge.
+
+**Spell checking (D148).**
+- **Where it lives.**
+  - metor-gpui's `spell` module holds the `Spelling` global. Feature `spell` reads the bundled
+    en_US dictionary with spellbook.
+  - Circular turns spelling on from `Settings::install`, with `spell_check` and the
+    `dictionary` of added words.
+  - It adds 0.2 MB of brotli'd wasm.
+  - Reading the dictionary takes about 5 ms native (release) and one suggestion about 4 ms.
+    Neither was timed in a browser.
+- **What is checked.**
+  - Each line's misspellings are found when the line is shaped, so only changed lines are
+    checked again. Adding a word re-checks everything.
+  - Skipped:
+    - code, links, markers and a list's or quote's gutter;
+    - any whitespace-separated chunk containing a digit or one of `_ / \ @ # = < > { } | ~ $
+      % ^ & * + `` ` ``, or a `.` or `:` between letters, or `::`;
+    - acronyms, camelCase and single letters.
+  - The word being typed isn't underlined until the caret leaves it.
+- **Fixing a word.**
+  - A right-click opens an Inspector at the click, with up to six suggestions and then "Add
+    'word' to the dictionary".
+  - A fix is one edit to the live draft, through `LiveText::replace`, which task boxes now
+    share. It does nothing if the word has changed since the menu opened.
+- **Settings.** The account page's "Writing" section has the switch and, once there are added
+  words, a "Clear" button.

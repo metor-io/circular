@@ -14,8 +14,8 @@ workspace = true
 circular-types.workspace = true
 circular-client.workspace = true
 gpui.workspace = true
-# Highlighted code and Mermaid diagrams in the editor (plan 15).
-metor-gpui = { workspace = true, features = ["syntax", "mermaid"] }
+# Highlighted code, Mermaid diagrams and spell checking in the editor (plan 15).
+metor-gpui = { workspace = true, features = ["syntax", "mermaid", "spell"] }
 base64.workspace = true
 futures-channel = "0.3.34"
 futures-util.workspace = true

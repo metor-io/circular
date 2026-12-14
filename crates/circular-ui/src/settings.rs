@@ -43,6 +43,10 @@ pub struct Settings {
     pub docs_tree_width: f32,
     /// The Docs section's pinned tree is folded away.
     pub docs_tree_collapsed: bool,
+    /// Underline misspelled words in descriptions and documents.
+    pub spell_check: bool,
+    /// Words spell checking accepts besides the dictionary's.
+    pub dictionary: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -60,6 +64,8 @@ impl Default for Settings {
             properties_collapsed: false,
             docs_tree_width: 248.0,
             docs_tree_collapsed: false,
+            spell_check: true,
+            dictionary: BTreeSet::new(),
         }
     }
 }
@@ -74,8 +80,10 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    /// Installs these settings as the global and applies the theme and motion preference.
+    /// Installs these settings as the global and applies the theme, motion preference and
+    /// spell checking.
     pub fn install(self, cx: &mut App) {
+        metor_gpui::Spelling::set(cx, self.spell_check, self.dictionary.iter().map(String::as_str));
         cx.set_global(UiSettings {
             motion: if self.reduced_motion {
                 MotionPreference::Reduced

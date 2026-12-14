@@ -22,8 +22,8 @@ use gpui::{
 };
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
 use metor_gpui::{
-    Avatar, CONTROL_RADIUS, Icon, Inspector, InspectorMode, LinkHandler, StateTone, TextField,
-    TextFieldHost, Toasts, TooltipText, primary_modifier, theme,
+    Avatar, CONTROL_RADIUS, Icon, Inspector, InspectorMode, LinkHandler, Misspelling, SpellHandler, StateTone,
+    TextField, TextFieldHost, Toasts, TooltipText, primary_modifier, theme,
 };
 
 use crate::app::{History, navigate, navigate_with};
@@ -219,7 +219,15 @@ impl DocsView {
             let view = cx.entity().downgrade();
             Rc::new(move |url, window, cx| view.update(cx, |v, cx| v.follow_link(url, window, cx)).unwrap_or(false))
         };
-        let text = LiveText::new(self.workspace.clone(), target, "Write something…", cx).with_links(links);
+        let spelling: SpellHandler = {
+            let view = cx.entity().downgrade();
+            Rc::new(move |misspelling, at, window, cx| {
+                let _ = view.update(cx, |v, cx| v.open_spelling(misspelling, at, window, cx));
+            })
+        };
+        let text = LiveText::new(self.workspace.clone(), target, "Write something…", cx)
+            .with_links(links)
+            .with_spelling(spelling);
         let read_at = self.mirror(&repo, &path, cx).map_or(0, |d| d.version);
         let edit_on_read = self.edit_next.take_if(|(r, p)| r == &repo && p == &path).is_some();
         Page {
@@ -698,6 +706,27 @@ impl DocsView {
             self.overlay = None;
             cx.notify();
         }
+    }
+
+    /// A misspelled word's menu, at the right-click.
+    fn open_spelling(&mut self, misspelling: Misspelling, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = LiveText::spelling_choices(&misspelling);
+        let on_pick = move |view: &mut Self, pick: Pick, _: &mut Window, cx: &mut Context<Self>| {
+            if let Pick::Chose(id) = pick {
+                view.spelling_pick(&misspelling, &id, cx);
+            }
+        };
+        let menu = menu::open(choices, menu::Spec { kind: Kind::One, placeholder: "Spelling…", at: Some(at) }, on_pick, Self::close, window, cx);
+        self.overlay = Some(menu);
+        cx.notify();
+    }
+
+    /// Does what the pick `id` in a misspelling's menu says: a fix, or adding the word.
+    pub fn spelling_pick(&mut self, misspelling: &Misspelling, id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.page {
+            page.text.spelling_pick(misspelling, id, cx);
+        }
+        cx.notify();
     }
 
     /// The open file's actions, at the click.

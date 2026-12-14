@@ -234,6 +234,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D145 | Mermaid in the editor | **The diagram replaces its source while the caret is outside the block.** Clicking the diagram or arrowing into it opens the source, with the diagram under it. Amends D122 for Mermaid blocks only (plan 15 decision 2). |
 | D146 | Drawing diagrams | **merman's DrawList, replayed with gpui's paths, quads and shaped text,** in the theme's colors and fonts (plan 15 decision 3). |
 | D147 | Highlighting and diagram set | **arborium with a short language list and merman with five diagram kinds,** within about 3 MB of brotli'd wasm. Other languages and diagrams stay plain code (plan 15 decision 4). |
+| D148 | Spell checking | **English only, with spellbook and the bundled en_US Hunspell dictionary, on by default.** Misspelled prose is underlined; a right-click offers suggestions and adding the word, which is kept in the browser's settings. Nested pinned folders stay flat (D139) (plan 15, after its first pass). |
 
 ## Plan index and ordering (D51)
 
