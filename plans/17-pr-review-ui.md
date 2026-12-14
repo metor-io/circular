@@ -1261,3 +1261,104 @@ Not yet: the original-lines snippet of outdated cards; a reply composer's Sugges
 threads fence lines); applying suggestions (phase D); a thread's own "…" (copy link, open on
 GitHub) apart from its comments'; drafts on an interdiff's old side. No visual pass was possible
 in this environment.
+
+## Implementation notes (phases D–F)
+
+1. **Folding (D176):** `review::thread::Fold` decides a thread or Overview entry. A thread
+   opened by a bot or an AI reviewer folds to one line ("coderabbitai · 2 comments · first
+   words") with a `bot` or `AI` pill, until a person replies. GitHub-minimized comments fold
+   with their reason ("Hidden as off topic") even after a human reply. Resolved threads fold as
+   before. The remembered toggle "Show AI comments expanded" (`Settings::ai_expanded`, in the
+   Changes Display menu and the page's "…") opens bot threads too. Overview folds each review
+   or comment entry on its own, and an unfolded one can be folded again.
+2. **Reviewers:** the properties column lists people and teams first. Bots and AI reviewers
+   come after them under an "AI" subheading, with a `bot` tag on bots and "n comments" when
+   they have commented.
+3. **Review settings:** workspace settings has a "Pull-request review" section with the switch,
+   a toggle per repository, "Closed for N days" and an "AI reviewers" field. The field takes
+   commas, spaces or new lines, strips `@` and `[bot]`, and drops repeats ignoring case. Both
+   numbers are checked on Save, as the other General fields are.
+4. **Merge button (D177):** `review::merge::MergeControl::of` is the §7.1 table:
+   - Merged or closed hides the button. A merge in flight shows "Merging…".
+   - The author's draft shows "Ready for review". Others see it greyed with the reason.
+   - A queued pull request shows "Queued 2nd · ETA 14m" with Remove from queue. Auto-merge on
+     shows "Auto-merge: squash" with Disable.
+   - Conflicts show "Has conflicts" with Open on GitHub.
+   - `queue_required` gives Add to merge queue, plus Jump for admins and Enable auto-merge.
+   - Clean, unstable, has-hooks or unknown gives the method, chosen from `merge_methods` (all
+     three when empty). The default is the last method used in that repository
+     (`Settings::merge_methods`), else squash.
+   - Blocked with only pending checks offers Enable auto-merge. The methods are greyed "Waiting
+     for checks", admins get "Merge without waiting", and above a stack's bottom layer "with the
+     stack below" is offered.
+   - Otherwise the button is greyed with the blocker ("Checks are failing", "Changes were
+     requested", …).
+
+   `views::merge::MergeBar` sits in the page bar on Overview and Changes alike, with `⇧M` for
+   its menu. Squash and merge commits open a centered page first: Headline (GitHub's default),
+   Body, Confirm (`menu::open_rows`, new). The merge card shows "Merging…" through
+   `Pending::merging`.
+5. **The PR changed (§7.3):** `pull_head_moved` keeps `MergeIssue::Moved`. A popup under the
+   button and lines in the merge card say "v3 was pushed while you looked". They list the files
+   whose head blobs differ between the two revisions and offer "Review v2 → v3" (Changes with
+   that range) and "Merge v3 anyway" (the same request against the new head). The server's
+   refetch doesn't record the new revision, which comes with the webhook. Until it does, the
+   headline names the commit, and the file list fills in when the revision arrives.
+   `merge_refused` shows "GitHub refused: …" in the card and a toast.
+6. **Suggestion tray (§6.3):** each comment holding a suggestion gets an "Apply" box when
+   `viewer.can.apply_suggestions`. `review::suggest` holds the rules:
+   - A box is greyed, with the reason as its tooltip, for an outdated thread, the old side, a
+     file-level comment, several fences in one comment, or a draft.
+   - Once one is picked, another of its thread is greyed "Its thread has one in the batch", and
+     one on lines that overlap it "Overlaps one in the batch".
+
+   The toolbar shows "N suggestions · Apply", or "Applying…" through `Pending::applying`.
+   Apply reads any head blobs the preview needs and opens a centered page. It holds the commit
+   message (GitHub's default headline), each file's "+a −r · n" from `Suggestion::apply` run
+   here, and "Commit to {branch}". The commit row is left out when a file can't be applied.
+   Errors stay in the tray: `head_not_writable` ("You can't push to …"), `thread_outdated`,
+   and a moved head.
+7. **Search (F):** the palette lists pull requests by title, tagged `repo#n`, after issues. The
+   Pull requests bar is now `QueryBar::pulls`: its words go to the server as `is:pr {words}`.
+   Until the server answers, the local title match is shown; then the hits replace it. A
+   `repo#n` or `#n` key still matches locally.
+8. **Outdated cards** read their original lines from `original_commit` (`blob_at`, then the
+   blob) once each, and show three lines of context around the thread's lines.
+9. **Suggest in replies:** a reply composer offers Suggest when the thread is on the head's
+   right side and not outdated, fencing the thread's lines.
+10. **Large files:** a plain diff over 3,000 lines runs in steps across slices:
+    - the line diff, in one step;
+    - word diffs, 256 diff steps at a time;
+    - moved blocks, skipped over 5,000 lines;
+    - the rows.
+
+    Highlighting a blob over 3,000 lines runs in steps of about 300 lines, each ending at an
+    unindented line. A test checks that the result equals highlighting the file whole on a
+    Rust file. The line diff of one very large file is still a single step, and interdiffs run
+    whole. The slice budget is still 8 ms.
+11. **Cache caps:**
+    - Blobs: 64 MiB of text.
+    - Diffs: 256, dropping only those no file shows.
+    - Highlights: 500,000 lines.
+
+    Each cache drops its oldest entries first, never one the current range uses.
+12. **Interdiffs:**
+    - Unchanged files are listed in the tree under a folded "Unchanged since vN" folder. It
+      sorts first, as `PathTree` orders folders by name. Pinning it last needs a `PathTree`
+      option.
+    - A file whose rebase conflicted gets a notice above its lines.
+13. **`⇧[`:** Changes binds both `{` (web) and `[` with Shift (native). The root asks Changes
+    first for that key, before the global `[`.
+14. **Tests:**
+    - Pure: folding, merge-control states (methods, queue, auto-merge, blockers, moved files),
+      tray selection and preview, AI logins, highlight steps, the rebase note.
+    - `db_ui_pulls_merge_and_find`: the palette opens a pull request by title, and the Pull
+      requests view finds one by a word only in its body through the server. Then a push the
+      page hasn't seen refuses the merge, the changed flow lists the file once the webhook
+      lands, and "Merge anyway" merges it.
+
+Not yet:
+- a trailing "Unchanged" folder;
+- a tray preview that shows the changed lines, not just counts;
+- Overview's merge card showing the queue's ETA beside the button's;
+- no visual pass was possible in this environment.

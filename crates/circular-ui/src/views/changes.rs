@@ -68,6 +68,72 @@ const NEAR: usize = 8;
 /// The whitespace modes in the selector's order.
 const WHITESPACE: [Whitespace; 3] = [Whitespace::Exact, Whitespace::IgnoreChange, Whitespace::IgnoreAll];
 
+/// Files with more lines than this are diffed and highlighted across slices.
+const STAGE_LINES: usize = 3_000;
+/// Moved blocks need a second diff, skipped for files longer than this.
+const MOVES_MAX_LINES: usize = 5_000;
+/// Diff steps word-diffed per step of a staged diff.
+const INLINE_STEPS: usize = 256;
+/// Lines highlighted per step of a staged highlight; a step ends at an unindented line.
+const HIGHLIGHT_CHUNK: usize = 300;
+/// The blob cache's cap, in bytes of text.
+const BLOB_BYTES: usize = 64 << 20;
+/// The diff cache's cap, in diffs.
+const DIFF_COUNT: usize = 256;
+/// The highlight cache's cap, in lines.
+const SPAN_LINES: usize = 500_000;
+
+/// A large file's diff or highlight, carried across slices so the web build never blocks
+/// a frame on one file (§5.8).
+enum Staged {
+    Diff(Box<StagedDiff>),
+    Highlight(StagedHighlight),
+}
+
+struct StagedDiff {
+    f: usize,
+    key: String,
+    old: Rc<str>,
+    new: Rc<str>,
+    old_key: Option<String>,
+    new_key: Option<String>,
+    /// The line diff, once its step has run.
+    line: Option<LineDiff>,
+    inline: Vec<cdiff::InlineChange>,
+    /// The first diff step not yet word-diffed.
+    next: usize,
+    moves: bool,
+}
+
+struct StagedHighlight {
+    f: usize,
+    key: String,
+    language: &'static str,
+    text: Rc<str>,
+    /// The byte offset highlighted up to, at a line start.
+    at: usize,
+    done: Vec<Spans>,
+}
+
+/// Where a highlight step from `at` ends: after about `lines` lines, at the start of the
+/// next unindented line, so a step rarely splits a construct the highlighter needs whole.
+fn chunk_end(text: &str, at: usize, lines: usize) -> usize {
+    let rest = &text[at..];
+    let mut offset = 0;
+    for (n, line) in rest.split_inclusive('\n').enumerate() {
+        let starts_item = line.chars().next().is_some_and(|c| !c.is_whitespace() && c != '}' && c != ')' && c != ']');
+        if n >= lines && starts_item {
+            return at + offset;
+        }
+        // Give up on a boundary after twice the lines: some files never unindent.
+        if n >= lines * 2 {
+            return at + offset;
+        }
+        offset += line.len();
+    }
+    text.len()
+}
+
 /// A blob as read.
 struct Blob {
     /// `None` when binary, over the read limit, or missing.
@@ -102,6 +168,8 @@ struct Computed {
     old_key: Option<String>,
     new_key: Option<String>,
     empty: Option<&'static str>,
+    /// A caveat over the lines: an interdiff whose rebase conflicted compares head to head.
+    note: Option<&'static str>,
 }
 
 /// A computed diff as a file shows it: its rows expand as the reviewer asks.
@@ -641,6 +709,12 @@ pub struct Changes {
     spans: HashMap<String, Option<Rc<[Spans]>>>,
     /// Diffs by blobs and whitespace mode, so a range change reuses what it can.
     diffs: HashMap<String, Rc<Computed>>,
+    /// Each cache's keys, oldest first, to trim them to their caps.
+    blob_order: std::collections::VecDeque<String>,
+    diff_order: std::collections::VecDeque<String>,
+    span_order: std::collections::VecDeque<String>,
+    /// A large file's diff or highlight under way.
+    staged: Option<Staged>,
     /// The cards as last built, to notice a change.
     cards: Vec<(ThreadId, Card)>,
     /// Outdated threads whose original lines have been asked for.
@@ -768,6 +842,10 @@ impl Changes {
             resolved: HashMap::new(),
             spans: HashMap::new(),
             diffs: HashMap::new(),
+            blob_order: Default::default(),
+            diff_order: Default::default(),
+            span_order: Default::default(),
+            staged: None,
             cards: Vec::new(),
             originals_asked: HashSet::new(),
             batch: Vec::new(),
@@ -919,10 +997,32 @@ impl Changes {
         self.viewed_seen = None;
         self.fold_viewed(cx);
         self.rebuild_cards(cx);
-        let paths: Vec<SharedString> = self.slots.iter().map(|s| SharedString::from(s.file.path.clone())).collect();
+        // An interdiff's unchanged files sit apart, folded, under one folder (§5.3).
+        let unchanged = match range.from {
+            Rev::V(v) if self.slots.iter().any(|s| s.file.unchanged) => Some(format!("Unchanged since v{v}/")),
+            _ => None,
+        };
+        let paths: Vec<SharedString> = self
+            .slots
+            .iter()
+            .map(|s| match (&unchanged, s.file.unchanged) {
+                (Some(folder), true) => SharedString::from(format!("{folder}{}", s.file.path)),
+                _ => SharedString::from(s.file.path.clone()),
+            })
+            .collect();
         let tree_files = self.tree_files(cx);
         self.tree.update(cx, |t, cx| {
             t.set_paths(paths, cx);
+            // The tree may join the folder with a lone folder inside it.
+            let top = unchanged.and_then(|u| {
+                t.rows().iter().find_map(|r| match &r.item {
+                    TreeItem::Folder(f) if r.depth == 0 && f.starts_with(u.as_str()) => Some(f.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(folder) = top {
+                t.set_folded(folder, true, cx);
+            }
             t.delegate_mut(cx).files = tree_files;
         });
         let n = self.slots.len();
@@ -1036,6 +1136,7 @@ impl Changes {
                 at @ BlobRef::At { .. } => self.resolved.get(&at.key()).cloned().flatten(),
             }
         };
+        let mut note = None;
         let (old, new, diff, old_key, new_key) = match &slot.file.sides {
             Sides::Plain { left, right } => {
                 let (old, new) = (text(left)?, text(right)?);
@@ -1064,40 +1165,251 @@ impl Changes {
                 let mut diff = FileDiff::with_diff(inter.diff, &l, &n, opts.context);
                 diff.rows.mark_rebase(&inter.rebase);
                 let left_key = (inter.mode != InterdiffMode::Rebased).then(|| key(old_head)).flatten();
+                if inter.mode == InterdiffMode::RebaseConflict {
+                    note = Some("The rebase conflicted here: head against head, with the base's changes marked");
+                }
                 (left, nh.clone(), diff, left_key, key(new_head))
             }
         };
-        let empty = diff.diff.is_empty().then(|| {
-            if old.as_ref() != new.as_ref() && self.whitespace != Whitespace::Exact {
-                "Only whitespace changed"
-            } else if slot.file.status == cdiff::FileStatus::Renamed {
-                "Renamed without changes"
-            } else if matches!(slot.file.sides, Sides::Inter { .. }) {
-                "No changes between these revisions"
-            } else {
-                "No changes"
-            }
-        });
-        Some(Computed { old, new, diff, old_key, new_key, empty })
+        let empty = diff.diff.is_empty().then(|| self.empty_note(&slot.file, &old, &new));
+        Some(Computed { old, new, diff, old_key, new_key, empty, note })
     }
 
-    /// Highlights the blobs a file's diff borrows, once each.
-    fn highlight(&mut self, f: usize) {
-        let Some(state) = self.slots[f].state.as_mut() else {
-            return;
-        };
-        state.highlighted = true;
+    /// Highlights the blobs a file's diff borrows, once each. A long blob starts a staged
+    /// highlight instead, returned for the slices to run; the file is marked done once
+    /// every blob it borrows is in.
+    fn highlight(&mut self, f: usize) -> Option<Staged> {
+        let state = self.slots[f].state.as_ref()?;
         let c = state.computed.clone();
         let path = self.slots[f].file.path.clone();
         for (key, text) in [(&c.old_key, &c.old), (&c.new_key, &c.new)] {
-            if let Some(key) = key
-                && !self.spans.contains_key(key)
-            {
-                self.spans.insert(key.clone(), core::highlight(&path, &Text::new(text)));
+            let Some(key) = key else {
+                continue;
+            };
+            if self.spans.contains_key(key) {
+                continue;
+            }
+            let t = Text::new(text);
+            match metor_gpui::Token::language_for_path(&path) {
+                Some(language) if t.len() > STAGE_LINES && t.len() <= core::HIGHLIGHT_MAX_LINES => {
+                    let done = Vec::with_capacity(t.len() + 1);
+                    return Some(Staged::Highlight(StagedHighlight { f, key: key.clone(), language, text: text.clone(), at: 0, done }));
+                }
+                _ => self.cache_spans(key.clone(), core::highlight(&path, &t)),
+            }
+        }
+        if let Some(state) = self.slots[f].state.as_mut() {
+            state.highlighted = true;
+        }
+        None
+    }
+
+
+    /// Starts a large file's diff across slices, or `None` to diff it at once: a small file,
+    /// or an interdiff, whose rebase runs whole.
+    fn stage_diff(&self, f: usize, key: &str) -> Option<Staged> {
+        let slot = &self.slots[f];
+        let Sides::Plain { left, right } = &slot.file.sides else {
+            return None;
+        };
+        let (SideState::Ready(old, a), SideState::Ready(new, b)) = (self.side(left), self.side(right)) else {
+            return None;
+        };
+        if a.max(b) <= STAGE_LINES {
+            return None;
+        }
+        let oid = |r: &Option<BlobRef>| -> Option<String> {
+            match r.as_ref()? {
+                BlobRef::Oid(o) => Some(o.clone()),
+                at @ BlobRef::At { .. } => self.resolved.get(&at.key()).cloned().flatten(),
+            }
+        };
+        Some(Staged::Diff(Box::new(StagedDiff {
+            f,
+            key: key.to_owned(),
+            old,
+            new,
+            old_key: oid(left),
+            new_key: oid(right),
+            line: None,
+            inline: Vec::new(),
+            next: 0,
+            moves: !slot.file.generated && a.max(b) <= MOVES_MAX_LINES,
+        })))
+    }
+
+    /// Runs the staged job until it is done, giving the file it finished, or until the
+    /// slice that began at `start` is spent.
+    fn advance(&mut self, start: web_time::Instant) -> Option<usize> {
+        loop {
+            match self.staged.as_mut()? {
+                Staged::Diff(d) => {
+                    let (o, n) = (Text::new(&d.old), Text::new(&d.new));
+                    match &d.line {
+                        None => {
+                            let opts = DiffOptions { whitespace: self.whitespace, context: 3 };
+                            d.line = Some(LineDiff::new(&o, &n, &opts));
+                        }
+                        Some(line) if d.next < line.ops.len() => {
+                            // Word diffs a run of steps at a time: each step's lines index
+                            // the whole texts, so a run diffs as the whole would.
+                            let end = (d.next + INLINE_STEPS).min(line.ops.len());
+                            let part = LineDiff { ops: line.ops[d.next..end].to_vec(), whitespace: line.whitespace };
+                            d.inline.extend(part.inline(&o, &n));
+                            d.next = end;
+                        }
+                        Some(_) => {
+                            drop((o, n));
+                            let Some(Staged::Diff(d)) = self.staged.take() else {
+                                return None;
+                            };
+                            let (o, n) = (Text::new(&d.old), Text::new(&d.new));
+                            let line = d.line.expect("diffed");
+                            let moves = if d.moves { line.moves(&o, &n) } else { Vec::new() };
+                            let rows = DiffRows::new(&line, &d.inline, &moves, 3);
+                            let diff = FileDiff { diff: line, inline: d.inline, moves, rows };
+                            let empty = diff.diff.is_empty().then(|| self.slots.get(d.f).map_or("No changes", |s| self.empty_note(&s.file, &d.old, &d.new)));
+                            let c = Rc::new(Computed { old: d.old, new: d.new, diff, old_key: d.old_key, new_key: d.new_key, empty, note: None });
+                            self.cache_diff(d.key.clone(), c.clone());
+                            // The range may have changed under the job: only the file it was for
+                            // takes it.
+                            if self.slots.get(d.f).is_some_and(|s| self.diff_key(&s.file) == d.key) {
+                                let highlighted = [&c.old_key, &c.new_key].iter().all(|k| k.as_ref().is_none_or(|k| self.spans.contains_key(k)));
+                                self.slots[d.f].state = Some(FileState { rows: c.diff.rows.clone(), computed: c, highlighted, stale: false });
+                            }
+                            return Some(d.f);
+                        }
+                    }
+                }
+                Staged::Highlight(h) => {
+                    if h.at < h.text.len() {
+                        let end = chunk_end(&h.text, h.at, HIGHLIGHT_CHUNK);
+                        let mut lines = metor_gpui::Token::lines(h.language, &h.text[h.at..end]);
+                        // A chunk ending in a line break has an empty last entry, which the
+                        // next chunk's first line replaces.
+                        if end < h.text.len() {
+                            lines.pop();
+                        }
+                        h.done.extend(lines);
+                        h.at = end;
+                    } else {
+                        let Some(Staged::Highlight(h)) = self.staged.take() else {
+                            return None;
+                        };
+                        let spans: Rc<[Spans]> = h.done.into();
+                        self.cache_spans(h.key, Some(spans));
+                        return Some(h.f);
+                    }
+                }
+            }
+            if start.elapsed() >= SLICE {
+                return None;
             }
         }
     }
 
+    /// What a file with no changes says instead.
+    fn empty_note(&self, file: &RangeFile, old: &str, new: &str) -> &'static str {
+        if old != new && self.whitespace != Whitespace::Exact {
+            "Only whitespace changed"
+        } else if file.status == cdiff::FileStatus::Renamed {
+            "Renamed without changes"
+        } else if matches!(file.sides, Sides::Inter { .. }) {
+            "No changes between these revisions"
+        } else {
+            "No changes"
+        }
+    }
+
+    fn cache_diff(&mut self, key: String, c: Rc<Computed>) {
+        if self.diffs.insert(key.clone(), c).is_none() {
+            self.diff_order.push_back(key);
+        }
+    }
+
+    fn cache_spans(&mut self, key: String, spans: Option<Rc<[Spans]>>) {
+        if self.spans.insert(key.clone(), spans).is_none() {
+            self.span_order.push_back(key);
+        }
+    }
+
+    /// Keeps the caches under their caps, dropping the oldest entries the range doesn't
+    /// show (gap-fill): a long review across many revisions would otherwise hold every blob.
+    fn trim_caches(&mut self) {
+        let shown: HashSet<String> = self
+            .slots
+            .iter()
+            .flat_map(|s| Self::sides_of(&s.file))
+            .flatten()
+            .filter_map(|r| match r {
+                BlobRef::Oid(o) => Some(o.clone()),
+                at => self.resolved.get(&at.key()).cloned().flatten(),
+            })
+            .collect();
+        let size = |b: &BlobState| match b {
+            BlobState::Ready(b) => b.text.as_ref().map_or(0, |t| t.len()),
+            _ => 0,
+        };
+        let mut bytes: usize = self.blobs.values().map(size).sum();
+        let mut keep = std::collections::VecDeque::new();
+        while bytes > BLOB_BYTES
+            && let Some(oid) = self.blob_order.pop_front()
+        {
+            match self.blobs.get(&oid) {
+                Some(b @ BlobState::Ready(_)) if !shown.contains(&oid) => {
+                    bytes -= size(b);
+                    self.blobs.remove(&oid);
+                }
+                Some(_) => keep.push_back(oid),
+                None => {}
+            }
+        }
+        keep.append(&mut self.blob_order);
+        self.blob_order = keep;
+        // A diff or a highlight a file shows is held by its state too.
+        let mut keep = std::collections::VecDeque::new();
+        while self.diffs.len() > DIFF_COUNT
+            && let Some(key) = self.diff_order.pop_front()
+        {
+            match self.diffs.get(&key) {
+                Some(c) if Rc::strong_count(c) == 1 => {
+                    self.diffs.remove(&key);
+                }
+                Some(_) => keep.push_back(key),
+                None => {}
+            }
+        }
+        keep.append(&mut self.diff_order);
+        self.diff_order = keep;
+        let shown_spans: HashSet<&str> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.state.as_ref())
+            .flat_map(|s| [s.computed.old_key.as_deref(), s.computed.new_key.as_deref()])
+            .flatten()
+            .collect();
+        let lines = |s: &Option<Rc<[Spans]>>| s.as_ref().map_or(1, |s| s.len());
+        let mut total: usize = self.spans.values().map(lines).sum();
+        let mut keep = std::collections::VecDeque::new();
+        let mut drop = Vec::new();
+        while total > SPAN_LINES
+            && let Some(key) = self.span_order.pop_front()
+        {
+            match self.spans.get(&key) {
+                Some(s) if !shown_spans.contains(key.as_str()) => {
+                    total -= lines(s);
+                    drop.push(key);
+                }
+                Some(_) => keep.push_back(key),
+                None => {}
+            }
+        }
+        for key in drop {
+            self.spans.remove(&key);
+        }
+        keep.append(&mut self.span_order);
+        self.span_order = keep;
+    }
     /// The order files get blobs, diffs and highlighting in: the one at the top, then those
     /// below it, then those above.
     fn priority(&self) -> Vec<usize> {
@@ -1221,6 +1533,8 @@ impl Changes {
     fn arrived(&mut self, blob: BlobText, cx: &mut Context<Self>) {
         let lines = blob.text.as_deref().map_or(0, |t| t.lines().count());
         let oid = blob.oid.clone();
+        self.blob_order.push_back(oid.clone());
+        let oid = blob.oid.clone();
         self.blobs.insert(
             oid.clone(),
             BlobState::Ready(Rc::new(Blob { text: blob.text.map(Rc::from), missing: blob.missing, lines })),
@@ -1244,36 +1558,60 @@ impl Changes {
     }
 
     /// One slice of work: rebuilds files whose blobs moved on, then diffs and highlights
-    /// files in priority order until the slice is spent. Returns whether work remains.
+    /// files in priority order until the slice is spent. A large file's diff or highlight
+    /// runs in steps across slices. Returns whether work remains.
     fn slice(&mut self, cx: &mut Context<Self>) -> bool {
         let start = web_time::Instant::now();
         let mut changed = std::mem::take(&mut self.dirty);
-        while let Some((f, diff)) = self.next_job() {
+        loop {
+            if self.staged.is_some() {
+                match self.advance(start) {
+                    Some(f) => {
+                        changed.insert(f);
+                    }
+                    None => break,
+                }
+                if start.elapsed() >= SLICE {
+                    break;
+                }
+                continue;
+            }
+            let Some((f, diff)) = self.next_job() else {
+                break;
+            };
             if diff {
                 let key = self.diff_key(&self.slots[f].file);
                 let computed = match self.diffs.get(&key) {
                     Some(c) => Some(c.clone()),
-                    None => self.compute(&self.slots[f]).map(Rc::new),
+                    None => {
+                        if let Some(staged) = self.stage_diff(f, &key) {
+                            self.staged = Some(staged);
+                            continue;
+                        }
+                        self.compute(&self.slots[f]).map(Rc::new)
+                    }
                 };
-                if let Some(c) = computed {
-                    self.diffs.insert(key, c.clone());
-                    let highlighted = [&c.old_key, &c.new_key].iter().all(|k| k.as_ref().is_none_or(|k| self.spans.contains_key(k)));
-                    self.slots[f].state = Some(FileState { rows: c.diff.rows.clone(), computed: c, highlighted, stale: false });
-                } else {
+                let Some(c) = computed else {
                     break;
-                }
-            } else {
-                self.highlight(f);
+                };
+                self.cache_diff(key, c.clone());
+                let highlighted = [&c.old_key, &c.new_key].iter().all(|k| k.as_ref().is_none_or(|k| self.spans.contains_key(k)));
+                self.slots[f].state = Some(FileState { rows: c.diff.rows.clone(), computed: c, highlighted, stale: false });
+            } else if let Some(staged) = self.highlight(f) {
+                self.staged = Some(staged);
+                continue;
             }
             changed.insert(f);
             if start.elapsed() >= SLICE {
                 break;
             }
         }
+        changed.retain(|&f| f < self.slots.len());
         if let (Some(first), Some(last)) = (changed.first().copied(), changed.last().copied()) {
             self.apply(first..last + 1, cx);
+            self.trim_caches();
         }
-        self.next_job().is_some() || !self.dirty.is_empty()
+        self.staged.is_some() || self.next_job().is_some() || !self.dirty.is_empty()
     }
 
     /// The next file to diff (`true`) or highlight (`false`): files near the view first,
@@ -1324,6 +1662,7 @@ impl Changes {
                         new: SideText { text: &new_text, spans: spans(&c.new_key) },
                         moves,
                         empty: c.empty,
+                        note: c.note,
                     })
                 }
                 _ => Body::Loading,
@@ -1528,6 +1867,7 @@ impl Changes {
                     for b in got {
                         let lines = b.text.as_deref().map_or(0, |t| Text::new(t).len());
                         let blob = Blob { missing: false, lines, text: b.text.map(Rc::from) };
+                        v.blob_order.push_back(b.oid.clone());
                         v.blobs.insert(b.oid, BlobState::Ready(Rc::new(blob)));
                     }
                     if let Err(e) = result {
@@ -3275,5 +3615,39 @@ impl Changes {
     /// Whether a composer holds text not yet sent, which the review pill counts.
     pub fn composing(&self, cx: &App) -> bool {
         self.composer.as_ref().is_some_and(|c| !c.read(cx).text().trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_steps_end_at_unindented_lines_and_match_the_whole() {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("/// Item {i}.\nfn f{i}() {{\n    let s = \"{i}\";\n}}\n"));
+        }
+        let first = chunk_end(&text, 0, 10);
+        assert!(text[..first].ends_with("}\n"));
+        assert!(text[first..].starts_with("/// Item"));
+        // Highlighted in steps, the lines come out as highlighted whole.
+        let mut steps = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            let end = chunk_end(&text, at, 10);
+            let mut lines = metor_gpui::Token::lines("rust", &text[at..end]);
+            if end < text.len() {
+                lines.pop();
+            }
+            steps.extend(lines);
+            at = end;
+        }
+        let whole = metor_gpui::Token::lines("rust", &text);
+        assert_eq!(steps.len(), whole.len());
+        assert!(steps.iter().zip(&whole).all(|(a, b)| a.as_ref() == b.as_ref()));
+        // A file that never unindents still ends its steps.
+        let flat = "    x\n".repeat(50);
+        assert_eq!(chunk_end(&flat, 0, 10), 6 * 20);
     }
 }

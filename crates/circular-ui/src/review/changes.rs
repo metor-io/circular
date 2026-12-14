@@ -449,6 +449,8 @@ pub struct Shown<'a> {
     pub moves: bool,
     /// Why nothing changed, when nothing did: drawn as a notice.
     pub empty: Option<&'static str>,
+    /// A caveat drawn above the lines, such as an interdiff whose rebase conflicted.
+    pub note: Option<&'static str>,
 }
 
 /// What a file's body is.
@@ -554,7 +556,12 @@ pub fn file_rows(input: &FileInput) -> (Vec<DiffRow>, Vec<RowRef>) {
         }
         Body::Diff(s) => match s.empty {
             Some(why) => notice(&mut rows, &mut refs, why.to_owned(), None),
-            None => push_lines(f, s, &on_line, (composer_line, input.commentable), &mut rows, &mut refs),
+            None => {
+                if let Some(note) = s.note {
+                    notice(&mut rows, &mut refs, note.to_owned(), None);
+                }
+                push_lines(f, s, &on_line, (composer_line, input.commentable), &mut rows, &mut refs)
+            }
         },
     }
     (rows, refs)

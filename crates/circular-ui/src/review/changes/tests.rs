@@ -227,6 +227,7 @@ fn rows_of(
             new: SideText { text: &new, spans: None },
             moves: true,
             empty: diff.diff.is_empty().then_some("Renamed without changes"),
+            note: None,
         }),
         threads,
         interdiff,
@@ -368,6 +369,7 @@ fn keys_move_by_change_file_and_thread() {
                 new: SideText { text: &n, spans: None },
                 moves: false,
                 empty: None,
+                note: None,
             }),
             threads: if index == 0 { &threads } else { &[] },
             interdiff: false,
@@ -459,6 +461,7 @@ fn the_composer_sits_after_its_line_and_its_threads() {
                 new: SideText { text: &n, spans: None },
                 moves: false,
                 empty: None,
+                note: None,
             }),
             threads: &threads,
             interdiff: false,
@@ -487,4 +490,31 @@ fn the_composer_sits_after_its_line_and_its_threads() {
     assert!(rows.iter().all(|r| !matches!(r, DiffRow::Line(l) if !l.commentable)));
     let (rows, _) = rows_with(None, None);
     assert!(rows.iter().all(|r| !matches!(r, DiffRow::Line(l) if l.commentable)));
+}
+
+#[test]
+fn a_conflicted_rebase_notes_it_above_the_lines() {
+    let file = plain("a.rs", FileStatus::Modified);
+    let (old, new) = (Text::new("a\n"), Text::new("b\n"));
+    let diff = FileDiff::new(&old, &new, &DiffOptions::default());
+    let input = FileInput {
+        index: 0,
+        header: file.header(Some(diff.diff.stats()), false),
+        body: Body::Diff(Shown {
+            rows: &diff.rows,
+            old: SideText { text: &old, spans: None },
+            new: SideText { text: &new, spans: None },
+            moves: true,
+            empty: None,
+            note: Some("The rebase conflicted here"),
+        }),
+        threads: &[],
+        interdiff: true,
+        right_is_head: true,
+        aside_open: false,
+        composer: None,
+        commentable: None,
+    };
+    let (rows, refs) = file_rows(&input);
+    assert_eq!(show(&rows, &refs), ["H a.rs", "N The rebase conflicted here", "-1", "+1"]);
 }
