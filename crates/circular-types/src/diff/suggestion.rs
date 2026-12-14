@@ -59,8 +59,12 @@ pub enum SuggestionError {
 }
 
 coded_diagnostic!(SuggestionError, |e| match e {
+    SuggestionError::Missing { .. } => Code::SuggestionMissing,
+    SuggestionError::Multiple { .. } => Code::SuggestionAmbiguous,
+    SuggestionError::LeftSide { .. } => Code::SuggestionLeftSide,
     SuggestionError::Outdated { .. } => Code::ThreadOutdated,
-    _ => Code::SuggestionInvalid,
+    SuggestionError::OutOfRange { .. } => Code::SuggestionOutOfRange,
+    SuggestionError::Overlap { .. } => Code::SuggestionInvalid,
 });
 
 impl Suggestion {

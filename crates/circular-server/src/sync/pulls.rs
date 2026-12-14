@@ -125,7 +125,7 @@ async fn links_stored_issue(conn: &mut PgConnection, closes: &[IssueId]) -> Resu
 }
 
 /// Every stored object of `T` about `pull`.
-async fn of_pull<T: Spec>(conn: &mut PgConnection, pull: &PullId) -> Result<Vec<Object<T>>> {
+pub(super) async fn of_pull<T: Spec>(conn: &mut PgConnection, pull: &PullId) -> Result<Vec<Object<T>>> {
     const SQL: &str = select_objects!("WHERE type::text = $2 AND payload->>'pull' = $1");
     let rows = sqlx::query_as::<_, crate::db::convert::ObjectRow>(SQL)
         .bind(pull.as_str())
@@ -168,18 +168,31 @@ impl SyncEngine {
             body_at: stored.as_ref().and_then(|s| s.spec.body_at),
         };
         let put = with_retry(self.pool(), |mut tx| {
-            let (gh, spec, pull_id) = (&gh, &spec, pull_id.clone());
+            let (gh, mut spec, pull_id) = (&gh, spec.clone(), pull_id.clone());
             async move {
                 write_pull_refs(&mut tx, gh, p).await?;
-                let (put, _) = store::put(&mut tx, pull_id, spec, p).await?;
+                // Revisions are the revision writer's, which may have run since the read.
+                if let Some(held) = store::lock::<PullRequest>(&mut tx, &pull_id, LockMode::NoKeyUpdate).await? {
+                    spec.fields.revision = held.spec.fields.revision;
+                    spec.fields.revisions = held.spec.fields.revisions;
+                    spec.fields.merge_base = held.spec.fields.merge_base;
+                }
+                let (put, _) = store::put(&mut tx, pull_id, &spec, p).await?;
                 tx.commit().await?;
                 Ok(put)
             }
         })
         .await?;
 
-        // Follow-ups: a new pull request's threads and conversation.
+        // Follow-ups: a new pull request's threads and conversation, and a new head's revision
+        // (plan 16 §4.4).
         let mut conn = self.pool().acquire().await?;
+        let old_head = stored.as_ref().map(|s| &s.spec.fields.head.oid);
+        let unrecorded = stored.as_ref().is_none_or(|s| s.spec.fields.revision.is_none());
+        if old_head != Some(&spec.fields.head.oid) || unrecorded {
+            let cause = super::revisions::RevisionCause::Seen;
+            super::revisions::enqueue(&mut conn, id, &spec.fields.head.oid, &cause, installation, p).await?;
+        }
         let old_count = stored.as_ref().map(|s| s.spec.fields.comment_count);
         let new_count = spec.fields.comment_count;
         if put == Put::Created {
@@ -413,20 +426,24 @@ impl SyncEngine {
         all: bool,
         p: &Provenance,
     ) -> Result<DateTime<Utc>> {
-        const STORED: &str = "SELECT id, payload->>'state', (payload->>'github_updated_at')::timestamptz
-             FROM objects WHERE type = 'pull_request' AND payload->>'repo' = $1";
+        // With each, the head of its current revision, to spot missed pushes (plan 16 §4.6).
+        const STORED: &str = "SELECT p.id, p.payload->>'state', (p.payload->>'github_updated_at')::timestamptz,
+               r.payload->>'head'
+             FROM objects p LEFT JOIN objects r ON r.type = 'pull_revision' AND r.id = p.payload->>'revision'
+             WHERE p.type = 'pull_request' AND p.payload->>'repo' = $1";
         let mut conn = self.pool().acquire().await?;
-        let stored: BTreeMap<String, (String, DateTime<Utc>)> =
-            sqlx::query_as::<_, (String, String, DateTime<Utc>)>(STORED)
+        let stored: BTreeMap<String, (String, DateTime<Utc>, Option<String>)> =
+            sqlx::query_as::<_, (String, String, DateTime<Utc>, Option<String>)>(STORED)
                 .bind(repo.as_str())
                 .fetch_all(&mut *conn)
                 .await?
                 .into_iter()
-                .map(|(id, state, at)| (id, (state, at)))
+                .map(|(id, state, at, head)| (id, (state, at, head)))
                 .collect();
         let mut newest = since;
         let mut listed_open = BTreeSet::new();
         let mut queue = BTreeSet::new();
+        let mut heads = Vec::new();
         for (states, open) in [(vec!["OPEN"], true), (vec!["CLOSED", "MERGED"], false)] {
             let mut after: Option<String> = None;
             'pages: loop {
@@ -449,10 +466,14 @@ impl SyncEngine {
                     newest = newest.max(stamp.updated_at);
                     if open {
                         listed_open.insert(stamp.id.clone());
+                        let recorded = stored.get(&stamp.id).map(|(_, _, head)| head.as_deref());
+                        if recorded.is_some_and(|h| h != Some(stamp.head_ref_oid.as_str())) {
+                            heads.push((stamp.id.clone(), stamp.head_ref_oid.clone()));
+                        }
                     }
                     let changed = stored
                         .get(&stamp.id)
-                        .is_none_or(|(_, at)| *at < stamp.updated_at);
+                        .is_none_or(|(_, at, _)| *at < stamp.updated_at);
                     if all || changed {
                         queue.insert(stamp.id.clone());
                     }
@@ -463,7 +484,7 @@ impl SyncEngine {
                 }
             }
         }
-        for (id, (state, _)) in &stored {
+        for (id, (state, _, _)) in &stored {
             if state == "open" && !listed_open.contains(id) {
                 queue.insert(id.clone());
             }
@@ -473,6 +494,10 @@ impl SyncEngine {
                 let t = Target::new(kind, id.as_str(), installation, p.clone());
                 store::enqueue(&mut conn, &t, NOW).await?;
             }
+        }
+        let seen = super::revisions::RevisionCause::Seen;
+        for (id, head) in &heads {
+            super::revisions::enqueue(&mut conn, id, head, &seen, installation, p).await?;
         }
         self.inner.wake.notify_waiters();
         Ok(newest)
@@ -713,7 +738,7 @@ async fn write_threads(
 // --- Mappings ------------------------------------------------------------------------------------
 
 /// GitHub's `SCREAMING_CASE` enum value as one of ours in `snake_case`.
-fn enum_of<T: DeserializeOwned>(s: &str) -> Option<T> {
+pub(super) fn enum_of<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase())).ok()
 }
 

@@ -20,6 +20,8 @@ pub(super) struct Prs {
     reviews: BTreeMap<String, FakeReview>,
     threads: BTreeMap<String, FakeThread>,
     comments: BTreeMap<String, FakeReviewComment>,
+    /// Force pushes, oldest first: the pull request, the head before and after, and when.
+    pub(super) force_pushes: Vec<(String, String, String, DateTime<Utc>)>,
     /// Repos whose checks, statuses and merge queue the App may not read (D161).
     denied: HashSet<String>,
 }
@@ -191,14 +193,15 @@ impl Prs {
 }
 
 impl FakeGitHub {
-    /// Opens a pull request from `head` onto `base` in `repo` and returns its id. The head and
-    /// base tips get made-up oids.
+    /// Opens a pull request from `head` onto `base` in `repo` and returns its id. The head
+    /// branch starts at the base's tip with one commit adding `pr-{number}.txt`; the base
+    /// branch is made from the default branch if it doesn't exist.
     pub fn add_pr(&self, repo: &str, number: u64, title: &str, base: &str, head: &str) -> String {
         let mut s = self.lock();
         let id = s.next_id("PR");
         let now = s.tick();
-        let base_oid = format!("{:040x}", s.seq * 7919);
-        let head_oid = format!("{:040x}", s.seq * 104_729);
+        let file = format!("pr-{number}.txt");
+        let (base_oid, head_oid) = s.git.start_branch(repo, base, head, (&file, "1\n"));
         s.pr.pulls.insert(
             id.clone(),
             FakePr {
@@ -626,7 +629,7 @@ impl State {
             "assignees": page(p.assignees.iter().filter_map(|u| self.users.get(u).cloned()).collect()),
             "labels": page(p.labels.iter().filter_map(|l| repo.labels.get(l).cloned()).collect()),
             "milestone": p.milestone.as_ref().and_then(|m| repo.milestones.get(m)).cloned(),
-            "baseRefName": p.base, "baseRefOid": p.base_oid,
+            "baseRefName": p.base, "baseRefOid": self.git.tip(&p.repo, &p.base).unwrap_or(&p.base_oid),
             "headRefName": p.head, "headRefOid": p.head_oid,
             "headRepository": head_repo,
         });
@@ -788,6 +791,34 @@ impl State {
                 }
                 typed(Some(json!({"__typename": "PullRequest", "headRefOid": p.head_oid,
                     "commits": {"nodes": [{"commit": {"oid": p.head_oid, "statusCheckRollup": self.rollup(id)}}]}})))
+            }
+            "PullHistory" => {
+                if !self.pr.pulls.contains_key(id) {
+                    return Some((typed(None), errors));
+                }
+                let dated = |oid: &str| {
+                    self.git
+                        .commit_date(oid)
+                        .map(|at| json!({"oid": oid, "committedDate": at}))
+                };
+                let mut items: Vec<(DateTime<Utc>, Value)> = self
+                    .pr
+                    .force_pushes
+                    .iter()
+                    .filter(|(p, ..)| p == id)
+                    .map(|(_, before, after, at)| {
+                        (*at, json!({"__typename": "HeadRefForcePushedEvent", "createdAt": at,
+                            "beforeCommit": dated(before), "afterCommit": dated(after)}))
+                    })
+                    .collect();
+                items.extend(self.pr.reviews.values().filter(|r| r.pull == id).map(|r| {
+                    (r.submitted_at, json!({"__typename": "PullRequestReview", "state": r.state,
+                        "commit": dated(&r.commit)}))
+                }));
+                items.sort_by_key(|(at, _)| *at);
+                let all = items.into_iter().map(|(_, v)| v).collect();
+                typed(Some(json!({"__typename": "PullRequest",
+                    "timelineItems": self.page(all, vars["after"].as_str())})))
             }
             "ReviewAccess" => {
                 if !self.repos.contains_key(id) {

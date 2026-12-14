@@ -9,6 +9,9 @@ pub(crate) use docs::by_path as docs_by_path;
 mod map;
 mod pulls;
 mod reconcile;
+pub(crate) mod revisions;
+mod blobs;
+pub use blobs::Blob;
 mod edit;
 mod fields;
 mod jobs;
@@ -613,6 +616,12 @@ impl SyncEngine {
                 Signal::Checks { repo, numbers, sha } => {
                     for id in SyncEngine::pulls_checked(conn, &repo, &numbers, sha.as_deref()).await? {
                         checked.push(target(Kind::Pull, &id));
+                    }
+                }
+                Signal::Revision { pull, repo, head, cause } => {
+                    if pulls::in_scope(conn, &mut scope, &pull, &repo).await? {
+                        let cause = revisions::RevisionCause::from(cause);
+                        targets.push(revisions::target(&pull, &head, &cause, installation, &provenance));
                     }
                 }
                 Signal::MergeQueue { repo, branch } => {

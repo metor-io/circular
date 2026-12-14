@@ -97,7 +97,11 @@ codes! {
     LinkSelf = 1021, "link_self", 422, "an issue can't be linked to itself";
     ChartRowUnknown = 1022, "chart_row_unknown", 422, "a chart's members must be issues in the workspace's Project; the details list those that aren't";
     ChartNameEmpty = 1023, "chart_name_empty", 422, "give the chart a name";
-    SuggestionInvalid = 1025, "suggestion_invalid", 422, "each thread must hold one suggestion on the new side of the file, and no two may change the same lines";
+    SuggestionInvalid = 1025, "suggestion_invalid", 422, "two of the suggestions change the same lines; apply one, then ask for the other on the new revision";
+    SuggestionMissing = 1026, "suggestion_missing", 422, "the comment holds no suggestion block; pick a comment that suggests a change";
+    SuggestionAmbiguous = 1027, "suggestion_ambiguous", 422, "the comment holds more than one suggestion block, so which to apply is unclear; apply it on GitHub or split it";
+    SuggestionLeftSide = 1028, "suggestion_left_side", 422, "the thread is on the old side of the diff, which a commit can't change";
+    SuggestionOutOfRange = 1029, "suggestion_out_of_range", 422, "the thread's lines aren't in the head's file; the file changed since the suggestion was written";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
@@ -137,6 +141,7 @@ codes! {
     DocHasDraft = 3022, "doc_has_draft", 409, "the document has unsaved changes; save them before moving or deleting it";
     DocNotMarkdown = 3023, "doc_not_markdown", 422, "only Markdown files (.md or .markdown) open as documents";
     ThreadOutdated = 3025, "thread_outdated", 409, "the suggestion's lines changed since it was written; ask for a new suggestion on the current revision";
+    BlobTooLarge = 3026, "blob_too_large", 413, "the file is over 10 MiB, which Circular never reads; comment on the file as a whole or view it on GitHub";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";

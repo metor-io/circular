@@ -168,7 +168,26 @@ impl GitHub {
                 self.http.post(url.clone()).bearer_auth(token).json(&body)
             })
             .await?;
-        graphql_data::<Q>(resp).await
+        graphql_data::<Q::Data>(Q::NAME, resp).await
+    }
+
+    /// Runs a document built at run time, such as an aliased batch, as `installation`, with
+    /// [`Self::graphql`]'s error handling. `name` is its `operationName`.
+    pub async fn graphql_text<T: DeserializeOwned>(
+        &self,
+        installation: u64,
+        name: &'static str,
+        text: &str,
+        vars: &Value,
+    ) -> Result<T, GitHubError> {
+        let url = self.url("graphql");
+        let body = json!({ "query": text, "variables": vars, "operationName": name });
+        let resp = self
+            .authed(installation, name, Resource::GraphQl, |token| {
+                self.http.post(url.clone()).bearer_auth(token).json(&body)
+            })
+            .await?;
+        graphql_data::<T>(name, resp).await
     }
 
     /// Calls a REST endpoint as `installation`. `path` is relative to the API root, such as
@@ -214,7 +233,7 @@ impl GitHub {
                     .json(&body)
             })
             .await?;
-        graphql_data::<Q>(check(Q::NAME, resp).await?).await
+        graphql_data::<Q::Data>(Q::NAME, check(Q::NAME, resp).await?).await
     }
 
     /// Posts a GraphQL body as `writer` and returns the raw response, `data` and `errors` both.
@@ -497,18 +516,18 @@ impl GitHub {
 
 /// Reads a GraphQL response. Errors of type NOT_FOUND are dropped, so a `node(id:)` lookup of
 /// something deleted returns its data with the node null; any other error fails the call.
-async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> {
-    let parsed: GraphQlResponse<Q::Data> = decode(Q::NAME, resp).await?;
+async fn graphql_data<T: DeserializeOwned>(name: &'static str, resp: Response) -> Result<T, GitHubError> {
+    let parsed: GraphQlResponse<T> = decode(name, resp).await?;
     if let Some(e) = parsed.errors.iter().find(|e| e.issue_field_refused()) {
         tracing::warn!(
-            operation = Q::NAME,
+            operation = name,
             message = %e.message,
             "GitHub refused to read issue fields; the App needs the organization's issue fields permission"
         );
     }
     if let Some(e) = parsed.errors.iter().find(|e| e.review_field_refused()) {
         tracing::warn!(
-            operation = Q::NAME,
+            operation = name,
             message = %e.message,
             "GitHub refused to read checks or the merge queue; the App needs the Checks, Commit statuses and Merge queues permissions (D161)"
         );
@@ -525,17 +544,17 @@ async fn graphql_data<Q: Query>(resp: Response) -> Result<Q::Data, GitHubError> 
         .any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))
     {
         return Err(GitHubError::RateLimited {
-            what: Q::NAME.into(),
+            what: name.into(),
         });
     }
     if !errors.is_empty() {
         return Err(GitHubError::GraphQl {
-            operation: Q::NAME,
+            operation: name,
             messages: errors.into_iter().map(|e| e.message).collect(),
         });
     }
     parsed.data.ok_or_else(|| GitHubError::Unexpected {
-        what: Q::NAME.into(),
+        what: name.into(),
         message: "no data".into(),
     })
 }

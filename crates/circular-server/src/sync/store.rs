@@ -148,6 +148,9 @@ pub enum Kind {
     /// A review repo's pull requests, listed in full and refetched, keyed by the repo; the
     /// pass that bootstraps review (plan 16 §4.6).
     PullList,
+    /// One head of a pull request to record as a revision, keyed by `pull:head` (plan 16
+    /// §4.3). `previous` carries why: see [`RevisionCause`](super::revisions::RevisionCause).
+    PullRevision,
 }
 
 impl Kind {
@@ -169,6 +172,7 @@ impl Kind {
             Self::PullThreads => "pull_threads",
             Self::MergeQueue => "merge_queue",
             Self::PullList => "pull_list",
+            Self::PullRevision => "pull_revision",
         }
     }
 
@@ -190,6 +194,7 @@ impl Kind {
             "pull_threads" => Self::PullThreads,
             "merge_queue" => Self::MergeQueue,
             "pull_list" => Self::PullList,
+            "pull_revision" => Self::PullRevision,
             _ => return None,
         })
     }

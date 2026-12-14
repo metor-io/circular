@@ -759,6 +759,20 @@ fn suggestion_refusals() {
         Suggestion::apply(head, &[thread(3, 4, fence)]),
         Err(SuggestionError::OutOfRange { thread: 0, .. })
     ));
+
+    // Every refusal has its own code.
+    let codes: std::collections::BTreeSet<_> = [
+        SuggestionError::Missing { thread: 0 },
+        SuggestionError::Multiple { thread: 0 },
+        SuggestionError::LeftSide { thread: 0 },
+        SuggestionError::Outdated { thread: 0 },
+        SuggestionError::OutOfRange { thread: 0, start: 1, end: 2, lines: 1 },
+        SuggestionError::Overlap { first: 0, second: 1 },
+    ]
+    .iter()
+    .map(crate::codes::Coded::code)
+    .collect();
+    assert_eq!(codes.len(), 6);
 }
 
 #[test]
