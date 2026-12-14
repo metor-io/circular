@@ -1193,3 +1193,71 @@ since vN" as its own tree group; a resizable tree; the rebase-conflict header no
 LRU; splitting a huge file's diff or highlight across slices (or folding files by changed-block
 count); AI folding (phase D). No visual pass was possible in this environment (no browser or
 display), and the 50,000-row scroll wasn't measured on screen.
+
+## Implementation notes (phase C)
+
+1. **Pure core in `review::thread`:** comment mapping (`comment_at`, `Mapping`), the
+   suggestion fence, pill counts and the drafts list, viewed progress, the cards (`cards`, which
+   joins the replica's threads with the `Pending` overlay, the caller's drafts and local comment
+   edits), and the composer's send rule (`Send::of`). Unit tests cover each. `review::changes`
+   gained `RowRef::Composer` and per-line `commentable`, from GitHub's hunks through
+   `Commentable` and the range's mapping.
+2. **Mapping to the head:** comments go on the head only. A range that ends on an older
+   revision offers no `+`; Enter there toasts and the toolbar says "Comments go on the latest
+   revision · Show vN". In an interdiff the new side maps (it is the head) and the old side does
+   not. A line or range outside GitHub's hunks opens a file comment with a note saying why, and
+   a `line_not_commentable` refusal (CIR-1024) reopens the composer as a file comment, keeping
+   the text.
+3. **The composer** (`views::thread::Composer`) is the live Markdown editor, single-user. One is
+   open at a time in Changes: a new thread sits as a row after its line and threads (or under the
+   file header), a reply or an edit sits inside its card. Opening another leaves the first,
+   which sends it. ⌘Enter, Escape and a click elsewhere add to the review (D170); ⇧⌘Enter and
+   the button post at once; ⌘⇧S or "Suggest" inserts a `suggestion` fence of the head's lines.
+   Unsent text is kept in `sessionStorage`, keyed by the thread, reply or comment, until it sends.
+   A failure reopens the composer with the text and "Not sent: …"; if another composer is open
+   by then, a toast says so and the text stays kept.
+4. **"Comment now" on a new thread** has no route of its own (GitHub posts a lone thread by
+   submitting a review). With no pending review it sends the draft and then submits it as a
+   Comment review with no body; with drafts pending it is not offered, since submitting would
+   take them too. Replies post at once with `NewReply { pending: false }`.
+5. **Editing and deleting one's own review comments** use `edit_review_comment` and
+   `delete_review_comment`, which aren't `PullEdit`s, so `WorkspaceState::comment_edits` holds
+   them as an overlay of its own: the card shows the new text (or drops the comment) at once,
+   and the entry goes when the answer lands or rolls back on failure. No client change.
+6. **The submit card's summary** is kept on this side (and in `sessionStorage`) until Submit,
+   seeded once from the pending review's body: the API has no route to update a pending review's
+   body. The verdict is Comment only on one's own pull request. A failed submit reopens the card
+   with the verdict, summary and drafts. The "…" menu discards, naming the draft count.
+7. **Viewed marks:** `V` toggles the cursor's file and, when it marked one, moves to the next
+   unviewed file's header (wrapping). Marked files fold to their header; files already viewed
+   fold once when a range is shown and the viewer is known. Header and tree boxes are empty,
+   checked, or amber for "changed since viewed" (GitHub's `DISMISSED`). A folder's context menu
+   marks or unmarks every file under it in one write. The Changes toolbar shows the progress
+   ring with the count of changed-since files in amber. The queue's Viewed column (a new
+   `PullProp`) reads the replica's viewer, so it shows only for pull requests opened since
+   sign-in; opening a pull request now also reads the viewer.
+8. **Overview editing:** the title edits in place as the issue page's, and Escape saves too. The
+   body edits in place in the same editor that draws it, single-user, from the text shown as
+   its base; a click-away, Escape or ⌘Enter saves. An `edit_conflict` (D89) shows a card with
+   "Yours" beside "GitHub's" and "Use GitHub's" or "Keep mine" (which saves again against
+   GitHub's text). Title and body show through `Pending::pull`, so a save shows at once.
+9. **State and properties:** the header's "…" offers Ready for review or Convert to draft,
+   Close or Reopen, Copy branch name and Open on GitHub; the author of a draft also gets a
+   "Ready for review" button. Reviewers, Assignees, Labels and Milestone (now always listed)
+   have a `+` that opens an Inspector at the click; `R`, `A` and `L` open them centered.
+   Reviewers write `ReviewersEdit`, the rest `PullPatch`. Teams in the picker are the
+   workspace's member and admin teams plus any team already requested on a pull request: teams
+   aren't mirrored.
+10. **A missing user token** (`user_token_missing`, 401) no longer reaches `Session::expire`,
+    which signs out on any 401. `WorkspaceState::token_missing` is set instead, from the viewer
+    read or any write, and a banner on the queue and the pull request page signs in again.
+11. **Keys:** `Enter` (comment or reply), `V` and `X` in Changes; `⇧R` (submit card), `R`, `E`,
+    `A` and `L` on a pull request.
+12. **Tests:** `db_ui_pulls_review` drafts from `Enter`, checks the Pending card before and after
+    a reconnect, marks a file viewed and reads the queue's progress, submits from `⇧R` and reads
+    the review back as another member, then rolls back a refused write.
+
+Not yet: the original-lines snippet of outdated cards; a reply composer's Suggest (only new
+threads fence lines); applying suggestions (phase D); a thread's own "…" (copy link, open on
+GitHub) apart from its comments'; drafts on an interdiff's old side. No visual pass was possible
+in this environment.

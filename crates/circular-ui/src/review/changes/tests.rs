@@ -184,6 +184,7 @@ fn show(rows: &[DiffRow], refs: &[RowRef]) -> Vec<String> {
                 view::LineKind::Context => format!(" {}", l.new.unwrap()),
             },
             (DiffRow::Block { .. }, RowRef::Thread { thread, .. }) => format!("T {thread}"),
+            (DiffRow::Block { .. }, RowRef::Composer(_)) => "C".to_owned(),
             (DiffRow::Block { .. }, _) => "B".to_owned(),
         })
         .collect()
@@ -200,6 +201,7 @@ fn plain(path: &str, status: FileStatus) -> RangeFile {
         binary: false,
         generated: false,
         unchanged: false,
+        hunks: None,
     }
 }
 
@@ -230,6 +232,8 @@ fn rows_of(
         interdiff,
         right_is_head,
         aside_open,
+        composer: None,
+        commentable: None,
     };
     let (rows, refs) = file_rows(&input);
     assert_eq!(rows.len(), refs.len());
@@ -270,6 +274,8 @@ fn rows_for_each_kind_of_file() {
             interdiff: false,
             right_is_head: true,
             aside_open: false,
+            composer: None,
+            commentable: None,
         };
         let (rows, refs) = file_rows(&input);
         show(&rows, &refs)
@@ -367,6 +373,8 @@ fn keys_move_by_change_file_and_thread() {
             interdiff: false,
             right_is_head: true,
             aside_open: false,
+            composer: None,
+            commentable: None,
         };
         let (r, f) = file_rows(&input);
         rows.extend(r);
@@ -427,3 +435,56 @@ fn find_tabs_and_scopes() {
     assert_eq!(thousands(12), "12");
 }
 
+
+#[test]
+fn the_composer_sits_after_its_line_and_its_threads() {
+    let id = |s: &str| ThreadId::new(s).unwrap();
+    let old = numbered(6);
+    let new = old.replace("line 3\n", "line three\n");
+    let (o, n) = (Text::new(&old), Text::new(&new));
+    let diff = FileDiff::new(&o, &n, &DiffOptions::default());
+    let on = thread("m.rs", right(3), false);
+    let threads = [(id("T_on"), &on)];
+    let hunks = [Hunk { old_start: 1, old_lines: 6, new_start: 1, new_lines: 6 }];
+    let commentable = Commentable::new(Some(&hunks));
+    let head = crate::review::thread::Mapping { right_is_head: true, interdiff: false };
+    let rows_with = |composer: Option<Place>, commentable: Option<&Commentable>| {
+        let commentable = commentable.map(|c| (c, head));
+        let input = FileInput {
+            index: 0,
+            header: plain("m.rs", FileStatus::Modified).header(None, false),
+            body: Body::Diff(Shown {
+                rows: &diff.rows,
+                old: SideText { text: &o, spans: None },
+                new: SideText { text: &n, spans: None },
+                moves: false,
+                empty: None,
+            }),
+            threads: &threads,
+            interdiff: false,
+            right_is_head: true,
+            aside_open: false,
+            composer,
+            commentable,
+        };
+        file_rows(&input)
+    };
+    // On the added line 3 (0-based 2), after the thread already there.
+    let (rows, refs) = rows_with(Some(Place::Line { side: Side::Right, line: 2 }), Some(&commentable));
+    let shown = show(&rows, &refs);
+    let at = shown.iter().position(|r| r == "+3").unwrap();
+    assert_eq!(&shown[at..at + 3], ["+3", "T T_on", "C"]);
+    // On the removed line 3, after it.
+    let (rows, refs) = rows_with(Some(Place::Line { side: Side::Left, line: 2 }), None);
+    let shown = show(&rows, &refs);
+    let at = shown.iter().position(|r| r == "-3").unwrap();
+    assert_eq!(shown[at + 1], "C");
+    // A file comment's composer sits under the header.
+    let (rows, refs) = rows_with(Some(Place::File), None);
+    assert_eq!(show(&rows, &refs)[1], "C");
+    // Lines GitHub takes comments on show a `+`; without a mapping none do.
+    let (rows, _) = rows_with(None, Some(&commentable));
+    assert!(rows.iter().all(|r| !matches!(r, DiffRow::Line(l) if !l.commentable)));
+    let (rows, _) = rows_with(None, None);
+    assert!(rows.iter().all(|r| !matches!(r, DiffRow::Line(l) if l.commentable)));
+}

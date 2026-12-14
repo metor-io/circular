@@ -12,7 +12,8 @@ use gpui::{
     SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow};
-use metor_gpui::{DatePicker, Inspector, InspectorMode, Leading};
+use metor_gpui::{DatePicker, Inspector, InspectorMode};
+pub use metor_gpui::Leading;
 
 /// One choice in a menu.
 #[derive(Clone, Debug, PartialEq)]

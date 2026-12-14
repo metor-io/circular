@@ -1735,3 +1735,151 @@ async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
     })
     .await;
 }
+
+/// The draft cards Changes shows: each one's first comment, and whether it is pending.
+fn draft_cards(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<(String, bool)> {
+    w.read_with(cx, |root, cx| {
+        let Some(changes) = root.pull().and_then(|p| p.read(cx).changes()) else {
+            return Vec::new();
+        };
+        let rows = changes.read(cx).rows(cx);
+        let mut cards: Vec<(String, bool)> = rows
+            .cards()
+            .values()
+            .filter(|c| c.draft)
+            .filter_map(|c| c.comments.first().map(|m| (m.body.clone(), m.pending)))
+            .collect();
+        cards.sort();
+        cards
+    })
+    .unwrap()
+}
+
+/// Viewed progress as the Pull requests view's column reads it.
+fn viewed_progress(w: WindowHandle<Root>, pull: &circular_types::PullId, cx: &TestAppContext) -> Option<(usize, usize)> {
+    w.read_with(cx, |root, cx| {
+        let r = &root.workspace()?.read(cx).replica;
+        let total = r.pulls.get(pull)?.spec.changed_files as usize;
+        let p = circular_ui::review::thread::Progress::of(r.viewer_of(pull).map(|v| &v.spec), total)?;
+        Some((p.viewed, p.total))
+    })
+    .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_pulls_review(pool: PgPool) {
+    use circular_github::fake::FakeReviewer;
+    use circular_types::pull::{ReviewConfig, ReviewState};
+    use circular_ui::route::{IssuePath, PullView};
+
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let (repo, alice_id) = (ui.env.repo.clone(), ui.env.alice_id.clone());
+        let bob = ui.env.gh.add_user("bob");
+        let asked = ui.env.gh.add_pr(&repo, 20, "Review me", "main", "f");
+        ui.env.gh.with_pr(&asked, |p| p.author = Some(bob.clone()));
+        ui.env.gh.request_pr_review(&asked, FakeReviewer::User(alice_id.clone()), Some(&bob));
+        let u = UpdateWorkspace {
+            reviews: Some(ReviewConfig { enabled: true, ..ReviewConfig::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let (before, after) = ui.env.gh.push_pr(&asked, &[("src/lib.rs", Some("fn main() {\n    let x = 1;\n}\n"))]);
+        let payload = ui.env.gh.synchronize_payload(&asked, &before, &after);
+        let rt = ui.runtime.clone();
+        rt.block_on(async {
+            ui.env.deliver("pull_request", payload).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+
+        let ws: circular_types::Slug = "metor".parse().unwrap();
+        let path = IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 20 };
+        let changes = Route::Pull { ws: ws.clone(), pull: path.clone(), view: PullView::Changes(Default::default()) };
+        let w = ui.open();
+        ui.live(w);
+        ui.cx.update(|cx| navigate(changes.clone(), cx));
+        ui.wait("the diff's rows", |cx| changes_rows(w, cx).iter().any(|r| r == "+ 2     let x = 1;"));
+        let pull = w.read_with(&ui.cx, |root, cx| root.pull().unwrap().read(cx).pull().clone()).unwrap();
+        ui.wait("the caller's viewer", |cx| viewed_progress(w, &pull, cx).is_some());
+
+        // Enter on a line opens the composer; Escape leaves it, adding the comment to the
+        // pending review (D170). The draft shows as Pending at once.
+        ui.keys(w, "j");
+        ui.keys(w, "enter");
+        ui.wait("the composer", |cx| {
+            w.read_with(cx, |root, cx| {
+                root.pull().and_then(|p| p.read(cx).changes()).is_some_and(|c| c.read(cx).composer().is_some())
+            })
+            .unwrap()
+        });
+        ui.cx.simulate_input(w.into(), "Is this right?");
+        ui.keys(w, "escape");
+        ui.wait("the draft card", |cx| draft_cards(w, cx) == [("Is this right?".to_owned(), true)]);
+        ui.wait_gh("the draft on GitHub", |gh| gh.pending_review(asked.as_str(), &alice_id).is_some());
+
+        // It survives a reconnect: a new window reads it back from GitHub's pending review.
+        w.update(&mut ui.cx, |_, window, _| window.remove_window()).unwrap();
+        let w = ui.open();
+        ui.live(w);
+        ui.cx.update(|cx| navigate(changes.clone(), cx));
+        ui.wait("the draft after a reconnect", |cx| draft_cards(w, cx) == [("Is this right?".to_owned(), true)]);
+        let pill = w
+            .read_with(&ui.cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                circular_ui::review::thread::draft_count(ws.viewer(&pull).as_ref())
+            })
+            .unwrap();
+        assert_eq!(pill, 1);
+
+        // V marks the file viewed, which the queue's progress follows.
+        ui.keys(w, "j");
+        ui.keys(w, "v");
+        ui.wait_gh("the viewed mark on GitHub", |gh| {
+            gh.viewed_marks(asked.as_str(), &alice_id).get("src/lib.rs").map(String::as_str) == Some("VIEWED")
+        });
+        ui.wait("the queue's progress", |cx| viewed_progress(w, &pull, cx) == Some((1, 2)));
+
+        // ⇧R opens the submit card; ⌘Enter submits the drafts and the summary, which another
+        // member then reads.
+        ui.keys(w, "shift-r");
+        ui.wait("the submit card", |cx| {
+            w.read_with(cx, |root, cx| root.pull().is_some_and(|p| p.read(cx).review_bar().read(cx).is_open())).unwrap()
+        });
+        ui.cx.simulate_input(w.into(), "Two questions.");
+        ui.keys(w, if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
+        ui.toast("Review submitted");
+        assert!(ui.env.gh.pending_review(asked.as_str(), &alice_id).is_none());
+        let detail = ui.block(ui.env.root.pull_detail(&ui.env.ws, &pull)).unwrap();
+        let review = detail.reviews.iter().find(|r| r.spec.author.as_ref().is_some_and(|a| a.to_string() == alice_id)).expect("Alice's review");
+        assert_eq!(review.spec.state, ReviewState::Commented);
+        assert_eq!(review.spec.body, "Two questions.");
+        assert!(detail.comments.iter().any(|c| c.spec.body == "Is this right?"));
+        ui.wait("no drafts left", |cx| draft_cards(w, cx).is_empty());
+
+        // A write GitHub refuses rolls back, and says so.
+        ui.env.gh.deny_writes(&alice_id);
+        ui.cx.update(|cx| navigate(changes.clone(), cx));
+        ui.keys(w, "v");
+        ui.toast("Couldn't");
+        ui.wait("the rollback", |cx| viewed_progress(w, &pull, cx) == Some((1, 2)));
+    })
+    .await;
+}
+
+impl Ui {
+    /// Lets the app run until the fake GitHub holds what `done` looks for.
+    fn wait_gh(&mut self, what: &str, done: impl Fn(&circular_github::fake::FakeGitHub) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.cx.run_until_parked();
+            if done(&self.env.gh) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+}

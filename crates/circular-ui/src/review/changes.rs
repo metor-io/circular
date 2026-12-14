@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use circular_types::ThreadId;
-use circular_types::diff::{DiffRows, FileStatus, Fold, LineKind, LineRow, Moved, Row, Side, Text};
+use circular_types::diff::{Commentable, DiffRows, FileStatus, Fold, Hunk, LineKind, LineRow, Moved, Row, Side, Text};
 use circular_types::pull::{PullHead, PullRevision, ReviewThread, RevisionFile, RevisionKind, ThreadSubject};
 use circular_types::UserId;
 use gpui::SharedString;
@@ -200,6 +200,9 @@ pub struct RangeFile {
     /// Listed by both revisions of an interdiff with the same blobs: shown dimmed in the tree
     /// and left out of the diff.
     pub unchanged: bool,
+    /// GitHub's hunks of the newer revision against its merge base, the lines it takes
+    /// comments on; `None` when GitHub sent no patch.
+    pub hunks: Option<Vec<Hunk>>,
 }
 
 impl RangeFile {
@@ -263,6 +266,7 @@ pub fn range_files(revisions: &[&PullRevision], range: RevRange) -> Vec<RangeFil
                 binary: f.binary,
                 generated: f.generated,
                 unchanged: false,
+                hunks: f.hunks.clone(),
             })
             .collect(),
         Rev::V(n) => {
@@ -335,6 +339,7 @@ fn interdiff_files(old: &PullRevision, new: &PullRevision) -> Vec<RangeFile> {
                 binary: o.is_some_and(|f| f.binary) || n.is_some_and(|f| f.binary),
                 generated: either.generated,
                 unchanged,
+                hunks: n.and_then(|f| f.hunks.clone()),
             }
         })
         .collect()
@@ -402,13 +407,15 @@ pub enum RowRef {
     Line { file: usize, index: usize },
     /// A thread's card.
     Thread { file: usize, thread: ThreadId },
+    /// The composer of a new thread on file `n`.
+    Composer(usize),
 }
 
 impl RowRef {
     /// The file the row belongs to.
     pub fn file(&self) -> usize {
         match self {
-            Self::File(f) | Self::Notice(f, _) => *f,
+            Self::File(f) | Self::Notice(f, _) | Self::Composer(f) => *f,
             Self::Gap { file, .. } | Self::Line { file, .. } | Self::Thread { file, .. } => *file,
         }
     }
@@ -456,6 +463,9 @@ pub enum Body<'a> {
     Diff(Shown<'a>),
 }
 
+/// Which lines take a comment, and how the range shown maps to the head.
+pub type CommentableAt<'a> = (&'a Commentable, crate::review::thread::Mapping);
+
 /// What a file's rows are built from.
 pub struct FileInput<'a> {
     pub index: usize,
@@ -467,6 +477,11 @@ pub struct FileInput<'a> {
     pub right_is_head: bool,
     /// Whether the fold of threads not on shown lines is open.
     pub aside_open: bool,
+    /// Where a new thread's composer sits while one is open on this file: under the header,
+    /// or after a shown line.
+    pub composer: Option<Place>,
+    /// The lines GitHub takes comments on, when the range maps to the head: they show a `+`.
+    pub commentable: Option<CommentableAt<'a>>,
 }
 
 /// A file's rows and what each stands for. A folded file is its header alone.
@@ -500,6 +515,16 @@ pub fn file_rows(input: &FileInput) -> (Vec<DiffRow>, Vec<RowRef>) {
         rows.push(DiffRow::Block { side: None });
         refs.push(RowRef::Thread { file: f, thread: id.clone() });
     }
+    // A composer on a line that isn't shown sits under the header too, so its text never
+    // leaves the view.
+    let composer_line = match input.composer {
+        Some(Place::Line { side, line }) if shown.contains(&(side, line)) => Some((side, line)),
+        _ => None,
+    };
+    if input.composer.is_some() && composer_line.is_none() {
+        rows.push(DiffRow::Block { side: None });
+        refs.push(RowRef::Composer(f));
+    }
     if !aside.is_empty() {
         let outdated = aside.iter().filter(|(_, t)| t.outdated).count();
         let text = match (outdated, aside.len()) {
@@ -529,7 +554,7 @@ pub fn file_rows(input: &FileInput) -> (Vec<DiffRow>, Vec<RowRef>) {
         }
         Body::Diff(s) => match s.empty {
             Some(why) => notice(&mut rows, &mut refs, why.to_owned(), None),
-            None => push_lines(f, s, &on_line, &mut rows, &mut refs),
+            None => push_lines(f, s, &on_line, (composer_line, input.commentable), &mut rows, &mut refs),
         },
     }
     (rows, refs)
@@ -586,6 +611,7 @@ fn push_lines(
     f: usize,
     s: &Shown,
     on_line: &BTreeMap<(Side, usize), Vec<&ThreadId>>,
+    (composer, commentable): (Option<(Side, usize)>, Option<CommentableAt<'_>>),
     rows: &mut Vec<DiffRow>,
     refs: &mut Vec<RowRef>,
 ) {
@@ -612,13 +638,25 @@ fn push_lines(
                     _ => true,
                 };
                 previous = moved;
-                rows.push(DiffRow::Line(line_row(l, s, moved, first)));
+                let mut line = line_row(l, s, moved, first);
+                line.commentable = commentable.is_some_and(|(c, m)| crate::review::thread::line_commentable(&line, c, m));
+                rows.push(DiffRow::Line(line));
                 refs.push(RowRef::Line { file: f, index });
                 for key in [l.new.map(|n| (Side::Right, n)), l.old.map(|o| (Side::Left, o))].into_iter().flatten() {
                     for id in on_line.get(&key).into_iter().flatten() {
                         rows.push(DiffRow::Block { side: Some(view_side(key.0)) });
                         refs.push(RowRef::Thread { file: f, thread: (*id).clone() });
                     }
+                }
+                // A new thread's composer sits after the threads already on its line.
+                let on = |side: Side, n: Option<usize>| n.is_some_and(|n| composer == Some((side, n)));
+                let here = match l.kind {
+                    LineKind::Removed => on(Side::Left, l.old),
+                    _ => on(Side::Right, l.new),
+                };
+                if here {
+                    rows.push(DiffRow::Block { side: None });
+                    refs.push(RowRef::Composer(f));
                 }
             }
         }

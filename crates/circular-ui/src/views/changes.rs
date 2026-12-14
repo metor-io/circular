@@ -4,25 +4,28 @@
 //! Rows draw as soon as they can. Headers come from the revision at once; a file's blobs are
 //! read by the batch route, files near the view first; its diff is computed when both sides
 //! are in, and its highlighting after that, each in slices of the foreground executor short
-//! enough that wasm's one thread keeps drawing (§5.8). Comments are read-only here: threads
-//! sit in place as cards (§5.7), and writing them comes in phase C.
+//! enough that wasm's one thread keeps drawing (§5.8). Threads sit in place as cards (§5.7);
+//! a new comment is a draft in the pending review unless it is posted at once (D170), and viewed
+//! marks fold files as the review goes (§5.11).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::Utc;
 use circular_types::api::BlobText;
 use circular_types::diff::{
     self as cdiff, COLLAPSE_LINES, DiffOptions, DiffRows, FileDiff, Fold, Interdiff, InterdiffMode, LineDiff, Moved, Row,
     Side, Text, Whitespace,
 };
-use circular_types::pull::{PullRevision, ReviewThread, ThreadSubject};
+use circular_client::PullEdit;
+use circular_types::diff::Commentable;
+use circular_types::pull::{PullRevision, PullViewer, ReviewThread, ThreadSubject, ViewedState};
+use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewEvent, SubmitReview};
 use circular_types::{PullId, RepoId, Slug, ThreadId, UserId};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, EntityId, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyDownEvent, Pixels, Point, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    KeyDownEvent, Pixels, Point, Render, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px,
 };
 use metor_gpui::diff::{DiffMode, DiffRow, FindMatch};
 use metor_gpui::markdown::syntax::Spans;
@@ -37,11 +40,13 @@ use crate::app::{History, navigate_with};
 use crate::keys::{self, Action};
 use crate::platform;
 use crate::review::{self, changes as core};
-use crate::review::changes::{Body, BlobRef, FileInput, NoticeAction, RangeFile, RevRange, RowRef, Shown, SideText, Sides};
+use crate::review::changes::{Body, BlobRef, FileInput, NoticeAction, Place, RangeFile, RevRange, RowRef, Shown, SideText, Sides};
+use crate::review::thread::{self as rt, Card, CommentAt, ComposerFor, Mapping};
 use crate::route::{ChangesAt, LineAt, PullView, Rev};
 use crate::settings::Settings;
 use crate::views::common::{PROSE, SMALL, TEXT, hold_key, icon_action, selector};
 use crate::views::menu::{self, Choice, Kind, Pick};
+use crate::views::thread::{Composer, ComposerEvent};
 use crate::workspace::WorkspaceState;
 
 /// The file tree's width.
@@ -122,26 +127,7 @@ enum Readiness {
     Ready,
 }
 
-/// A thread's card, as the diff draws it.
-#[derive(Clone)]
-struct Card {
-    /// Where it was written, for one that isn't on its line.
-    place: String,
-    outdated: bool,
-    resolved: Option<String>,
-    comments: Vec<CardComment>,
-}
-
-#[derive(Clone)]
-struct CardComment {
-    id: String,
-    login: String,
-    avatar: String,
-    body: String,
-    at: chrono::DateTime<Utc>,
-}
-
-/// The diff's rows, which [`DiffView`] draws.
+/// The diff's rows, which [`DiffView`] draws, with what its cards and headers show.
 pub struct Rows {
     rows: Vec<DiffRow>,
     refs: Vec<RowRef>,
@@ -150,10 +136,18 @@ pub struct Rows {
     cards: HashMap<ThreadId, Card>,
     /// Resolved threads unfolded.
     open: HashSet<ThreadId>,
-    /// Unresolved threads per file.
+    /// Unresolved threads per file, drafts included.
     counts: Vec<u32>,
+    /// Each file's viewed mark; `None` before the viewer is known.
+    viewed: Vec<Option<ViewedState>>,
     readers: HashMap<String, Editor>,
     links: LinkHandler,
+    /// Logins and avatars of the cards' authors.
+    people: HashMap<UserId, (String, String)>,
+    me: UserId,
+    /// The composer, wherever it is: a new thread's row, a card's reply or an edit.
+    composer: Option<Entity<Composer>>,
+    host: WeakEntity<Changes>,
 }
 
 impl Rows {
@@ -163,6 +157,182 @@ impl Rows {
 
     pub fn refs(&self) -> &[RowRef] {
         &self.refs
+    }
+
+    /// The cards shown, by thread.
+    pub fn cards(&self) -> &HashMap<ThreadId, Card> {
+        &self.cards
+    }
+
+    fn person(&self, user: Option<&UserId>) -> (String, String) {
+        user.and_then(|u| self.people.get(u)).cloned().unwrap_or_else(|| ("ghost".to_owned(), String::new()))
+    }
+
+    /// A comment's text, laid out as Markdown from the readers' cache.
+    fn reader(&mut self, key: &str, text: &str, placeholder: &str, cx: &App) -> &Editor {
+        let links = self.links.clone();
+        let reader = self.readers.entry(key.to_owned()).or_insert_with(|| {
+            let mut e = Editor::new(placeholder, cx).with_scale(PROSE);
+            e.on_link(links);
+            e
+        });
+        if reader.field.text != text {
+            reader.field.set_text(text);
+        }
+        reader
+    }
+
+    /// A thread's card (plan 17 §6.1): each comment with its author, pills and menu, its text
+    /// editable in place when it is the caller's; then "Reply…" and Resolve.
+    fn render_card(&mut self, ix: usize, id: &ThreadId, cx: &mut Context<DiffView<Self>>) -> AnyElement {
+        let Some(card) = self.cards.get(id).cloned() else {
+            return div().into_any_element();
+        };
+        let theme = theme(cx);
+        let resolved = card.thread.resolved;
+        let open = !resolved || self.open.contains(id);
+        let editing = self.composer.as_ref().map(|c| (c.clone(), c.read(cx).what.clone()));
+        let toggle = {
+            let id = id.clone();
+            cx.listener(move |view: &mut DiffView<Rows>, _, _, cx| {
+                let rows = view.delegate_mut();
+                if !rows.open.remove(&id) {
+                    rows.open.insert(id.clone());
+                }
+                view.remeasure(ix, cx);
+            })
+        };
+        let mut col = crate::views::thread::card_frame(cx).id(("thread-card", ix));
+        let mut head = div().flex().flex_row().items_center().gap(px(6.0)).text_size(px(SMALL)).text_color(theme.text_tertiary);
+        let mut has_head = false;
+        if card.thread.outdated {
+            let s = &card.thread;
+            let lines = match &s.original {
+                ThreadSubject::File => "the file".to_owned(),
+                ThreadSubject::Line { line, start: Some(start), .. } if start.line != *line => format!("lines {}–{line}", start.line),
+                ThreadSubject::Line { line, .. } => format!("line {line}"),
+            };
+            let commit = s.original_commit.as_deref().map(|c| format!(" of {}", core::short(c))).unwrap_or_default();
+            head = head
+                .child(Icon::Comment.svg(11.0, theme.text_tertiary))
+                .child(format!("{} · {lines}{commit}", s.path))
+                .child(pill("Outdated", theme.text_secondary, &theme));
+            has_head = true;
+        }
+        if resolved {
+            let by = self.person(card.thread.resolved_by.as_ref()).0;
+            let n = card.comments.len();
+            let words = format!("Resolved by {by} · {n} comment{}", if n == 1 { "" } else { "s" });
+            head = head.child(div().flex_1().child(words)).child(
+                div()
+                    .id(("thread-fold", ix))
+                    .cursor_pointer()
+                    .child(if open { Icon::ChevronUp } else { Icon::ChevronDown }.svg(11.0, theme.text_secondary))
+                    .on_click(toggle),
+            );
+            has_head = true;
+        }
+        if has_head {
+            col = col.child(head);
+        }
+        if !open {
+            return col.into_any_element();
+        }
+        let host = self.host.clone();
+        for (k, c) in card.comments.iter().enumerate() {
+            let (login, avatar) = self.person(c.author.as_ref());
+            let mine = c.author.as_ref() == Some(&self.me);
+            let when = c.at.map(|at| crate::views::issue::ago(at, platform::now()));
+            let menu = {
+                let (host, card, comment) = (host.clone(), id.clone(), c.id.clone());
+                icon_action(("comment-menu", ix * 1000 + k), Icon::VerticalChevrons, "More", cx).on_click(move |e, window, cx| {
+                    cx.stop_propagation();
+                    let at = e.position();
+                    let _ = host.update(cx, |h, cx| h.open_comment_menu(card.clone(), comment.clone(), at, window, cx));
+                })
+            };
+            let byline = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(Avatar::new(login.clone()).url(avatar).size(16.0))
+                .child(div().text_color(theme.text_primary).child(login))
+                .when(c.pending, |r| r.child(pill("Pending", theme.state_color(StateTone::Queued), &theme)))
+                .when(c.sending, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Sending…")))
+                .children(when.map(|w| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(w)))
+                .when(c.edited, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("edited")))
+                .child(div().flex_1())
+                .when(!c.sending, |r| r.child(menu));
+            let body: AnyElement = match &editing {
+                Some((composer, ComposerFor::Edit { comment, .. })) if *comment == c.id => composer.clone().into_any_element(),
+                _ => {
+                    let editable = mine && !c.sending;
+                    let (host, card, comment) = (host.clone(), id.clone(), c.id.clone());
+                    let reader = self.reader(&c.id, &c.body, "", cx);
+                    div()
+                        .when(editable, |d| d.cursor_text())
+                        .child(reader.idle_element(move |_, _, window, cx| {
+                            if editable {
+                                let _ = host.update(cx, |h, cx| h.start_edit(card.clone(), comment.clone(), window, cx));
+                            }
+                        }))
+                        .into_any_element()
+                }
+            };
+            col = col.child(div().flex().flex_col().gap(px(4.0)).when(c.sending, |d| d.opacity(0.7)).child(byline).child(body));
+        }
+        if card.draft {
+            return col.into_any_element();
+        }
+        let footer: AnyElement = match &editing {
+            Some((composer, ComposerFor::Reply { thread })) if thread == id => composer.clone().into_any_element(),
+            _ => {
+                let placeholder = self.reader("reply-placeholder", "", "Reply…", cx).static_element();
+                let (reply_host, resolve_host, reply_id, resolve_id) = (host.clone(), host.clone(), id.clone(), id.clone());
+                let hover = theme.selection_bg;
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(("reply", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_text()
+                            .child(placeholder)
+                            .on_click(move |_, window, cx| {
+                                let _ = reply_host.update(cx, |h, cx| h.start_reply(reply_id.clone(), window, cx));
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("resolve", ix))
+                            .flex_none()
+                            .h(px(CONTROL_HEIGHT - 4.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metor_gpui::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(theme.border_primary)
+                            .bg(theme.bg_elevated)
+                            .text_size(px(SMALL))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .tooltip(|_, cx| TooltipText::build("Resolve or unresolve (X)".into(), cx))
+                            .child(if resolved { "Unresolve" } else { "Resolve" })
+                            .on_click(move |_, _, cx| {
+                                let _ = resolve_host.update(cx, |h, cx| h.resolve(resolve_id.clone(), cx));
+                            }),
+                    )
+                    .into_any_element()
+            }
+        };
+        col.child(footer).into_any_element()
     }
 }
 
@@ -176,118 +346,79 @@ impl DiffDelegate for Rows {
     }
 
     fn render_block(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<DiffView<Self>>) -> AnyElement {
-        let Some(RowRef::Thread { thread, .. }) = self.refs.get(ix).cloned() else {
-            return div().into_any_element();
-        };
-        let Some(card) = self.cards.get(&thread).cloned() else {
-            return div().into_any_element();
-        };
-        let theme = theme(cx);
-        let open = card.resolved.is_none() || self.open.contains(&thread);
-        let toggle = {
-            let thread = thread.clone();
-            cx.listener(move |view: &mut DiffView<Rows>, _, _, cx| {
-                let rows = view.delegate_mut();
-                if !rows.open.remove(&thread) {
-                    rows.open.insert(thread.clone());
-                }
-                view.remeasure(ix, cx);
-            })
-        };
-        let mut col = div()
-            .id(("thread-card", ix))
-            .mx(px(8.0))
-            .my(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_primary)
-            .bg(theme.bg_secondary)
-            .text_size(px(TEXT))
-            .text_color(theme.text_primary);
-        let mut head = div().flex().flex_row().items_center().gap(px(6.0)).text_size(px(SMALL)).text_color(theme.text_tertiary);
-        if !card.place.is_empty() {
-            head = head.child(Icon::Comment.svg(11.0, theme.text_tertiary)).child(card.place.clone());
+        match self.refs.get(ix).cloned() {
+            Some(RowRef::Composer(_)) => match &self.composer {
+                Some(c) => crate::views::thread::card_frame(cx).child(c.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Some(RowRef::Thread { thread, .. }) => self.render_card(ix, &thread, cx),
+            _ => div().into_any_element(),
         }
-        if card.outdated {
-            head = head.child(pill("Outdated", theme.text_secondary, &theme));
-        }
-        if let Some(by) = &card.resolved {
-            let n = card.comments.len();
-            let words = format!("Resolved by {by} · {n} comment{}", if n == 1 { "" } else { "s" });
-            head = head
-                .child(div().flex_1().child(words))
-                .child(
-                    div()
-                        .id(("thread-fold", ix))
-                        .cursor_pointer()
-                        .child(if open { Icon::ChevronUp } else { Icon::ChevronDown }.svg(11.0, theme.text_secondary))
-                        .on_click(toggle),
-                );
-        }
-        let has_head = !card.place.is_empty() || card.outdated || card.resolved.is_some();
-        if has_head {
-            col = col.child(head);
-        }
-        if open {
-            for c in &card.comments {
-                let reader = self.readers.entry(c.id.clone()).or_insert_with(|| {
-                    let mut e = Editor::new("", cx).with_scale(PROSE);
-                    e.on_link(self.links.clone());
-                    e
-                });
-                if reader.field.text != c.body {
-                    reader.field.set_text(c.body.clone());
-                }
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(Avatar::new(c.login.clone()).url(c.avatar.clone()).size(16.0))
-                                .child(div().text_color(theme.text_primary).child(c.login.clone()))
-                                .child(
-                                    div()
-                                        .text_size(px(SMALL))
-                                        .text_color(theme.text_tertiary)
-                                        .child(crate::views::issue::ago(c.at, platform::now())),
-                                ),
-                        )
-                        .child(div().child(reader.idle_element(|_, _, _, _| {}))),
-                );
-            }
-        }
-        col.into_any_element()
     }
 
     fn render_header_end(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<DiffView<Self>>) -> Option<AnyElement> {
         let RowRef::File(f) = self.refs.get(ix)? else {
             return None;
         };
-        let n = *self.counts.get(*f)?;
+        let f = *f;
+        let n = self.counts.get(f).copied().unwrap_or(0);
         let theme = theme(cx);
-        (n > 0).then(|| {
+        let state = self.viewed.get(f).copied().flatten();
+        let host = self.host.clone();
+        let viewed = viewed_box(("viewed", ix), state, "Viewed", &theme).on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = host.update(cx, |h, cx| h.toggle_viewed(f, cx));
+        });
+        Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(3.0))
+                .gap(px(10.0))
                 .text_size(px(SMALL))
                 .text_color(theme.text_secondary)
-                .child(Icon::Comment.svg(11.0, theme.text_secondary))
-                .child(n.to_string())
-                .into_any_element()
-        })
+                .when(n > 0, |d| {
+                    d.child(div().flex().flex_row().items_center().gap(px(3.0)).child(Icon::Comment.svg(11.0, theme.text_secondary)).child(n.to_string()))
+                })
+                .child(viewed)
+                .into_any_element(),
+        )
     }
+}
+
+/// A file's viewed mark (plan 17 §5.11): an empty box, a checked one, or an amber one for a
+/// file that changed since it was viewed, with `label` after it. The caller adds the click.
+fn viewed_box(id: impl Into<gpui::ElementId>, state: Option<ViewedState>, label: &'static str, theme: &metor_gpui::Theme) -> gpui::Stateful<gpui::Div> {
+    let amber = theme.state_color(StateTone::Queued);
+    let (fill, border, tip) = match state {
+        Some(ViewedState::Viewed) => (Some(theme.control_active), theme.control_active, "Viewed (V)"),
+        Some(ViewedState::Dismissed) => (None, amber, "Changed since you viewed it (V)"),
+        _ => (None, theme.text_tertiary, "Mark viewed (V)"),
+    };
+    let check = div()
+        .flex_none()
+        .size(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(border)
+        .when_some(fill, |d, f| d.bg(f).child(Icon::Check.svg(9.0, theme.bg_primary)));
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .tooltip(move |_, cx| TooltipText::build(tip.into(), cx))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(check)
+        .when(!label.is_empty(), |d| {
+            d.child(div().text_color(if state == Some(ViewedState::Dismissed) { amber } else { theme.text_secondary }).child(label))
+        })
 }
 
 /// A small tag in the card's header.
@@ -297,6 +428,7 @@ fn pill(text: &'static str, color: Hsla, theme: &metor_gpui::Theme) -> gpui::Div
         .rounded(px(metor_gpui::row::PILL_RADIUS))
         .border_1()
         .border_color(theme.border_primary)
+        .text_size(px(SMALL))
         .text_color(color)
         .child(text)
 }
@@ -308,14 +440,34 @@ struct TreeFile {
     stats: Option<(u32, u32)>,
     threads: u32,
     dimmed: bool,
+    viewed: Option<ViewedState>,
 }
 
 /// The file tree's rows beside their names.
 pub struct Tree {
     files: Vec<TreeFile>,
+    host: WeakEntity<Changes>,
 }
 
 impl PathTreeDelegate for Tree {
+    fn leading(&mut self, item: &TreeItem, _window: &mut Window, cx: &mut Context<PathTree<Self>>) -> Option<AnyElement> {
+        let TreeItem::File(ix) = item else {
+            return None;
+        };
+        let f = *ix;
+        let state = self.files.get(f)?.viewed;
+        let theme = theme(cx);
+        let host = self.host.clone();
+        Some(
+            viewed_box(("tree-viewed", f), state, "", &theme)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = host.update(cx, |h, cx| h.toggle_viewed(f, cx));
+                })
+                .into_any_element(),
+        )
+    }
+
     fn trailing(&mut self, item: &TreeItem, _window: &mut Window, cx: &mut Context<PathTree<Self>>) -> Option<AnyElement> {
         let TreeItem::File(ix) = item else {
             return None;
@@ -383,8 +535,19 @@ pub struct Changes {
     spans: HashMap<String, Option<Rc<[Spans]>>>,
     /// Diffs by blobs and whitespace mode, so a range change reuses what it can.
     diffs: HashMap<String, Rc<Computed>>,
-    /// The threads' ids and versions, to notice a change.
-    threads_seen: Vec<(ThreadId, i64)>,
+    /// The cards as last built, to notice a change.
+    cards: Vec<(ThreadId, Card)>,
+    /// The viewed marks as last shown, to notice a change.
+    viewed_seen: Option<std::collections::BTreeMap<String, ViewedState>>,
+    /// Whether files viewed when the range showed have been folded, once the viewer is known.
+    folded_viewed: bool,
+    /// The composer, while one is open, and where a new thread's sits.
+    composer: Option<Entity<Composer>>,
+    composer_at: Option<(usize, Place)>,
+    focus_composer: bool,
+    _composer: Option<Subscription>,
+    /// A folder's menu to open, asked for where no window was at hand.
+    pending_folder: Option<(SharedString, Point<Pixels>)>,
     diff: Entity<DiffView<Rows>>,
     tree: Entity<PathTree<Tree>>,
     find: Entity<FindBar>,
@@ -407,6 +570,8 @@ pub struct Changes {
     loading: bool,
     working: bool,
     refocus: bool,
+    /// Gives the keys back to the diff once the composer has closed.
+    refocus_diff: bool,
     _load: Task<()>,
     _work: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -435,8 +600,13 @@ impl Changes {
             cards: HashMap::new(),
             open: HashSet::new(),
             counts: Vec::new(),
+            viewed: Vec::new(),
             readers: HashMap::new(),
             links,
+            people: HashMap::new(),
+            me: me.clone(),
+            composer: None,
+            host: cx.weak_entity(),
         };
         let settings = Settings::get(cx).clone();
         let diff = cx.new(|cx| {
@@ -447,7 +617,8 @@ impl Changes {
             d.set_wrap(settings.diff_wrap, cx);
             d
         });
-        let tree = cx.new(|cx| PathTree::new(Vec::new(), Tree { files: Vec::new() }, cx));
+        let host = cx.weak_entity();
+        let tree = cx.new(|cx| PathTree::new(Vec::new(), Tree { files: Vec::new(), host }, cx));
         let find = cx.new(FindBar::new);
         let subscriptions = vec![
             cx.observe(&workspace, |this, _, cx| this.refresh(cx)),
@@ -475,7 +646,14 @@ impl Changes {
             resolved: HashMap::new(),
             spans: HashMap::new(),
             diffs: HashMap::new(),
-            threads_seen: Vec::new(),
+            cards: Vec::new(),
+            viewed_seen: None,
+            folded_viewed: false,
+            composer: None,
+            composer_at: None,
+            focus_composer: false,
+            _composer: None,
+            pending_folder: None,
             diff,
             tree,
             find,
@@ -493,6 +671,7 @@ impl Changes {
             loading: false,
             working: false,
             refocus: false,
+            refocus_diff: false,
             _load: Task::ready(()),
             _work: Task::ready(()),
             _subscriptions: subscriptions,
@@ -584,35 +763,12 @@ impl Changes {
                 return;
             }
         }
-        let threads = self.thread_signature(cx);
-        if threads != self.threads_seen {
-            self.threads_seen = threads;
-            self.rebuild_cards(cx);
+        if self.rebuild_cards(cx) {
             let n = self.slots.len();
             self.apply(0..n, cx);
         }
+        self.follow_viewer(cx);
         cx.notify();
-    }
-
-    fn thread_signature(&self, cx: &App) -> Vec<(ThreadId, i64)> {
-        let w = self.workspace.read(cx);
-        let mut v: Vec<(ThreadId, i64)> = w
-            .replica
-            .threads
-            .values()
-            .filter(|t| t.spec.pull == self.pull)
-            .map(|t| (t.id.clone(), t.version))
-            .collect();
-        // A comment's arrival changes the card as much as the thread's does.
-        v.extend(
-            w.replica
-                .review_comments
-                .values()
-                .filter(|c| c.spec.pull == self.pull)
-                .map(|c| (c.spec.thread.clone(), c.version)),
-        );
-        v.sort();
-        v
     }
 
     /// Shows `range`: the files it compares, each with what is already known of it.
@@ -633,7 +789,10 @@ impl Changes {
             })
             .collect();
         self.top = 0;
-        self.threads_seen = self.thread_signature(cx);
+        self.close_composer(cx);
+        self.folded_viewed = false;
+        self.viewed_seen = None;
+        self.fold_viewed(cx);
         self.rebuild_cards(cx);
         let paths: Vec<SharedString> = self.slots.iter().map(|s| SharedString::from(s.file.path.clone())).collect();
         let tree_files = self.tree_files(cx);
@@ -1007,11 +1166,11 @@ impl Changes {
 
     /// Builds the rows of `files`, and each file's row count.
     fn build(&self, files: Range<usize>, cx: &App) -> (Vec<DiffRow>, Vec<RowRef>, Vec<usize>) {
-        let w = self.workspace.read(cx);
         let mut threads: HashMap<&str, Vec<(ThreadId, &ReviewThread)>> = HashMap::new();
-        for t in w.replica.threads_on(&self.pull) {
-            threads.entry(t.spec.path.as_str()).or_default().push((t.id.clone(), &t.spec));
+        for (id, card) in &self.cards {
+            threads.entry(card.path.as_str()).or_default().push((id.clone(), &card.thread));
         }
+        let mapping = self.mapping();
         let range = self.range.unwrap_or(RevRange { from: Rev::Base, to: 0 });
         let latest = self.revisions.last().map_or(0, |r| r.ordinal);
         let moves = Settings::get(cx).diff_moves;
@@ -1045,6 +1204,7 @@ impl Changes {
                 _ => Body::Loading,
             };
             let none = Vec::new();
+            let commentable = Commentable::new(slot.file.hunks.as_deref());
             let input = FileInput {
                 index: f,
                 header,
@@ -1053,6 +1213,8 @@ impl Changes {
                 interdiff: range.is_interdiff(),
                 right_is_head: range.to == latest,
                 aside_open: slot.aside_open,
+                composer: self.composer_at.filter(|(at, _)| *at == f).map(|(_, p)| p),
+                commentable: mapping.right_is_head.then_some((&commentable, mapping)),
             };
             let (r, x) = core::file_rows(&input);
             lens.push(r.len());
@@ -1068,7 +1230,7 @@ impl Changes {
             return;
         }
         let (rows, refs, lens) = self.build(files.clone(), cx);
-        let counts = self.thread_counts(cx);
+        let counts = self.thread_counts();
         self.diff.update(cx, |d, cx| {
             let r = d.delegate_mut();
             r.counts = counts;
@@ -1094,20 +1256,20 @@ impl Changes {
         cx.notify();
     }
 
-    /// Unresolved threads per file.
-    fn thread_counts(&self, cx: &App) -> Vec<u32> {
-        let w = self.workspace.read(cx);
+    /// Unresolved threads per file, drafts included.
+    fn thread_counts(&self) -> Vec<u32> {
         let mut by_path: HashMap<&str, u32> = HashMap::new();
-        for t in w.replica.threads_on(&self.pull) {
-            if !t.spec.resolved {
-                *by_path.entry(t.spec.path.as_str()).or_default() += 1;
+        for (_, c) in &self.cards {
+            if !c.thread.resolved {
+                *by_path.entry(c.path.as_str()).or_default() += 1;
             }
         }
         self.slots.iter().map(|s| by_path.get(s.file.path.as_str()).copied().unwrap_or(0)).collect()
     }
 
     fn tree_files(&self, cx: &App) -> Vec<TreeFile> {
-        let counts = self.thread_counts(cx);
+        let counts = self.thread_counts();
+        let viewer = self.workspace.read(cx).viewer(&self.pull);
         self.slots
             .iter()
             .zip(counts)
@@ -1118,64 +1280,98 @@ impl Changes {
                     stats: (header.additions + header.deletions > 0).then_some((header.additions, header.deletions)),
                     threads,
                     dimmed: s.file.unchanged,
+                    viewed: viewer.as_ref().map(|v| rt::viewed_state(Some(v), &s.file.path)),
                 }
             })
             .collect()
     }
 
-    /// The cards of every thread, from the replica.
-    fn rebuild_cards(&mut self, cx: &mut Context<Self>) {
-        let cards = {
+    /// Builds the cards again from the replica, the overlay and the caller's drafts, and hands
+    /// them to the rows. Returns whether they changed, which moves rows.
+    fn rebuild_cards(&mut self, cx: &mut Context<Self>) -> bool {
+        let (cards, people) = {
             let w = self.workspace.read(cx);
-            let r = &w.replica;
-            let person = |u: Option<&UserId>| {
-                u.and_then(|u| r.users.get(u))
-                    .map_or_else(|| ("ghost".to_owned(), String::new()), |u| (u.spec.login.clone(), u.spec.avatar_url.clone()))
-            };
-            r.threads_on(&self.pull)
-                .into_iter()
-                .map(|t| {
-                    let s = &t.spec;
-                    let lines = |subject: &ThreadSubject| match subject {
-                        ThreadSubject::File => "the file".to_owned(),
-                        ThreadSubject::Line { line, start: Some(start), .. } if start.line != *line => {
-                            format!("lines {}–{line}", start.line)
-                        }
-                        ThreadSubject::Line { line, .. } => format!("line {line}"),
-                    };
-                    let place = if s.outdated {
-                        let commit = s.original_commit.as_deref().map(|c| format!(" of {}", core::short(c))).unwrap_or_default();
-                        format!("{} · {}{commit}", s.path, lines(&s.original))
-                    } else {
-                        String::new()
-                    };
-                    let comments = s
-                        .comments
-                        .iter()
-                        .filter_map(|c| r.review_comments.get(c))
-                        .map(|c| {
-                            let (login, avatar) = person(c.spec.author.as_ref());
-                            CardComment { id: c.id.to_string(), login, avatar, body: c.spec.body.clone(), at: c.spec.github_created_at }
-                        })
-                        .collect();
-                    let card = Card {
-                        place,
-                        outdated: s.outdated,
-                        resolved: s.resolved.then(|| person(s.resolved_by.as_ref()).0),
-                        comments,
-                    };
-                    (t.id.clone(), card)
-                })
-                .collect::<HashMap<_, _>>()
+            let viewer = w.viewer(&self.pull);
+            let cards = rt::cards(&w.replica, &w.pending, viewer.as_ref(), &w.comment_edits, &self.pull, &self.me);
+            let people: HashMap<UserId, (String, String)> = cards
+                .iter()
+                .flat_map(|(_, c)| c.comments.iter().filter_map(|c| c.author.clone()).chain(c.thread.resolved_by.clone()))
+                .filter_map(|u| w.replica.users.get(&u).map(|o| (u, (o.spec.login.clone(), o.spec.avatar_url.clone()))))
+                .collect();
+            (cards, people)
         };
-        let counts = self.thread_counts(cx);
-        self.diff.update(cx, |d, _| {
+        if cards == self.cards {
+            return false;
+        }
+        self.cards = cards;
+        let counts = self.thread_counts();
+        let map: HashMap<ThreadId, Card> = self.cards.iter().cloned().collect();
+        self.diff.update(cx, |d, cx| {
             let r = d.delegate_mut();
-            r.cards = cards;
-            r.counts = counts.clone();
+            r.cards = map;
+            r.counts = counts;
+            r.people.extend(people);
+            cx.notify();
         });
         let files = self.tree_files(cx);
         self.tree.update(cx, |t, cx| t.delegate_mut(cx).files = files);
+        true
+    }
+
+    /// Follows the caller's viewed marks: the headers' boxes, the tree's and the progress.
+    fn follow_viewer(&mut self, cx: &mut Context<Self>) {
+        let viewer = self.workspace.read(cx).viewer(&self.pull);
+        let marks = viewer.as_ref().map(|v| v.viewed.clone());
+        if marks == self.viewed_seen {
+            return;
+        }
+        self.viewed_seen = marks;
+        self.fold_viewed(cx);
+        let viewed: Vec<Option<ViewedState>> =
+            self.slots.iter().map(|s| viewer.as_ref().map(|v| rt::viewed_state(Some(v), &s.file.path))).collect();
+        self.diff.update(cx, |d, cx| {
+            d.delegate_mut().viewed = viewed;
+            cx.notify();
+        });
+        let files = self.tree_files(cx);
+        self.tree.update(cx, |t, cx| t.delegate_mut(cx).files = files);
+    }
+
+    /// Folds the files viewed when the range first showed, once the viewer is known (gap-fill
+    /// 1): the scroll shortens as a review goes.
+    fn fold_viewed(&mut self, cx: &mut Context<Self>) {
+        if self.folded_viewed || self.slots.is_empty() {
+            return;
+        }
+        let Some(viewer) = self.workspace.read(cx).viewer(&self.pull) else {
+            return;
+        };
+        self.folded_viewed = true;
+        let mut changed = Vec::new();
+        for (f, s) in self.slots.iter_mut().enumerate() {
+            if rt::viewed_state(Some(&viewer), &s.file.path) == ViewedState::Viewed && !s.folded {
+                s.folded = true;
+                changed.push(f);
+            }
+        }
+        // Before the first build the rows come out folded anyway.
+        if self.diff.read(cx).delegate().starts.len() == self.slots.len() + 1 {
+            for f in changed {
+                self.apply(f..f + 1, cx);
+            }
+        }
+    }
+
+    /// The caller's state on the pull request, with writes in flight.
+    fn viewer(&self, cx: &App) -> Option<PullViewer> {
+        self.workspace.read(cx).viewer(&self.pull)
+    }
+
+    /// How the range maps to the head, where comments go.
+    fn mapping(&self) -> Mapping {
+        let latest = self.revisions.last().map_or(0, |r| r.ordinal);
+        let range = self.range.unwrap_or(RevRange { from: Rev::Base, to: latest });
+        Mapping { right_is_head: range.to == latest, interdiff: range.is_interdiff() }
     }
 
     /// Goes to the file and line the route asked for, once their rows are in.
@@ -1362,7 +1558,8 @@ impl Changes {
                     cx.notify();
                 }
             }
-            DiffEvent::TopFile(None) | DiffEvent::Comment { .. } => {}
+            DiffEvent::Comment { rows } => self.comment_on(rows.clone(), cx),
+            DiffEvent::TopFile(None) => {}
         }
     }
 
@@ -1429,8 +1626,13 @@ impl Changes {
     }
 
     fn on_tree(&mut self, event: &PathTreeEvent, cx: &mut Context<Self>) {
-        if let PathTreeEvent::Select(ix) = event {
-            self.go_to_file(*ix, true, cx);
+        match event {
+            PathTreeEvent::Select(ix) => self.go_to_file(*ix, true, cx),
+            PathTreeEvent::ContextMenu { item: TreeItem::Folder(folder), position } => {
+                self.pending_folder = Some((folder.clone(), *position));
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -1556,6 +1758,14 @@ impl Changes {
             Action::Find => self.open_find(window, cx),
             Action::GoToFile => self.open_go_to_file(window, cx),
             Action::Revisions => self.open_revisions(None, window, cx),
+            Action::Viewed => self.viewed_and_next(cx),
+            Action::Resolve => self.resolve_at_cursor(cx),
+            Action::Comment => {
+                let Some(sel) = self.diff.read(cx).selection() else {
+                    return false;
+                };
+                self.comment_on(sel.rows(), cx);
+            }
             Action::Close => {
                 if self.finding {
                     self.on_find(&FindEvent::Close, cx);
@@ -1852,6 +2062,32 @@ impl Changes {
                 });
             }
         }, cx);
+        let progress = self.progress(cx).map(|p| {
+            let amber = theme.state_color(StateTone::Queued);
+            div()
+                .id("viewed-progress")
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .tooltip(move |_, cx| TooltipText::build("Files you marked viewed (V)".into(), cx))
+                .child(crate::views::common::progress_pill(p.viewed, p.total, cx))
+                .when(p.changed > 0, |d| {
+                    d.child(div().text_size(px(SMALL)).text_color(amber).child(format!("{} changed", p.changed)))
+                })
+        });
+        let note = (!self.mapping().right_is_head).then(|| {
+            let latest = self.revisions.last().map_or(0, |r| r.ordinal);
+            div()
+                .id("comments-note")
+                .flex_none()
+                .text_size(px(SMALL))
+                .text_color(theme.text_tertiary)
+                .cursor_pointer()
+                .child(format!("Comments go on the latest revision · Show v{latest}"))
+                .on_click(cx.listener(move |v, _, _, cx| v.pick_range(RevRange { from: Rev::Base, to: latest }, cx)))
+        });
         let _ = window;
         div()
             .flex_none()
@@ -1884,8 +2120,10 @@ impl Changes {
                     })),
             )
             .children(fresh)
+            .children(note)
             .child(whitespace)
             .child(mode)
+            .children(progress)
             .child(icon_action("find", Icon::Search, "Find (⌘F)", cx).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx))))
             .child(icon_action("display", Icon::Setting, "Display", cx).on_click(cx.listener(|v, e: &gpui::ClickEvent, window, cx| {
                 v.open_display(e.position(), window, cx)
@@ -1998,6 +2236,21 @@ impl Render for Changes {
         if let Some((f, at)) = self.pending_menu.take() {
             self.open_file_menu(f, at, window, cx);
         }
+        if let Some((folder, at)) = self.pending_folder.take() {
+            self.open_folder_menu(folder, at, window, cx);
+        }
+        if self.focus_composer {
+            self.focus_composer = false;
+            if let Some(c) = self.composer.clone() {
+                c.update(cx, |c, cx| c.focus(window, cx));
+            }
+        } else if self.refocus_diff {
+            self.refocus_diff = false;
+            // Only when nothing took the keys: a click that left the composer keeps them.
+            if window.focused(cx).is_none() {
+                self.diff.focus_handle(cx).focus(window, cx);
+            }
+        }
         if self.range.is_none() {
             let head = self.workspace.read(cx).replica.pulls.get(&self.pull).map(|p| p.spec.revisions);
             let text = match head {
@@ -2064,5 +2317,507 @@ impl Render for Changes {
             )
             .children(self.menu.clone())
             .into_any_element()
+    }
+}
+
+/// Reviewing (plan 17 §6): viewed marks, the composer and what leaving it sends, resolving,
+/// and the menus of comments and folders.
+impl Changes {
+    /// Marks file `f` viewed, or unmarks it, at once (D103). A viewed file folds to its
+    /// header. Returns whether it is now viewed.
+    pub fn toggle_viewed(&mut self, f: usize, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.slots.get(f).map(|s| s.file.path.clone()) else {
+            return false;
+        };
+        let viewed = rt::viewed_state(self.viewer(cx).as_ref(), &path) != ViewedState::Viewed;
+        self.mark_viewed(vec![path], viewed, cx);
+        if self.slots[f].folded != viewed {
+            self.slots[f].folded = viewed;
+            self.apply(f..f + 1, cx);
+            self.kick(cx);
+        }
+        viewed
+    }
+
+    /// Marks `paths` viewed or not, as one write.
+    fn mark_viewed(&mut self, paths: Vec<String>, viewed: bool, cx: &mut Context<Self>) {
+        let what = if viewed { "mark viewed" } else { "unmark viewed" };
+        let pull = self.pull.clone();
+        let edit = PullEdit::Viewed(MarkViewed { paths, viewed });
+        self.workspace.update(cx, |w, cx| w.pull_edit(&pull, edit, what, cx));
+        self.follow_viewer(cx);
+    }
+
+    /// `V`: marks the file at the cursor viewed and moves on to the next unviewed one, or
+    /// unmarks a viewed one (plan 17 §5.11).
+    fn viewed_and_next(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.diff.read(cx).selection().map(|s| s.head);
+        let f = cursor.and_then(|r| self.diff.read(cx).delegate().refs.get(r).map(RowRef::file)).unwrap_or(self.top);
+        if !self.toggle_viewed(f, cx) {
+            return;
+        }
+        let viewer = self.viewer(cx);
+        let paths: Vec<&str> = self.slots.iter().map(|s| s.file.path.as_str()).collect();
+        let next = rt::next_unviewed(&paths, viewer.as_ref(), f).filter(|&n| !self.slots[n].file.unchanged);
+        if let Some(n) = next {
+            self.go_to_file(n, true, cx);
+        }
+    }
+
+    /// The file and lines of the diff's rows `rows`, keeping the lines of the last row's file.
+    fn lines_of(&self, rows: std::ops::RangeInclusive<usize>, cx: &App) -> Option<(usize, Vec<metor_gpui::diff::DiffLine>)> {
+        let d = self.diff.read(cx).delegate();
+        let file = d.refs.get(*rows.end())?.file();
+        let lines = rows
+            .filter_map(|r| match (d.refs.get(r), d.rows.get(r)) {
+                (Some(RowRef::Line { file: f, .. }), Some(DiffRow::Line(l))) if *f == file => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
+        Some((file, lines))
+    }
+
+    /// `Enter`, or a line's `+`: comments on the rows, or replies on a card (plan 17 §6.2).
+    fn comment_on(&mut self, rows: std::ops::RangeInclusive<usize>, cx: &mut Context<Self>) {
+        let at = self.diff.read(cx).delegate().refs.get(*rows.end()).cloned();
+        match at {
+            Some(RowRef::Thread { thread, .. }) => return self.open_reply(thread, cx),
+            Some(RowRef::File(f)) => {
+                let path = self.slots[f].file.path.clone();
+                return self.open_composer(ComposerFor::Thread { path, subject: ThreadSubject::File }, Some((f, Place::File)), String::new(), None, cx);
+            }
+            Some(RowRef::Line { .. }) => {}
+            _ => return,
+        }
+        let Some((f, lines)) = self.lines_of(rows, cx) else {
+            return;
+        };
+        let file = &self.slots[f].file;
+        let commentable = Commentable::new(file.hunks.as_deref());
+        let refs: Vec<&metor_gpui::diff::DiffLine> = lines.iter().collect();
+        let path = file.path.clone();
+        match rt::comment_at(&refs, &commentable, self.mapping()) {
+            CommentAt::NotHead => {
+                let latest = self.revisions.last().map_or(0, |r| r.ordinal);
+                Toasts::push(StateTone::Queued, format!("Comments go on the latest revision: show v{latest} to comment"), cx);
+            }
+            CommentAt::File => {
+                let note = "GitHub takes comments only near changes: this one is on the file.";
+                self.open_composer(ComposerFor::Thread { path, subject: ThreadSubject::File }, Some((f, Place::File)), String::new(), Some(note), cx);
+            }
+            CommentAt::Lines(subject) => {
+                let place = match subject {
+                    ThreadSubject::Line { side, line, .. } => Place::Line { side, line: line as usize - 1 },
+                    ThreadSubject::File => Place::File,
+                };
+                // Suggest fences the head's text of the lines, when they are the head's.
+                let head: Vec<String> = match subject {
+                    ThreadSubject::Line { side: Side::Right, .. } => lines
+                        .iter()
+                        .filter(|l| l.kind != metor_gpui::diff::LineKind::Removed)
+                        .map(|l| l.text.to_string())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.open_composer_with(ComposerFor::Thread { path, subject }, Some((f, place)), String::new(), None, head, cx);
+            }
+        }
+    }
+
+    /// Opens a reply in `thread`'s card.
+    fn open_reply(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        let draft = self.cards.iter().any(|(id, c)| *id == thread && c.draft);
+        if !draft {
+            self.open_composer(ComposerFor::Reply { thread }, None, String::new(), None, cx);
+        }
+    }
+
+    /// A click on "Reply…".
+    pub fn start_reply(&mut self, thread: ThreadId, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reply(thread, cx);
+    }
+
+    /// A click on the caller's own comment: edits it in place.
+    pub fn start_edit(&mut self, card: ThreadId, comment: String, _window: &mut Window, cx: &mut Context<Self>) {
+        let body = self
+            .cards
+            .iter()
+            .find(|(id, _)| *id == card)
+            .and_then(|(_, c)| c.comments.iter().find(|c| c.id == comment))
+            .map(|c| c.body.clone());
+        if let Some(body) = body {
+            self.open_composer(ComposerFor::Edit { card, comment }, None, body, None, cx);
+        }
+    }
+
+    fn open_composer(&mut self, what: ComposerFor, at: Option<(usize, Place)>, text: String, note: Option<&'static str>, cx: &mut Context<Self>) {
+        self.open_composer_with(what, at, text, note, Vec::new(), cx);
+    }
+
+    /// Opens the composer for `what`, focused. One that is open already is left first, which
+    /// adds what it holds to the review.
+    fn open_composer_with(
+        &mut self,
+        what: ComposerFor,
+        at: Option<(usize, Place)>,
+        text: String,
+        note: Option<&'static str>,
+        lines: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = &self.composer
+            && c.read(cx).what == what
+        {
+            self.focus_composer = true;
+            cx.notify();
+            return;
+        }
+        self.leave_composer(false, cx);
+        let pending = rt::draft_count(self.viewer(cx).as_ref()) > 0;
+        let now = match &what {
+            ComposerFor::Reply { .. } => true,
+            // GitHub posts a lone thread only by submitting a review, which would take the
+            // drafts with it.
+            ComposerFor::Thread { .. } => !pending,
+            ComposerFor::Edit { .. } => false,
+        };
+        let key = what.storage_key(&self.pull);
+        let composer = cx.new(|cx| {
+            let c = Composer::new(what.clone(), text, key, cx).with_now(now).with_lines(lines);
+            match note {
+                Some(n) => c.with_note(n),
+                None => c,
+            }
+        });
+        self._composer = Some(cx.subscribe(&composer, |this, c, event: &ComposerEvent, cx| {
+            // A composer already left may still report its blur.
+            if this.composer.as_ref() != Some(&c) {
+                return;
+            }
+            match event {
+                ComposerEvent::Leave { now } => this.leave_composer(*now, cx),
+                ComposerEvent::Resized => this.remeasure_composer(cx),
+            }
+        }));
+        self.composer = Some(composer.clone());
+        self.composer_at = at.filter(|_| matches!(what, ComposerFor::Thread { .. }));
+        self.diff.update(cx, |d, _| d.delegate_mut().composer = Some(composer));
+        self.place_composer(&what, cx);
+        self.focus_composer = true;
+        cx.notify();
+    }
+
+    /// Rebuilds the rows of the file the composer for `what` sits in.
+    fn place_composer(&mut self, what: &ComposerFor, cx: &mut Context<Self>) {
+        let path = match what {
+            ComposerFor::Thread { path, .. } => Some(path.clone()),
+            ComposerFor::Reply { thread: card } | ComposerFor::Edit { card, .. } => {
+                self.cards.iter().find(|(id, _)| id == card).map(|(_, c)| c.path.clone())
+            }
+        };
+        if let Some(f) = path.and_then(|p| self.slots.iter().position(|s| s.file.path == p)) {
+            self.apply(f..f + 1, cx);
+        }
+    }
+
+    /// The composer's row measures again as its text grows or shrinks.
+    fn remeasure_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(what) = self.composer.as_ref().map(|c| c.read(cx).what.clone()) else {
+            return;
+        };
+        let row = {
+            let refs = &self.diff.read(cx).delegate().refs;
+            refs.iter().position(|r| match (r, &what) {
+                (RowRef::Composer(_), ComposerFor::Thread { .. }) => true,
+                (RowRef::Thread { thread, .. }, ComposerFor::Reply { thread: t }) => thread == t,
+                (RowRef::Thread { thread, .. }, ComposerFor::Edit { card, .. }) => thread == card,
+                _ => false,
+            })
+        };
+        if let Some(row) = row {
+            self.diff.update(cx, |d, cx| d.remeasure(row, cx));
+        }
+    }
+
+    /// Drops the composer without sending, as when the range changes; what it held stays in
+    /// `sessionStorage`.
+    fn close_composer(&mut self, cx: &mut Context<Self>) {
+        if self.composer.take().is_none() {
+            return;
+        }
+        self._composer = None;
+        self.composer_at = None;
+        self.diff.update(cx, |d, _| d.delegate_mut().composer = None);
+    }
+
+    /// Leaves the composer, sending what it holds (D170): to the review unless `now`.
+    fn leave_composer(&mut self, now: bool, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer.clone() else {
+            return;
+        };
+        let (what, text) = {
+            let c = composer.read(cx);
+            (c.what.clone(), c.text().trim_end().to_owned())
+        };
+        let at = self.composer_at;
+        self.close_composer(cx);
+        self.place_composer(&what, cx);
+        self.refocus_diff = true;
+        cx.notify();
+        let key = what.storage_key(&self.pull);
+        match rt::Send::of(&what, &text, now) {
+            rt::Send::Nothing => Composer::forget(&key),
+            rt::Send::Edit => self.send_edit(what, text, cx),
+            rt::Send::Draft => self.send(what, at, text, false, cx),
+            rt::Send::Now => self.send(what, at, text, true, cx),
+        }
+    }
+
+    /// Sends a new thread or a reply. It shows at once; a failure brings the composer back
+    /// with the text and the error (plan 17 §8).
+    fn send(&mut self, what: ComposerFor, at: Option<(usize, Place)>, body: String, now: bool, cx: &mut Context<Self>) {
+        let pull = self.pull.clone();
+        let edit = match &what {
+            ComposerFor::Thread { path, subject } => {
+                PullEdit::DraftThread(NewThread { path: path.clone(), subject: subject.clone(), body: body.clone() })
+            }
+            ComposerFor::Reply { thread } => {
+                PullEdit::Reply { thread: thread.clone(), reply: NewReply { body: body.clone(), pending: !now } }
+            }
+            ComposerFor::Edit { .. } => return,
+        };
+        let lone = now && matches!(what, ComposerFor::Thread { .. });
+        let task = self.workspace.update(cx, |w, cx| w.pull_write(&pull, edit, cx));
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let mut result = task.await.map(drop);
+            // A thread posted at once is a review of that thread alone.
+            if lone && result.is_ok() {
+                let submit = PullEdit::Submit(SubmitReview { event: ReviewEvent::Comment, body: String::new() });
+                let task = workspace.update(cx, |w, cx| w.pull_write(&pull, submit, cx));
+                result = task.await.map(drop);
+            }
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => Composer::forget(&what.storage_key(&this.pull)),
+                Err(e) => this.unsent(what, at, body, e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Saves an edit of one of the caller's comments; a failure reopens it with the text.
+    fn send_edit(&mut self, what: ComposerFor, body: String, cx: &mut Context<Self>) {
+        let ComposerFor::Edit { card, comment } = &what else {
+            return;
+        };
+        let unchanged = self
+            .cards
+            .iter()
+            .find(|(id, _)| id == card)
+            .and_then(|(_, c)| c.comments.iter().find(|c| c.id == *comment))
+            .is_some_and(|c| c.body.trim_end() == body);
+        if unchanged || body.trim().is_empty() {
+            Composer::forget(&what.storage_key(&self.pull));
+            return;
+        }
+        let pull = self.pull.clone();
+        let task = self.workspace.update(cx, |w, cx| w.edit_review_comment(&pull, comment, body.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map(drop);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => Composer::forget(&what.storage_key(&this.pull)),
+                Err(e) => this.unsent(what, None, body, e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A send failed: the composer comes back with the text and why, or, if another is open
+    /// now, a toast says so and the text stays kept.
+    fn unsent(&mut self, what: ComposerFor, at: Option<(usize, Place)>, body: String, e: Option<circular_client::Error>, cx: &mut Context<Self>) {
+        let why = match &e {
+            Some(e) => e.to_string(),
+            None if self.workspace.read(cx).token_missing => "sign in again to review".to_owned(),
+            None => return,
+        };
+        if self.composer.is_some() {
+            Toasts::push(StateTone::Failure, format!("Couldn't send the comment: {why}"), cx);
+            return;
+        }
+        // A line GitHub refused becomes a file comment, keeping the text.
+        let line_refused = e.as_ref().is_some_and(|e| e.is(circular_types::codes::Code::LineNotCommentable));
+        let (what, at, note) = match (what, line_refused) {
+            (ComposerFor::Thread { path, .. }, true) => {
+                let f = at.map(|(f, _)| f);
+                (
+                    ComposerFor::Thread { path, subject: ThreadSubject::File },
+                    f.map(|f| (f, Place::File)),
+                    Some("GitHub takes comments only near changes: this one is on the file."),
+                )
+            }
+            (what, _) => (what, at, None),
+        };
+        self.open_composer(what, at, body, note, cx);
+        if let Some(c) = &self.composer {
+            c.update(cx, |c, cx| {
+                c.error = Some(why);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Resolves or unresolves `thread` (plan 17 §6.5); its card folds at once.
+    pub fn resolve(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        let Some((_, card)) = self.cards.iter().find(|(id, _)| *id == thread) else {
+            return;
+        };
+        if card.draft {
+            return;
+        }
+        let resolved = !card.thread.resolved;
+        let what = if resolved { "resolve the thread" } else { "unresolve the thread" };
+        let pull = self.pull.clone();
+        self.diff.update(cx, |d, _| {
+            d.delegate_mut().open.remove(&thread);
+        });
+        self.workspace.update(cx, |w, cx| w.pull_edit(&pull, PullEdit::Resolve { thread, resolved }, what, cx));
+    }
+
+    /// `X`: resolves the thread at the cursor, or the first one after it in its file.
+    fn resolve_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.diff.read(cx).selection().map(|s| s.head) else {
+            return;
+        };
+        let thread = {
+            let refs = &self.diff.read(cx).delegate().refs;
+            let file = refs.get(row).map(RowRef::file);
+            refs[row..]
+                .iter()
+                .take_while(|r| Some(r.file()) == file)
+                .find_map(|r| match r {
+                    RowRef::Thread { thread, .. } => Some(thread.clone()),
+                    _ => None,
+                })
+        };
+        if let Some(thread) = thread {
+            self.resolve(thread, cx);
+        }
+    }
+
+    /// A comment's "…": edit and delete for the caller's own, copy a link, open on GitHub.
+    pub fn open_comment_menu(&mut self, card: ThreadId, comment: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self
+            .cards
+            .iter()
+            .find(|(id, _)| *id == card)
+            .and_then(|(_, c)| c.comments.iter().find(|c| c.id == comment))
+            .cloned()
+        else {
+            return;
+        };
+        let mine = c.author.as_ref() == Some(&self.me) && !c.sending;
+        let mut choices = Vec::new();
+        if mine {
+            choices.push(Choice::new("edit", "Edit"));
+            choices.push(Choice::new("delete", if c.pending { "Delete draft" } else { "Delete" }));
+        }
+        choices.push(Choice::new("copy", "Copy link"));
+        choices.push(Choice::new("github", "Open on GitHub"));
+        let spec = menu::Spec { kind: Kind::One, placeholder: "", at: Some(at) };
+        self.menu = Some(menu::open(
+            choices,
+            spec,
+            move |this: &mut Self, pick, window, cx| {
+                let Pick::Chose(id) = pick else {
+                    return;
+                };
+                match id.as_ref() {
+                    "edit" => this.start_edit(card.clone(), comment.clone(), window, cx),
+                    "delete" => {
+                        let pull = this.pull.clone();
+                        let task = this.workspace.update(cx, |w, cx| w.delete_review_comment(&pull, &comment, cx));
+                        cx.spawn(async move |_, cx| {
+                            if let Err(Some(e)) = task.await {
+                                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't delete the comment: {e}"), cx));
+                            }
+                        })
+                        .detach();
+                    }
+                    "copy" => {
+                        let path = this.cards.iter().find(|(id, _)| *id == card).map(|(_, c)| c.path.clone());
+                        let w = this.workspace.read(cx);
+                        let at = ChangesAt { file: path, ..this.at.clone() };
+                        if let Some(route) = review::pull_route(&this.slug, &w.replica, &this.pull, PullView::Changes(at)) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(format!("{}{route}", platform::origin())));
+                            Toasts::push(StateTone::Success, "Copied the link", cx);
+                        }
+                    }
+                    "github" => {
+                        if let Some(p) = review::pull_path(&this.workspace.read(cx).replica, &this.pull) {
+                            platform::open_tab(&format!("https://github.com/{}/{}/pull/{}/files", p.owner, p.repo, p.number));
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            Self::menu_closed,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    /// A folder's menu (plan 17 §5.3): mark every file under it viewed, or unmark them.
+    fn open_folder_menu(&mut self, folder: SharedString, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = vec![Choice::new("viewed", "Mark folder viewed"), Choice::new("unviewed", "Unmark folder")];
+        let spec = menu::Spec { kind: Kind::One, placeholder: "", at: Some(at) };
+        self.menu = Some(menu::open(
+            choices,
+            spec,
+            move |this: &mut Self, pick, _, cx| {
+                let Pick::Chose(id) = pick else {
+                    return;
+                };
+                let viewed = id.as_ref() == "viewed";
+                let paths: Vec<String> = {
+                    let all: Vec<&str> = this.slots.iter().filter(|s| !s.file.unchanged).map(|s| s.file.path.as_str()).collect();
+                    rt::paths_under(&all, &folder).into_iter().map(str::to_owned).collect()
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                let files: Vec<usize> =
+                    this.slots.iter().enumerate().filter(|(_, s)| paths.contains(&s.file.path)).map(|(i, _)| i).collect();
+                this.mark_viewed(paths, viewed, cx);
+                for f in files {
+                    if this.slots[f].folded != viewed {
+                        this.slots[f].folded = viewed;
+                        this.apply(f..f + 1, cx);
+                    }
+                }
+                this.kick(cx);
+            },
+            Self::menu_closed,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    /// Viewed progress over the pull request's files, for the toolbar.
+    fn progress(&self, cx: &App) -> Option<rt::Progress> {
+        let w = self.workspace.read(cx);
+        let total = w.replica.pulls.get(&self.pull).map_or(0, |p| p.spec.changed_files as usize);
+        rt::Progress::of(w.viewer(&self.pull).as_ref(), total)
+    }
+
+    /// The composer, while one is open.
+    pub fn composer(&self) -> Option<&Entity<Composer>> {
+        self.composer.as_ref()
+    }
+
+    /// Whether a composer holds text not yet sent, which the review pill counts.
+    pub fn composing(&self, cx: &App) -> bool {
+        self.composer.as_ref().is_some_and(|c| !c.read(cx).text().trim().is_empty())
     }
 }

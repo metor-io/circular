@@ -470,6 +470,30 @@ fn row_cells(replica: &circular_client::Replica, pull: &Object<PullHead>, displa
                 .into_any_element(),
         );
     }
+    // Known once the pull request has been opened, which reads the caller's marks.
+    if shows(PullProp::Viewed)
+        && let Some(progress) = crate::review::thread::Progress::of(replica.viewer_of(&pull.id).map(|v| &v.spec), p.changed_files as usize)
+        && progress.viewed + progress.changed > 0
+    {
+        let amber = theme.state_color(metor_gpui::StateTone::Queued);
+        let tip = SharedString::from(match progress.changed {
+            0 => format!("{} viewed", progress.label()),
+            n => format!("{} viewed; {n} changed since", progress.label()),
+        });
+        cells.push(
+            div()
+                .id(SharedString::from(format!("viewed-{}", pull.id)))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .tooltip(move |_, cx| metor_gpui::TooltipText::build(tip.clone(), cx))
+                .child(crate::views::common::progress_pill(progress.viewed, progress.total, cx))
+                .when(progress.changed > 0, |d| d.child(div().text_size(px(SMALL)).text_color(amber).child(progress.changed.to_string())))
+                .into_any_element(),
+        );
+    }
     if shows(PullProp::Merge) {
         let text = if let Some(q) = &p.queue {
             Some(format!("Queued #{}", q.position))
@@ -613,6 +637,7 @@ impl Render for PullList {
             .into_any_element()
         };
         let overlay = self.overlay.as_ref().map(|o| o.render(window, cx));
+        let banner = crate::views::pull::token_banner(&self.workspace, cx);
         div()
             .relative()
             .size_full()
@@ -620,6 +645,7 @@ impl Render for PullList {
             .flex_col()
             .bg(theme.bg_primary)
             .child(self.bar.clone())
+            .children(banner)
             .when_some(note, |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))
             })

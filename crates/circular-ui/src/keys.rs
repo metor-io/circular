@@ -107,6 +107,16 @@ pub enum Action {
     /// Folds or unfolds the file tree.
     ToggleTree,
     Find,
+    /// Marks the file viewed and moves to the next unviewed one, or unmarks it.
+    Viewed,
+    /// Comments on the line or range at the cursor, or replies on the thread there.
+    Comment,
+    /// Resolves or unresolves the thread at the cursor.
+    Resolve,
+    /// Opens the pending review's submit card.
+    SubmitReview,
+    /// The reviewers picker.
+    Reviewers,
 }
 
 /// A modifier a binding needs.
@@ -278,6 +288,11 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["2"], N, R, "Changes", A::Tab(1)),
     Binding::new(&["j"], S, R, "Down the stack", A::StackDown),
     Binding::new(&["k"], S, R, "Up the stack", A::StackUp),
+    Binding::new(&["e"], N, R, "Edit the description", A::EditDescription),
+    Binding::new(&["r"], N, R, "Reviewers", A::Reviewers),
+    Binding::new(&["a"], N, R, "Assignees", A::Edit(Field::Assignees)),
+    Binding::new(&["l"], N, R, "Labels", A::Edit(Field::Labels)),
+    Binding::new(&["r"], S, R, "Submit review", A::SubmitReview),
     Binding::new(&["enter"], N, R, "Open the peek as a page", A::Open),
     Binding::new(&["escape"], N, R, "Close the peek", A::Close),
     Binding::new(&["down"], N, D, "Next line", A::Line { down: true, extend: false }),
@@ -297,6 +312,9 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["v"], S, D, "Revisions", A::Revisions),
     Binding::new(&["{"], N, D, "Fold the file tree", A::ToggleTree),
     Binding::new(&["f"], P, D, "Find", A::Find),
+    Binding::new(&["enter"], N, D, "Comment on the line or range; reply on a thread", A::Comment),
+    Binding::new(&["v"], N, D, "Viewed, then the next unviewed file", A::Viewed),
+    Binding::new(&["x"], N, D, "Resolve or unresolve the thread", A::Resolve),
     Binding::new(&["escape"], N, D, "Clear the range, or close find", A::Close),
 ];
 
@@ -340,6 +358,10 @@ mod tests {
         assert_eq!(action(Scope::Changes, &ks("j")), Some(Action::Change { forward: true }));
         assert_eq!(action(Scope::Changes, &ks("shift-n")), Some(Action::Thread { forward: true }));
         assert_eq!(action(Scope::Changes, &ks("shift-v")), Some(Action::Revisions));
+        assert_eq!(action(Scope::Changes, &ks("v")), Some(Action::Viewed));
+        assert_eq!(action(Scope::Changes, &ks("enter")), Some(Action::Comment));
+        assert_eq!(action(Scope::Pull, &ks("shift-r")), Some(Action::SubmitReview));
+        assert_eq!(action(Scope::Pull, &ks("r")), Some(Action::Reviewers));
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

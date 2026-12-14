@@ -17,10 +17,12 @@ pub mod palette;
 pub mod pull;
 pub mod pulls;
 pub mod query;
+pub mod review_bar;
 pub mod select;
 pub mod setup;
 pub mod sidebar;
 pub mod table;
+pub mod thread;
 pub mod timeline;
 pub mod workspace_settings;
 

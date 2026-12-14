@@ -58,6 +58,11 @@ pub struct WorkspaceState {
     saves: Vec<String>,
     /// When each collaborator last typed in each document, which shows their name flag.
     typed: HashMap<(String, u16), chrono::DateTime<chrono::Utc>>,
+    /// Review comments edited or deleted and not back from GitHub yet, shown at once.
+    pub comment_edits: crate::review::thread::CommentEdits,
+    /// GitHub refused the caller's token (`user_token_missing`): viewed marks and drafts can't
+    /// be read or written until they sign in again (plan 17 §3.4).
+    pub token_missing: bool,
     _feed: Task<()>,
 }
 
@@ -82,6 +87,8 @@ impl WorkspaceState {
             live: HashMap::new(),
             saves: Vec::new(),
             typed: HashMap::new(),
+            comment_edits: Default::default(),
+            token_missing: false,
             _feed: feed,
         }
     }
@@ -180,6 +187,7 @@ impl WorkspaceState {
         }
         if changed {
             self.pending.settle(&self.replica);
+            self.settle_comments();
         }
         if changed || live {
             cx.notify();
@@ -890,6 +898,10 @@ impl WorkspaceState {
         {
             outbox.send(ClientFrame::OpenPull { pull: pull.clone() });
         }
+        // The viewer comes with the watch too, but only this read says the token is gone.
+        if *self.pull_viewers.get(pull).unwrap_or(&0) == 1 {
+            self.read_viewer(pull, cx);
+        }
         let (client, ws, pull) = (self.client.clone(), self.id.clone(), pull.clone());
         cx.spawn(async move |this, cx| {
             let detail = client.pull_detail(&ws, &pull).await;
@@ -952,5 +964,167 @@ impl WorkspaceState {
             });
             Ok(())
         })
+    }
+}
+
+/// What a review write's failure leaves to say: nothing when the session ended or the token
+/// is gone (a banner says that), otherwise the error.
+pub type PullWrite = Task<Result<circular_types::PullWriteResult, Option<circular_client::Error>>>;
+
+/// Review writes (plan 17 §8): each shows at once through the overlay, lands in the replica
+/// with what GitHub answered, and rolls back on failure.
+impl WorkspaceState {
+    /// The caller's state on `pull` with pending writes applied: viewed marks and drafts.
+    pub fn viewer(&self, pull: &PullId) -> Option<circular_types::pull::PullViewer> {
+        self.pending.viewer(&self.replica, pull)
+    }
+
+    /// Reads the caller's viewer of `pull` from GitHub. Without a working token it notes so,
+    /// for the sign-in banner, rather than ending the session.
+    pub fn read_viewer(&mut self, pull: &PullId, cx: &mut Context<Self>) {
+        let (client, ws, pull) = (self.client.clone(), self.id.clone(), pull.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.pull_viewer(&ws, &pull).await;
+            let _ = this.update(cx, |w, cx| {
+                match result {
+                    Ok(v) => {
+                        w.token_missing = false;
+                        if w.replica.put_viewer(v) {
+                            w.pending.settle(&w.replica);
+                        }
+                    }
+                    Err(e) if e.is(circular_types::codes::Code::UserTokenMissing) => w.token_missing = true,
+                    Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Notes what a failed review write says about the session: `None` when there is
+    /// nothing more to say, as when the token is gone and the banner shows.
+    fn pull_failure(&mut self, e: circular_client::Error, cx: &mut Context<Self>) -> Option<circular_client::Error> {
+        if e.is(circular_types::codes::Code::UserTokenMissing) {
+            self.token_missing = true;
+            return Some(e);
+        }
+        if Session::expire(&e, cx) {
+            return None;
+        }
+        Some(e)
+    }
+
+    /// Sends `edit` to `pull`, showing it at once (D103). The answer lands in the replica; a
+    /// failure rolls the overlay back and is answered for the caller to show.
+    pub fn pull_write(&mut self, pull: &PullId, edit: circular_client::PullEdit, cx: &mut Context<Self>) -> PullWrite {
+        let now = crate::platform::now();
+        let Some(pending) = self.pending.apply_pull(&self.replica, pull, edit.clone(), &self.me, now) else {
+            return Task::ready(Err(None));
+        };
+        cx.notify();
+        let (client, ws, pull) = (self.client.clone(), self.id.clone(), pull.clone());
+        cx.spawn(async move |this, cx| {
+            let result = client.pull_edit(&ws, &pull, &edit).await;
+            this.update(cx, |w, cx| {
+                w.pending.resolve_pull(pending, result.as_ref());
+                let out = match result {
+                    Ok(r) => {
+                        w.token_missing = false;
+                        w.replica.put_pull_write(r.clone());
+                        Ok(r)
+                    }
+                    Err(e) => Err(w.pull_failure(e, cx)),
+                };
+                w.pending.settle(&w.replica);
+                cx.notify();
+                out
+            })
+            .unwrap_or(Err(None))
+        })
+    }
+
+    /// [`pull_write`](Self::pull_write), with a failure said in a toast: "Couldn't {what}: …".
+    pub fn pull_edit(&mut self, pull: &PullId, edit: circular_client::PullEdit, what: &'static str, cx: &mut Context<Self>) {
+        let task = self.pull_write(pull, edit, cx);
+        cx.spawn(async move |_, cx| {
+            if let Err(Some(e)) = task.await {
+                cx.update(|cx| Toasts::push(StateTone::Failure, format!("Couldn't {what}: {e}"), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Replaces the text of the caller's review comment `comment`, a draft's or a posted
+    /// one's. The new text shows at once; a failure puts the old one back.
+    pub fn edit_review_comment(&mut self, pull: &PullId, comment: &str, body: String, cx: &mut Context<Self>) -> PullWrite {
+        self.comment_edits.edited.insert(comment.to_owned(), body.clone());
+        cx.notify();
+        let (client, ws, pull, id) = (self.client.clone(), self.id.clone(), pull.clone(), comment.to_owned());
+        cx.spawn(async move |this, cx| {
+            let result = client.edit_review_comment(&ws, &pull, &id.clone().into(), &body).await;
+            this.update(cx, |w, cx| {
+                // GitHub's answer holds the text now, as it holds it.
+                w.comment_edits.edited.remove(&id);
+                let out = match result {
+                    Ok(r) => {
+                        w.replica.put_pull_write(r.clone());
+                        Ok(r)
+                    }
+                    Err(e) => Err(w.pull_failure(e, cx)),
+                };
+                w.pending.settle(&w.replica);
+                cx.notify();
+                out
+            })
+            .unwrap_or(Err(None))
+        })
+    }
+
+    /// Deletes the caller's review comment `comment`, a draft or a posted one. It goes at
+    /// once; a failure brings it back.
+    pub fn delete_review_comment(&mut self, pull: &PullId, comment: &str, cx: &mut Context<Self>) -> PullWrite {
+        self.comment_edits.deleted.insert(comment.to_owned());
+        cx.notify();
+        let (client, ws, pull, id) = (self.client.clone(), self.id.clone(), pull.clone(), comment.to_owned());
+        cx.spawn(async move |this, cx| {
+            let result = client.delete_review_comment(&ws, &pull, &id.clone().into()).await;
+            this.update(cx, |w, cx| {
+                let out = match result {
+                    Ok(r) => {
+                        w.replica.put_pull_write(r.clone());
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        w.comment_edits.deleted.remove(&id);
+                        Err(w.pull_failure(e, cx))
+                    }
+                };
+                w.settle_comments();
+                w.pending.settle(&w.replica);
+                cx.notify();
+                out
+            })
+            .unwrap_or(Err(None))
+        })
+    }
+
+    /// Forgets deletions the replica has caught up with: the comment is gone from it and
+    /// from the caller's drafts.
+    fn settle_comments(&mut self) {
+        if self.comment_edits.deleted.is_empty() {
+            return;
+        }
+        let drafts: std::collections::HashSet<String> = self
+            .replica
+            .viewers
+            .values()
+            .filter_map(|v| v.spec.pending.as_ref())
+            .flat_map(|p| p.threads.iter().map(|t| t.id.clone()).chain(p.replies.iter().map(|r| r.id.clone())))
+            .collect();
+        let replica = &self.replica;
+        self.comment_edits
+            .deleted
+            .retain(|id| drafts.contains(id) || replica.review_comments.contains_key(&id.clone().into()));
     }
 }

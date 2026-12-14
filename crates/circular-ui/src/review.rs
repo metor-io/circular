@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::route::{IssuePath, PullView, PullsTab, Route};
 
 pub mod changes;
+pub mod thread;
 
 /// What the Open tab's rows group by (plan 17 §3.2).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -90,12 +91,14 @@ pub enum PullProp {
     Checks,
     Reviews,
     Threads,
+    /// How many files the caller marked viewed, amber when some changed since.
+    Viewed,
     Merge,
     Updated,
 }
 
 impl PullProp {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::State,
         Self::Key,
         Self::Stack,
@@ -104,6 +107,7 @@ impl PullProp {
         Self::Checks,
         Self::Reviews,
         Self::Threads,
+        Self::Viewed,
         Self::Merge,
         Self::Updated,
     ];
@@ -118,6 +122,7 @@ impl PullProp {
             Self::Checks => "Checks",
             Self::Reviews => "Reviews",
             Self::Threads => "Unresolved threads",
+            Self::Viewed => "Viewed",
             Self::Merge => "Merge",
             Self::Updated => "Updated",
         }

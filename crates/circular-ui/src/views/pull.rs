@@ -2,14 +2,18 @@
 //! Overview and Changes selector, a main column laid out as the issue page's, and the
 //! properties column on the right.
 //!
-//! Phase A reads: the title, body and properties are shown, not edited, and the only write is
-//! a conversation comment. Opening the view opens the pull request on the watch and reads its
+//! The title and description edit in place (D175), the properties have pickers, and the pending
+//! review has its pill and submit card. Opening the view opens the pull request on the watch and reads its
 //! detail; closing it lets both go.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use circular_client::Replica;
+use circular_client::{PullEdit, Replica};
+use circular_types::codes::Code;
+use circular_types::review::{PullPatch, PullStateChange, ReviewerSet, ReviewersEdit};
+use circular_types::write::{BodyEdit, SetEdit};
+use circular_types::{LabelId, MilestoneId, TeamId};
 use circular_types::api::PullChecks;
 use circular_types::live::CheckState;
 use circular_types::pull::{CheckSummary, PullHead, PullState, ReviewState, Reviewer};
@@ -19,7 +23,7 @@ use gpui::{
     KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use metor_gpui::{
-    Avatar, CONTROL_HEIGHT, CONTROL_RADIUS, DialogButton, Editor, Icon, LinkHandler, StateTone,
+    Avatar, Banner, CONTROL_HEIGHT, CONTROL_RADIUS, DialogButton, Editor, Icon, Inspector, LinkHandler, StateTone,
     TextField, TextFieldHost, Theme, Toasts, TooltipText, primary_modifier, state_badge, theme,
 };
 
@@ -36,6 +40,8 @@ use crate::views::common::{
     release_outside, selector, status_icon,
 };
 use crate::views::list::{issue_path, issue_route};
+use crate::views::menu::{self, Choice, Kind, Leading, Pick};
+use crate::views::review_bar::ReviewBar;
 use crate::workspace::WorkspaceState;
 
 /// Where the view is shown.
@@ -77,8 +83,16 @@ pub struct PullPage {
     last: Option<Object<PullHead>>,
     detail: Load,
     checks: Option<Result<PullChecks, String>>,
-    /// The body, read-only: the editor's idle layout (D175 makes it editable in phase C).
+    /// The description: its idle layout, and the editor while it is edited (D175).
     body: Editor,
+    editing: Option<Editing>,
+    edit_focus: FocusHandle,
+    edit_blur: Option<Subscription>,
+    /// A description save that met a change on GitHub.
+    conflict: Option<Conflict>,
+    menu: Option<Entity<Inspector>>,
+    /// The pending review's pill and submit card.
+    review_bar: Entity<ReviewBar>,
     /// Reviews' and comments' bodies, by object id, laid out as the body is.
     readers: HashMap<String, Editor>,
     links: LinkHandler,
@@ -123,6 +137,7 @@ impl PullPage {
         let links = link_handler(&workspace, &slug);
         let mut body = Editor::new("No description.", cx).with_scale(PROSE);
         body.on_link(links.clone());
+        let review_bar = cx.new(|cx| ReviewBar::new(workspace.clone(), slug.clone(), pull.clone(), home.clone(), cx));
         let mut page = Self {
             workspace,
             slug,
@@ -134,6 +149,12 @@ impl PullPage {
             detail: Load::Loading,
             checks: None,
             body,
+            editing: None,
+            edit_focus: cx.focus_handle(),
+            edit_blur: None,
+            conflict: None,
+            menu: None,
+            review_bar,
             readers: HashMap::new(),
             links,
             composer: Editor::new("Leave a comment…", cx).with_scale(PROSE),
@@ -226,6 +247,11 @@ impl PullPage {
         }
     }
 
+    /// The pending review's pill and submit card.
+    pub fn review_bar(&self) -> &Entity<ReviewBar> {
+        &self.review_bar
+    }
+
     /// Changes, once it has been shown.
     pub fn changes(&self) -> Option<&Entity<Changes>> {
         self.changes.as_ref()
@@ -263,8 +289,13 @@ impl PullPage {
     }
 
     /// Does `action`. Returns whether the view could.
-    pub fn act(&mut self, action: Action, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match action {
+            Action::SubmitReview => self.review_bar.update(cx, |b, cx| b.toggle(window, cx)),
+            Action::Reviewers => self.open_reviewers(None, window, cx),
+            Action::EditDescription if matches!(self.view, PullView::Overview) => self.edit_body(None, window, cx),
+            Action::Edit(crate::views::fields::Field::Assignees) => self.open_field(PullField::Assignees, None, window, cx),
+            Action::Edit(crate::views::fields::Field::Labels) => self.open_field(PullField::Labels, None, window, cx),
             Action::Tab(ix) => {
                 let view = if ix == 0 { PullView::Overview } else { PullView::Changes(Default::default()) };
                 self.show(view, cx);
@@ -415,6 +446,11 @@ impl PullPage {
                 .text_color(theme.text_secondary)
                 .children(path.map(|p| format!("{}/{}#{}", p.owner, p.repo, p.number))),
         };
+        let ready = {
+            let w = self.workspace.read(cx);
+            let shown = w.pending.pull(&w.replica, &head.id).map(|(h, _)| h);
+            shown.is_some_and(|h| h.draft && h.state == PullState::Open && h.author.as_ref() == Some(&w.me))
+        };
         let changes = format!("Changes {}", head.spec.changed_files);
         let chosen = usize::from(matches!(self.view, PullView::Changes(_)) && self.mode == PullMode::Page);
         let tabs = selector("pull-view", &["Overview", &changes], Some(chosen), {
@@ -438,6 +474,11 @@ impl PullPage {
             .border_color(theme.border_primary)
             .child(place.flex_1().min_w_0().text_size(px(TEXT)))
             .child(tabs)
+            .when(ready, |row| {
+                row.child(DialogButton::new("ready-for-review", "Ready for review", None).on_click(cx.listener(|v, _, _, cx| {
+                    v.patch(PullPatch { draft: Some(false), ..Default::default() }, "mark it ready for review", cx)
+                })))
+            })
             .child(
                 div()
                     .id("open-github")
@@ -458,6 +499,9 @@ impl PullPage {
                     })
                     .child("GitHub"),
             )
+            .child(icon_action("pull-more", Icon::VerticalChevrons, "More", cx).on_click(cx.listener(|v, e: &gpui::ClickEvent, window, cx| {
+                v.open_more(Some(e.position()), window, cx)
+            })))
             .child(icon_action("copy-link", Icon::Link, "Copy link", cx).on_click(move |_, _, cx| {
                 if let Some(link) = &link {
                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
@@ -856,12 +900,17 @@ impl PullPage {
     }
 
     /// The properties column: reviewers, checks, what it closes, assignees and labels.
-    fn render_properties(&self, head: &PullHead, cx: &App) -> AnyElement {
+    fn render_properties(&self, head: &PullHead, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
+        let can = self.can_update(cx);
+        let h_reviewers = self.edit_heading("Reviewers", "edit-reviewers", None, true, cx);
+        let h_assignees = self.edit_heading("Assignees", "edit-assignees", Some(PullField::Assignees), can, cx).mt(px(12.0));
+        let h_labels = self.edit_heading("Labels", "edit-labels", Some(PullField::Labels), can, cx).mt(px(12.0));
+        let h_milestone = self.edit_heading("Milestone", "edit-milestone", Some(PullField::Milestone), can, cx).mt(px(12.0));
         let replica = &self.workspace.read(cx).replica;
         let mut col = div().flex().flex_col().gap(px(2.0)).text_size(px(TEXT));
 
-        col = col.child(heading("Reviewers", &theme));
+        col = col.child(h_reviewers);
         let reviewers = review::reviewers(head);
         if reviewers.is_empty() {
             col = col.child(muted_row("No reviewers", &theme));
@@ -944,7 +993,7 @@ impl PullPage {
             }
         }
 
-        col = col.child(heading("Assignees", &theme).mt(px(12.0)));
+        col = col.child(h_assignees);
         if head.assignees.is_empty() {
             col = col.child(muted_row("No one", &theme));
         }
@@ -963,7 +1012,7 @@ impl PullPage {
             );
         }
 
-        col = col.child(heading("Labels", &theme).mt(px(12.0)));
+        col = col.child(h_labels);
         let labels: Vec<AnyElement> = head
             .labels
             .iter()
@@ -975,18 +1024,19 @@ impl PullPage {
         } else {
             col = col.child(div().flex().flex_row().flex_wrap().gap(px(4.0)).px(px(8.0)).children(labels));
         }
-        if let Some(m) = head.milestone.as_ref().and_then(|m| replica.milestones.get(m)) {
-            col = col
-                .child(heading("Milestone", &theme).mt(px(12.0)))
-                .child(div().px(px(8.0)).text_color(theme.text_primary).child(m.spec.title.clone()));
-        }
+        col = col.child(h_milestone);
+        col = match head.milestone.as_ref().and_then(|m| replica.milestones.get(m)) {
+            Some(m) => col.child(div().px(px(8.0)).text_color(theme.text_primary).child(m.spec.title.clone())),
+            None => col.child(muted_row("None", &theme)),
+        };
         col.into_any_element()
     }
 
     /// The properties column, sliding with `open` (0 shut, 1 open).
-    fn render_properties_column(&self, head: &PullHead, open: f32, cx: &App) -> Option<AnyElement> {
+    fn render_properties_column(&self, head: &PullHead, open: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = theme(cx);
-        (open > 0.0).then(|| {
+        let properties = (open > 0.0).then(|| self.render_properties(head, cx));
+        properties.map(|properties| {
             let inner = div()
                 .id("pull-properties")
                 .w(px(280.0))
@@ -997,7 +1047,7 @@ impl PullPage {
                 .border_color(theme.border_primary)
                 .bg(theme.bg_secondary)
                 .p(px(12.0))
-                .child(self.render_properties(head, cx));
+                .child(properties);
             div().flex_none().h_full().w(px(280.0 * open)).overflow_hidden().child(inner).into_any_element()
         })
     }
@@ -1005,7 +1055,11 @@ impl PullPage {
 
 impl TextFieldHost for PullPage {
     fn text_field(&mut self) -> Option<&mut TextField> {
-        self.composing.then_some(&mut self.composer.field)
+        match &mut self.editing {
+            Some(Editing::Title(field)) => Some(field),
+            Some(Editing::Body { .. }) => Some(&mut self.body.field),
+            None => self.composing.then_some(&mut self.composer.field),
+        }
     }
 
     fn text_field_changed(&mut self, cx: &mut Context<Self>) {
@@ -1031,6 +1085,13 @@ impl Render for PullPage {
                 .child("This pull request isn't in the workspace's review repos.")
                 .into_any_element();
         };
+        // Writes in flight show at once (D103).
+        let (head, shown_body) = match self.shown(cx) {
+            Some((spec, body)) => (Object { spec, ..head }, body),
+            None => (head, None),
+        };
+        let banner = self.render_token_banner(cx);
+        let review_bar = (self.mode == PullMode::Page).then(|| self.review_bar.clone());
         let header = self.render_header(&head, cx);
         if matches!(self.view, PullView::Changes(_)) && self.mode == PullMode::Page {
             if self.changes.is_none() {
@@ -1043,7 +1104,9 @@ impl Render for PullPage {
                 .size_full()
                 .flex()
                 .flex_col()
+                .relative()
                 .child(header)
+                .children(banner)
                 .child(
                     div()
                         .flex_1()
@@ -1053,16 +1116,11 @@ impl Render for PullPage {
                         .child(div().flex_1().min_w_0().h_full().children(self.changes.clone()))
                         .children(properties),
                 )
+                .children(review_bar)
                 .into_any_element();
         }
-        let body_text = self.workspace.read(cx).replica.pull_bodies.get(&self.pull).map(|(_, b)| b.clone());
-        let body: AnyElement = match (&body_text, &self.detail) {
-            (Some(text), _) => {
-                if self.body.field.text != *text {
-                    self.body.field.set_text(text.clone());
-                }
-                div().id("pull-body").child(self.body.idle_element(|_, _, _, _| {})).into_any_element()
-            }
+        let body: AnyElement = match (&shown_body, &self.detail) {
+            (Some(text), _) => self.render_body(text, cx),
             (None, Load::Failed(e)) => {
                 let e = e.clone();
                 div()
@@ -1082,12 +1140,7 @@ impl Render for PullPage {
             }
             (None, _) => div().text_color(theme.text_tertiary).child("Loading…").into_any_element(),
         };
-        let title = div()
-            .id("title")
-            .text_size(px(TITLE))
-            .line_height(px(TITLE_LINE))
-            .text_color(if head.spec.draft { theme.text_secondary } else { theme.text_primary })
-            .child(SharedString::from(head.spec.title.clone()));
+        let title = self.render_title(&head.spec, cx);
         let byline = self.render_byline(&head.spec, cx);
         let stack = self.render_stack(&head.spec, cx);
         let merge = self.render_merge_card(&head.spec, cx);
@@ -1138,7 +1191,9 @@ impl Render for PullPage {
             .flex()
             .flex_col()
             .child(header)
+            .children(banner)
             .child(div().flex_1().min_h_0().flex().flex_row().child(main).children(properties))
+            .children(review_bar)
             .into_any_element()
     }
 }
@@ -1398,4 +1453,527 @@ fn reader(readers: &mut HashMap<String, Editor>, links: &LinkHandler, key: &str,
         reader.field.set_text(text);
     }
     reader.idle_element(|_, _, _, _| {}).into_any_element()
+}
+
+/// What of the Overview is being edited in place (plan 17 §4, D175).
+enum Editing {
+    Title(Box<TextField>),
+    /// The description, in `self.body`, with the text it was opened on.
+    Body { base: String },
+}
+
+/// Editing the pull request (plan 17 §4): the title and description in place, its state, and
+/// the properties' pickers. Every write shows at once and rolls back on failure (D103).
+impl PullPage {
+    /// The head and body as shown: the replica's with writes in flight applied.
+    fn shown(&self, cx: &App) -> Option<(PullHead, Option<String>)> {
+        let w = self.workspace.read(cx);
+        w.pending.pull(&w.replica, &self.pull)
+    }
+
+    /// Whether the caller may edit the pull request; assumed until the viewer is read.
+    fn can_update(&self, cx: &App) -> bool {
+        self.workspace.read(cx).viewer(&self.pull).is_none_or(|v| v.can.update)
+    }
+
+    fn start_edit(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = Some(editing);
+        self.edit_focus.focus(window, cx);
+        self.edit_blur = Some(cx.on_blur(&self.edit_focus, window, |view, window, cx| view.commit(window, cx)));
+        cx.notify();
+    }
+
+    fn stop_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.edit_blur = None;
+        if self.edit_focus.is_focused(window) {
+            self.home.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Edits the title in place.
+    pub fn edit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((head, _)) = self.shown(cx) else {
+            return;
+        };
+        if !self.can_update(cx) {
+            return;
+        }
+        // Multiline so a long title wraps as it does when shown; Enter still saves it.
+        let mut field = TextField::new("Title", cx).font_size(px(TITLE)).multiline();
+        crate::views::common::fill(&mut field, &head.title);
+        self.start_edit(Editing::Title(Box::new(field)), window, cx);
+    }
+
+    /// `E`: edits the description in place, with the caret at `at` or the end. It is edited
+    /// alone, from the text shown (D175).
+    pub fn edit_body(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_update(cx) || self.editing.is_some() {
+            return;
+        }
+        let Some((_, Some(text))) = self.shown(cx) else {
+            return;
+        };
+        if self.body.field.text != text {
+            self.body.field.set_text(text.clone());
+        }
+        let at = at.unwrap_or(text.len());
+        self.body.field.press(at, 1, false);
+        self.body.field.release();
+        self.start_edit(Editing::Body { base: text }, window, cx);
+    }
+
+    /// Ends the edit, saving what changed (CLAUDE.md: leaving keeps what was typed).
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        self.stop_edit(window, cx);
+        let shown = self.shown(cx);
+        match editing {
+            Editing::Title(field) => {
+                let title = field.text.replace('\n', " ").trim().to_owned();
+                if !title.is_empty() && shown.is_some_and(|(h, _)| h.title != title) {
+                    self.patch(PullPatch { title: Some(title), ..Default::default() }, "save the title", cx);
+                }
+            }
+            Editing::Body { base } => {
+                let prose = self.body.field.text.clone();
+                if prose != base {
+                    self.save_body(base, prose, cx);
+                }
+            }
+        }
+    }
+
+    /// Saves the description against `base`. GitHub's text having moved on since is a
+    /// conflict: the editor opens again on what was typed, with GitHub's beside it.
+    fn save_body(&mut self, base: String, prose: String, cx: &mut Context<Self>) {
+        self.conflict = None;
+        let pull = self.pull.clone();
+        let edit = PullEdit::Patch(PullPatch { body: Some(BodyEdit { base, prose: prose.clone() }), ..Default::default() });
+        let task = self.workspace.update(cx, |w, cx| w.pull_write(&pull, edit, cx));
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                let Err(Some(e)) = result else {
+                    return;
+                };
+                let theirs = match &e {
+                    circular_client::Error::Api { error, .. } if e.is(Code::EditConflict) => {
+                        error.details.get("prose").and_then(|p| p.as_str()).map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                match theirs {
+                    Some(theirs) => {
+                        view.conflict = Some(Conflict { theirs, mine: prose });
+                        Toasts::push(StateTone::Queued, "The description changed on GitHub while you edited it", cx);
+                    }
+                    None => {
+                        Toasts::push(StateTone::Failure, format!("Couldn't save the description: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Settles a conflict: keep what was typed over GitHub's text, or take GitHub's.
+    fn settle_conflict(&mut self, mine: bool, cx: &mut Context<Self>) {
+        let Some(c) = self.conflict.take() else {
+            return;
+        };
+        if mine {
+            self.save_body(c.theirs, c.mine, cx);
+        }
+        cx.notify();
+    }
+
+    fn patch(&mut self, patch: PullPatch, what: &'static str, cx: &mut Context<Self>) {
+        let pull = self.pull.clone();
+        self.workspace.update(cx, |w, cx| w.pull_edit(&pull, PullEdit::Patch(patch), what, cx));
+    }
+
+    fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        hold_key(event, cx);
+        let ks = &event.keystroke;
+        let title = matches!(self.editing, Some(Editing::Title(_)));
+        if ks.key == "escape" || (ks.key == "enter" && (title || primary_modifier(&ks.modifiers))) {
+            self.commit(window, cx);
+            return;
+        }
+        let handled = match &mut self.editing {
+            Some(Editing::Title(field)) => field.handle_key_down(event, cx),
+            Some(Editing::Body { .. }) => self.body.handle_key_down(event, cx),
+            None => false,
+        };
+        if handled {
+            cx.notify();
+        }
+    }
+
+    /// The header's "…": draft and ready, close and reopen, the branch, GitHub.
+    fn open_more(&mut self, at: Option<gpui::Point<gpui::Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((head, _)) = self.shown(cx) else {
+            return;
+        };
+        let can = self.can_update(cx);
+        let mut choices = Vec::new();
+        if can && head.state == PullState::Open {
+            choices.push(match head.draft {
+                true => Choice::new("ready", "Ready for review"),
+                false => Choice::new("draft", "Convert to draft"),
+            });
+            choices.push(Choice::new("close", "Close pull request"));
+        }
+        if can && head.state == PullState::Closed {
+            choices.push(Choice::new("reopen", "Reopen pull request"));
+        }
+        choices.push(Choice::new("branch", "Copy branch name"));
+        choices.push(Choice::new("github", "Open on GitHub"));
+        let spec = menu::Spec { kind: Kind::One, placeholder: "", at };
+        let branch = head.head.name.clone();
+        self.menu = Some(menu::open(
+            choices,
+            spec,
+            move |view: &mut Self, pick, _, cx| {
+                let Pick::Chose(id) = pick else {
+                    return;
+                };
+                let patch = |p: PullPatch| Some(p);
+                let (p, what) = match id.as_ref() {
+                    "ready" => (patch(PullPatch { draft: Some(false), ..Default::default() }), "mark it ready for review"),
+                    "draft" => (patch(PullPatch { draft: Some(true), ..Default::default() }), "convert it to a draft"),
+                    "close" => (patch(PullPatch { state: Some(PullStateChange::Closed), ..Default::default() }), "close it"),
+                    "reopen" => (patch(PullPatch { state: Some(PullStateChange::Open), ..Default::default() }), "reopen it"),
+                    "branch" => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+                        Toasts::push(StateTone::Success, "Copied the branch name", cx);
+                        (None, "")
+                    }
+                    "github" => {
+                        if let Some(p) = review::pull_path(&view.workspace.read(cx).replica, &view.pull) {
+                            platform::open_tab(&format!("https://github.com/{}/{}/pull/{}", p.owner, p.repo, p.number));
+                        }
+                        (None, "")
+                    }
+                    _ => (None, ""),
+                };
+                if let Some(p) = p {
+                    view.patch(p, what, cx);
+                }
+            },
+            |view: &mut Self, id, _, cx| {
+                if view.menu.as_ref().is_some_and(|m| m.entity_id() == id) {
+                    view.menu = None;
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    /// The reviewers picker (plan 17 §6.6): users and teams, requested ones checked.
+    pub fn open_reviewers(&mut self, at: Option<gpui::Point<gpui::Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((head, _)) = self.shown(cx) else {
+            return;
+        };
+        let w = self.workspace.read(cx);
+        let requested: Vec<&Reviewer> = head.requests.iter().map(|r| &r.reviewer).collect();
+        let mut users: Vec<_> = w.replica.users.values().filter(|u| head.author.as_ref() != Some(&u.id)).collect();
+        users.sort_by(|a, b| a.spec.login.cmp(&b.spec.login));
+        let mut choices: Vec<Choice> = users
+            .into_iter()
+            .map(|u| {
+                let on = requested.iter().any(|r| matches!(r, Reviewer::User(id) if *id == u.id));
+                Choice::new(format!("u:{}", u.id), u.spec.login.clone())
+                    .section("People")
+                    .leading(Leading::Avatar(Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone())))
+                    .checked(on)
+            })
+            .collect();
+        // Teams aren't mirrored: those the workspace names and those already asked anywhere.
+        let mut teams: Vec<(TeamId, String)> = Vec::new();
+        if let Some(access) = w.replica.workspace.as_ref().map(|ws| &ws.spec.access) {
+            teams.extend([&access.members_team, &access.admins_team].into_iter().flatten().map(|t| (t.id.clone(), t.slug.clone())));
+        }
+        for p in w.replica.pulls.values() {
+            for r in &p.spec.requests {
+                if let Reviewer::Team { id, slug } = &r.reviewer {
+                    teams.push((id.clone(), slug.clone()));
+                }
+            }
+        }
+        teams.sort_by(|a, b| a.1.cmp(&b.1));
+        teams.dedup_by(|a, b| a.0 == b.0);
+        choices.extend(teams.into_iter().map(|(id, slug)| {
+            let on = requested.iter().any(|r| matches!(r, Reviewer::Team { id: t, .. } if *t == id));
+            Choice::new(format!("t:{id}:{slug}"), format!("@{slug}")).section("Teams").checked(on)
+        }));
+        let spec = menu::Spec { kind: Kind::Several, placeholder: "Request a review…", at };
+        self.menu = Some(menu::open(
+            choices,
+            spec,
+            |view: &mut Self, pick, _, cx| {
+                let Pick::Toggled(id, on) = pick else {
+                    return;
+                };
+                let mut set = ReviewerSet::default();
+                if let Some(u) = id.strip_prefix("u:") {
+                    set.users.push(UserId::from(u.to_owned()));
+                } else if let Some(t) = id.strip_prefix("t:") {
+                    let team = t.split(':').next().unwrap_or_default();
+                    set.teams.push(TeamId::from(team.to_owned()));
+                }
+                let edit = match on {
+                    true => ReviewersEdit { add: set, remove: ReviewerSet::default() },
+                    false => ReviewersEdit { add: ReviewerSet::default(), remove: set },
+                };
+                let pull = view.pull.clone();
+                view.workspace.update(cx, |w, cx| w.pull_edit(&pull, PullEdit::Reviewers(edit), "change the reviewers", cx));
+            },
+            |view: &mut Self, id, _, cx| {
+                if view.menu.as_ref().is_some_and(|m| m.entity_id() == id) {
+                    view.menu = None;
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    /// The assignees, labels or milestone picker, as the issue page's (plan 17 §4.2).
+    pub fn open_field(&mut self, field: PullField, at: Option<gpui::Point<gpui::Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((head, _)) = self.shown(cx) else {
+            return;
+        };
+        let w = self.workspace.read(cx);
+        let (choices, kind, placeholder) = match field {
+            PullField::Assignees => {
+                let mut users: Vec<_> = w.replica.users.values().collect();
+                users.sort_by(|a, b| a.spec.login.cmp(&b.spec.login));
+                let choices = users
+                    .into_iter()
+                    .map(|u| {
+                        Choice::new(u.id.to_string(), u.spec.login.clone())
+                            .leading(Leading::Avatar(Avatar::new(u.spec.login.clone()).url(u.spec.avatar_url.clone())))
+                            .checked(head.assignees.contains(&u.id))
+                    })
+                    .collect();
+                (choices, Kind::Several, "Assign to…")
+            }
+            PullField::Labels => {
+                let mut labels: Vec<_> = w.replica.labels.values().filter(|l| l.spec.repo == head.repo).collect();
+                labels.sort_by_key(|l| l.spec.name.to_lowercase());
+                let choices = labels
+                    .into_iter()
+                    .map(|l| {
+                        Choice::new(l.id.to_string(), l.spec.name.clone())
+                            .leading(Leading::Swatch(option_color(&l.spec.color)))
+                            .checked(head.labels.contains(&l.id))
+                    })
+                    .collect();
+                (choices, Kind::Several, "Add labels…")
+            }
+            PullField::Milestone => {
+                let mut ms: Vec<_> = w.replica.milestones.values().filter(|m| m.spec.repo == head.repo).collect();
+                ms.sort_by(|a, b| a.spec.title.cmp(&b.spec.title));
+                let choices = std::iter::once(Choice::new("none", "No milestone").checked(head.milestone.is_none()))
+                    .chain(ms.into_iter().map(|m| {
+                        Choice::new(m.id.to_string(), m.spec.title.clone()).checked(head.milestone.as_ref() == Some(&m.id))
+                    }))
+                    .collect();
+                (choices, Kind::One, "Set milestone…")
+            }
+        };
+        let spec = menu::Spec { kind, placeholder, at };
+        self.menu = Some(menu::open(
+            choices,
+            spec,
+            move |view: &mut Self, pick, _, cx| {
+                let (patch, what) = match (field, pick) {
+                    (PullField::Assignees, Pick::Toggled(id, on)) => {
+                        let user = vec![UserId::from(id.to_string())];
+                        let edit = if on { SetEdit::Change { add: user, remove: vec![] } } else { SetEdit::Change { add: vec![], remove: user } };
+                        (PullPatch { assignees: Some(edit), ..Default::default() }, "change the assignees")
+                    }
+                    (PullField::Labels, Pick::Toggled(id, on)) => {
+                        let label = vec![LabelId::from(id.to_string())];
+                        let edit = if on { SetEdit::Change { add: label, remove: vec![] } } else { SetEdit::Change { add: vec![], remove: label } };
+                        (PullPatch { labels: Some(edit), ..Default::default() }, "change the labels")
+                    }
+                    (PullField::Milestone, Pick::Chose(id)) => {
+                        let m = (id.as_ref() != "none").then(|| MilestoneId::from(id.to_string()));
+                        (PullPatch { milestone: Some(m), ..Default::default() }, "set the milestone")
+                    }
+                    _ => return,
+                };
+                view.patch(patch, what, cx);
+            },
+            |view: &mut Self, id, _, cx| {
+                if view.menu.as_ref().is_some_and(|m| m.entity_id() == id) {
+                    view.menu = None;
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    /// The title, edited in place: the same size, line height and wrapping as shown.
+    fn render_title(&self, head: &PullHead, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        if let Some(Editing::Title(field)) = &self.editing {
+            return release_outside(div(), &self.edit_focus)
+                .id("title-editor")
+                .cursor_text()
+                .track_focus(&self.edit_focus)
+                .on_key_down(cx.listener(Self::on_edit_key))
+                .child(field.input_element(&self.edit_focus, cx.entity().downgrade()))
+                .into_any_element();
+        }
+        let can = self.can_update(cx);
+        div()
+            .id("title")
+            .text_size(px(TITLE))
+            .line_height(px(TITLE_LINE))
+            .text_color(if head.draft { theme.text_secondary } else { theme.text_primary })
+            .when(can, |d| d.cursor_text().on_click(cx.listener(|view, _, window, cx| view.edit_title(window, cx))))
+            .child(SharedString::from(head.title.clone()))
+            .into_any_element()
+    }
+
+    /// The description: idle, a press edits it where pressed; while a conflict stands,
+    /// GitHub's text sits beside what was typed.
+    fn render_body(&mut self, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx);
+        let editing = matches!(self.editing, Some(Editing::Body { .. }));
+        if !editing && self.body.field.text != text {
+            self.body.field.set_text(text.to_owned());
+        }
+        let body: AnyElement = if editing {
+            release_outside(div(), &self.edit_focus)
+                .id("pull-body")
+                .cursor_text()
+                .track_focus(&self.edit_focus)
+                .on_key_down(cx.listener(Self::on_edit_key))
+                .child(self.body.input_element(&self.edit_focus, cx.entity().downgrade()))
+                .into_any_element()
+        } else {
+            let view = cx.entity().downgrade();
+            let can = self.can_update(cx);
+            div()
+                .id("pull-body")
+                .when(can, |d| d.cursor_text())
+                .child(self.body.idle_element(move |offset, _, window, cx| {
+                    if can {
+                        let _ = view.update(cx, |v, cx| v.edit_body(Some(offset), window, cx));
+                    }
+                }))
+                .into_any_element()
+        };
+        let Some(c) = &self.conflict else {
+            return body;
+        };
+        let theirs = reader(&mut self.readers, &self.links, "conflict-theirs", &c.theirs.clone(), cx);
+        let mine = reader(&mut self.readers, &self.links, "conflict-mine", &c.mine.clone(), cx);
+        let side = |label: &'static str, content: AnyElement| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(SMALL)).text_color(theme.text_secondary).child(label))
+                .child(content)
+        };
+        card(&theme)
+            .border_color(theme.state_color(StateTone::Queued))
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(theme.state_color(StateTone::Queued))
+                    .child("The description changed on GitHub while you edited it. Yours isn't saved."),
+            )
+            .child(div().flex().flex_row().gap(px(16.0)).child(side("Yours", mine)).child(side("GitHub's", theirs)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(DialogButton::new("use-theirs", "Use GitHub's", None).on_click(cx.listener(|v, _, _, cx| v.settle_conflict(false, cx))))
+                    .child(DialogButton::new("keep-mine", "Keep mine", Some(StateTone::Success)).on_click(cx.listener(|v, _, _, cx| v.settle_conflict(true, cx)))),
+            )
+            .into_any_element()
+    }
+
+    /// The banner shown once a write or read found no GitHub token for the caller.
+    fn render_token_banner(&self, cx: &App) -> Option<AnyElement> {
+        token_banner(&self.workspace, cx)
+    }
+}
+
+/// What was typed and GitHub's text, when a description save met a change on GitHub.
+struct Conflict {
+    theirs: String,
+    mine: String,
+}
+
+/// A property of a pull request with a picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullField {
+    Assignees,
+    Labels,
+    Milestone,
+}
+
+/// "Sign in to GitHub again" (plan 17 §8): reviewing writes as the caller, and their token is
+/// missing. `None` while it isn't known to be.
+pub fn token_banner(workspace: &Entity<WorkspaceState>, cx: &App) -> Option<AnyElement> {
+    if !workspace.read(cx).token_missing {
+        return None;
+    }
+    Some(
+        div()
+            .id("token-banner")
+            .flex_none()
+            .cursor_pointer()
+            .on_click(|_, _, cx| {
+                cx.update_global::<crate::session::Session, _>(|s, _| s.begin_sign_in(&platform::location()));
+            })
+            .child(Banner::new(
+                StateTone::Queued,
+                "Reviewing needs your GitHub sign-in, which Circular no longer holds. Click to sign in again.",
+            ))
+            .into_any_element(),
+    )
+}
+
+impl PullPage {
+    /// A properties heading with a picker behind it, when `can`: the reviewers' when `field`
+    /// is `None`.
+    fn edit_heading(&self, text: &'static str, id: &'static str, field: Option<PullField>, can: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = theme(cx);
+        let row = div().flex().flex_row().items_end().child(heading(text, &theme).flex_1());
+        if !can {
+            return row;
+        }
+        row.child(icon_action(id, Icon::Add, "Edit", cx).on_click(cx.listener(move |v, e: &gpui::ClickEvent, window, cx| {
+            let at = Some(e.position());
+            match field {
+                None => v.open_reviewers(at, window, cx),
+                Some(f) => v.open_field(f, at, window, cx),
+            }
+        })))
+    }
 }
