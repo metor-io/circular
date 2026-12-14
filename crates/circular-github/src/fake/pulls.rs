@@ -177,6 +177,8 @@ struct FakeReviewComment {
     commit: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// GitHub's `minimizedReason` once hidden.
+    minimized: Option<String>,
 }
 
 impl Prs {
@@ -370,6 +372,7 @@ impl FakeGitHub {
                 commit,
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         (thread, comment)
@@ -398,6 +401,7 @@ impl FakeGitHub {
                 commit,
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         comment
@@ -414,6 +418,15 @@ impl FakeGitHub {
     /// Marks a thread outdated, as a push past its lines does.
     pub fn outdate_pr_thread(&self, thread: &str) {
         self.lock().pr.threads.get_mut(thread).expect("thread").outdated = true;
+    }
+
+    /// Hides a review comment as a maintainer does, with GitHub's reason, such as `OUTDATED`.
+    pub fn minimize_pr_comment(&self, comment: &str, reason: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        let c = s.pr.comments.get_mut(comment).expect("review comment");
+        c.minimized = Some(reason.to_owned());
+        c.updated_at = now;
     }
 
     /// Deletes a review comment; a thread left empty goes too.
@@ -702,7 +715,7 @@ impl State {
     fn review_comment_json(&self, id: &str) -> Value {
         let c = &self.pr.comments[id];
         json!({"id": id, "body": c.body, "createdAt": c.created_at, "updatedAt": c.updated_at,
-            "isMinimized": false, "minimizedReason": null,
+            "isMinimized": c.minimized.is_some(), "minimizedReason": c.minimized,
             "author": self.actor(c.author.as_ref()),
             "commit": {"oid": c.commit}, "originalCommit": {"oid": c.commit},
             "pullRequestReview": c.review.as_ref().map(|r| json!({"id": r}))})

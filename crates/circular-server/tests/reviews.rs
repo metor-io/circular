@@ -458,3 +458,60 @@ async fn db_api_reviews_pull_patch(pool: PgPool) -> R {
     assert!(w.pull.spec.fields.is_open());
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_ai_reviewers_are_classified(pool: PgPool) -> R {
+    let mut env = with_reviews(pool).await;
+    let mut ws = env.root.workspace(&env.ws).await?.spec;
+    let reviews = ws.reviews.as_mut().unwrap();
+    reviews.ai_reviewers = vec!["acme-review".into()];
+    let u = UpdateWorkspace {
+        reviews: Some(reviews.clone()),
+        ..UpdateWorkspace::default()
+    };
+    env.root.update_workspace(&env.ws, &u).await?;
+    let pr = opened(&mut env, 80).await;
+    let rabbit = env.gh.add_bot("coderabbitai");
+    let ci = env.gh.add_bot("ci-helper");
+    let acme = env.gh.add_user("acme-review");
+    let bob = env.gh.add_user("bob");
+    for who in [&rabbit, &ci, &acme] {
+        env.gh.add_pr_review(pr.as_str(), who, "COMMENTED", "Notes");
+    }
+    let (_, hidden) = env.gh.add_pr_thread(pr.as_str(), None, &rabbit, "pr-80.txt", 1, "Nit: naming");
+    env.gh.minimize_pr_comment(&hidden, "OUTDATED");
+    let said = env.gh.add_comment(pr.as_str(), Some(&rabbit), "Summary of changes");
+    env.gh.minimize_comment(&said, "RESOLVED");
+    let payload = env.gh.pr_review_payload(pr.as_str(), "submitted");
+    env.deliver("pull_request_review", payload).await;
+    let payload = env.gh.pr_comment_payload(pr.as_str(), &said, "created");
+    env.deliver("issue_comment", payload).await;
+
+    // The snapshot serves each user's kind; the store keeps none.
+    let r = env.replica(&env.alice).await;
+    let kind = |id: &str| r.users[&UserId::from(id.to_owned())].spec.reviewer;
+    assert_eq!(kind(&rabbit), pull::ReviewerKind::Ai);
+    assert_eq!(kind(&ci), pull::ReviewerKind::Bot);
+    assert_eq!(kind(&acme), pull::ReviewerKind::Ai);
+    assert_eq!(r.reviewer_kind(&UserId::from(ci.clone())), pull::ReviewerKind::Bot);
+    assert_eq!(r.reviewer_kind(&UserId::from(bob)), pull::ReviewerKind::Human);
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM objects WHERE type = 'user' AND payload ? 'reviewer'")
+        .fetch_one(&env.pool)
+        .await?;
+    assert_eq!(stored, 0);
+
+    // `reviewer:` takes a kind.
+    let ctx = r.context(None, chrono::Utc::now().date_naive()).unwrap();
+    let ai = circular_types::query::Query::parse("reviewer:ai")?.resolve(&ctx)?;
+    assert_eq!(r.filter_pulls(&ai).len(), 1);
+    let human = circular_types::query::Query::parse("reviewer:human")?.resolve(&ctx)?;
+    assert!(r.filter_pulls(&human).is_empty());
+
+    // GitHub's minimized state is kept on review and conversation comments.
+    let detail = env.alice.pull_detail(&env.ws, &pr).await?;
+    let c = detail.comments.iter().find(|c| c.id.as_str() == hidden).unwrap();
+    assert_eq!(c.spec.minimized.as_deref(), Some("outdated"));
+    let c = detail.conversation.iter().find(|c| c.id.as_str() == said).unwrap();
+    assert_eq!(c.spec.minimized.as_deref(), Some("resolved"));
+    Ok(())
+}

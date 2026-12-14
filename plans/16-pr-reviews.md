@@ -1347,3 +1347,31 @@ change.
   denied user. It answers every mutation above and REST `DELETE …/requested_reviewers`, and
   tests read its state with `viewed_marks`, `pending_review`, `review_state`,
   `review_comments` and `thread_resolved`.
+
+## Implementation notes (phases 4–6)
+
+Small choices made while building AI reviewers, merging and suggestions, and search. Flag any
+that should change.
+
+### Phase 4: AI reviewers
+
+- **`ReviewerKind::of(user, ai_reviewers)`** is the one classifier: a login in the
+  workspace's `ai_reviewers` is `Ai` whatever the account; a `Bot` account is `Ai` if its login
+  is in the built-in `pull::AI_REVIEWERS` (Copilot's reviewer, CodeRabbit, Gemini Code
+  Assist, Greptile, Sourcery, Cursor, Claude), else `Bot`; everyone else is `Human`. Logins
+  compare without case and without REST's `[bot]` suffix. The built-in list is a gap-fill:
+  without it every workspace would have to list Copilot by hand.
+- **`User.reviewer`** is filled when served: the snapshot, the hub's user events and its
+  fill-ins classify with the serving workspace's list. It is skipped in JSON when `Human`, and
+  the store always holds `Human`, so no wire golden of a person changed. A change to the list
+  resends nothing, so the client's `Replica::reviewer_kind(user)` recomputes from the
+  replica's workspace; the GUI should use it rather than the served field.
+- **Minimized state.** Review comments already carried `minimized`; conversation comments now
+  do too (`Comment.minimized`, GitHub's `minimizedReason` lowercased), from
+  `isMinimized minimizedReason` on `IssueComments` and `Comment`.
+- **The filter.** `reviewer:` takes `ai`, `bot` or `human` besides a login: a pull request
+  matches when someone of that kind is asked for a review or has given one (requests and
+  `latest_reviews`). `reviewer:@bot` still names a user called `bot`.
+- **`User::co_author`** moved from `live::files` onto the type, for suggestions' trailers.
+- **The fake** gained `add_bot` (a user whose `__typename` is `Bot`), `minimize_pr_comment`
+  and `minimize_comment`.

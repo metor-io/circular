@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{CommentId, LabelId, MilestoneId, RepoId, UserId};
 use crate::object::spec;
-use crate::pull::CommentSubject;
+use crate::pull::{CommentSubject, ReviewConfig, ReviewerKind};
 
 /// A GitHub repository holding issues in some workspace's Project.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -36,8 +36,40 @@ pub struct User {
     pub name: Option<String>,
     pub avatar_url: String,
     pub bot: bool,
+    /// How the serving workspace classifies the user as a reviewer (D158). Derived when
+    /// served, with the workspace's list of AI reviewers, and never stored: the store holds
+    /// `Human`, so changing the list rewrites nothing. A client recomputes it with
+    /// [`ReviewerKind::of`] when the list changes.
+    #[serde(default, skip_serializing_if = "ReviewerKind::is_human")]
+    pub reviewer: ReviewerKind,
 }
 spec!(User, User, UserId, unscoped);
+
+impl User {
+    /// Sets [`Self::reviewer`] by `reviews`, the serving workspace's review settings.
+    pub fn classify(&mut self, reviews: Option<&ReviewConfig>) {
+        let ai = reviews.map_or(&[][..], |r| r.ai_reviewers.as_slice());
+        self.reviewer = ReviewerKind::of(self, ai);
+    }
+
+    /// The `Co-authored-by:` trailer naming the user, as commits Circular makes for people
+    /// carry (plan 14, D160). GitHub's noreply address needs the user's numeric id, which is
+    /// in their avatar URL.
+    pub fn co_author(&self) -> String {
+        let id = self
+            .avatar_url
+            .split("/u/")
+            .nth(1)
+            .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
+            .filter(|id| !id.is_empty());
+        let email = match id {
+            Some(id) => format!("{id}+{}@users.noreply.github.com", self.login),
+            None => format!("{}@users.noreply.github.com", self.login),
+        };
+        let name = self.name.clone().unwrap_or_else(|| self.login.clone());
+        format!("Co-authored-by: {name} <{email}>")
+    }
+}
 
 /// A repository label.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -71,6 +103,10 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<UserId>,
     pub body: String,
+    /// GitHub's `minimizedReason`, lowercase, when the comment is hidden, such as `outdated`
+    /// or `spam` (D158).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimized: Option<String>,
     pub github_created_at: DateTime<Utc>,
     pub github_updated_at: DateTime<Utc>,
 }

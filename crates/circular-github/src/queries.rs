@@ -437,6 +437,11 @@ pub struct GhComment {
     /// Set when the comment is on a pull request's conversation (D163).
     #[serde(default)]
     pub pull_request: Option<Node>,
+    /// Whether a maintainer hid it, and why (D158).
+    #[serde(default)]
+    pub is_minimized: bool,
+    #[serde(default)]
+    pub minimized_reason: Option<String>,
 }
 
 /// An issue's or pull request's conversation comments, 100 at a time (D163).
@@ -449,7 +454,7 @@ impl Query for IssueCommentsQuery {
     ... on PullRequest { comments(first: 100, after: $after) { ...Comments } } } }
 fragment Comments on IssueCommentConnection {
   totalCount pageInfo { hasNextPage endCursor }
-  nodes { id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id } }
+  nodes { id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id } isMinimized minimizedReason }
 }";
     type Vars = ById;
     type Data = NodeData<IssueComments>;
@@ -466,7 +471,7 @@ impl Query for CommentQuery {
     const NAME: &'static str = "Comment";
     const TEXT: &'static str =
         "query Comment($id: ID!) { node(id: $id) { __typename ... on IssueComment {
-  id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id }
+  id body createdAt updatedAt author { __typename login avatarUrl ... on Node { id } } issue { id } pullRequest { id } isMinimized minimizedReason
 } } }";
     type Vars = ById;
     type Data = NodeData<GhComment>;

@@ -244,10 +244,27 @@ fn small_mirror_kinds() {
             name: None,
             avatar_url: "https://avatars.example/u/1".into(),
             bot: false,
+            reviewer: pull::ReviewerKind::Human,
         },
         envelope(
             "U_kgDOme",
             json!({"login": "octo", "avatar_url": "https://avatars.example/u/1", "bot": false}),
+        ),
+    );
+    // As served to a workspace that classifies it (D158).
+    golden(
+        "BOT_kgDOai",
+        User {
+            login: "coderabbitai".into(),
+            name: None,
+            avatar_url: "https://avatars.example/in/2".into(),
+            bot: true,
+            reviewer: pull::ReviewerKind::Ai,
+        },
+        envelope(
+            "BOT_kgDOai",
+            json!({"login": "coderabbitai", "avatar_url": "https://avatars.example/in/2",
+                   "bot": true, "reviewer": "ai"}),
         ),
     );
     golden(
@@ -285,6 +302,7 @@ fn small_mirror_kinds() {
             subject: CommentSubject::Issue(node("I_kwDOAbc")),
             author: None,
             body: "LGTM".into(),
+            minimized: None,
             github_created_at: t("2026-12-01T00:00:00Z"),
             github_updated_at: t("2026-12-01T00:00:00Z"),
         },
@@ -1074,12 +1092,13 @@ fn pull_requests() {
             subject: CommentSubject::Pull(node("PR_kwDO7")),
             author: None,
             body: "Ship it".into(),
+            minimized: Some("resolved".into()),
             github_created_at: t("2026-12-01T00:00:00Z"),
             github_updated_at: t("2026-12-01T00:00:00Z"),
         },
         envelope(
             "IC_kwDOpr",
-            json!({"subject": {"pull": "PR_kwDO7"}, "body": "Ship it",
+            json!({"subject": {"pull": "PR_kwDO7"}, "body": "Ship it", "minimized": "resolved",
                    "github_created_at": "2026-12-01T00:00:00Z",
                    "github_updated_at": "2026-12-01T00:00:00Z"}),
         ),

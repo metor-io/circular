@@ -251,6 +251,7 @@ impl State {
                 commit,
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         Ok(thread)
@@ -368,6 +369,7 @@ impl State {
                             commit,
                             created_at: now,
                             updated_at: now,
+                            minimized: None,
                         },
                     );
                     Ok(json!({"comment": {"id": comment}}))

@@ -17,7 +17,7 @@ use crate::issue::{IssueRef, IssueState};
 use crate::object::{Object, Spec};
 use crate::live::CheckState;
 use crate::project::{Priority, ProjectItem};
-use crate::pull::{PullHead, PullState, PullViewer, QueueState, ReviewDecision};
+use crate::pull::{PullHead, PullState, PullViewer, QueueState, ReviewDecision, Reviewer, ReviewerKind};
 use crate::workspace::{StatusCategory, Workspace};
 use crate::{Label, Milestone, Repo, User};
 
@@ -50,7 +50,8 @@ pub enum Key {
     Draft,
     /// GitHub's review decision.
     Review,
-    /// Requested reviewers.
+    /// Requested reviewers; or with `ai`, `bot` or `human`, any reviewer of that kind, asked or
+    /// having reviewed (D158).
     Reviewer,
     /// Authors of submitted reviews.
     ReviewedBy,
@@ -411,6 +412,9 @@ enum Pred {
     /// `review:`; `None` is no decision.
     Review(Option<ReviewDecision>),
     Reviewer(UserId),
+    /// `reviewer:ai`, `reviewer:bot` or `reviewer:human`: someone of that kind is asked for a
+    /// review or has given one (D158). Holds the workspace's users of that kind.
+    ReviewerOf(BTreeSet<UserId>),
     ReviewedBy(UserId),
     Involves(UserId),
     /// `checks:`; `None` is no checks.
@@ -448,6 +452,7 @@ impl Pred {
             | Self::Draft(_)
             | Self::Review(_)
             | Self::Reviewer(_)
+            | Self::ReviewerOf(_)
             | Self::ReviewedBy(_)
             | Self::Checks(_)
             | Self::Queued(_)
@@ -524,6 +529,10 @@ fn test_pull(p: &Pred, pull: &PullHead, viewer: Option<&PullViewer>) -> bool {
         Pred::Draft(d) => pull.draft == *d,
         Pred::Review(want) => pull.review_decision == *want,
         Pred::Reviewer(u) => pull.requested(u),
+        Pred::ReviewerOf(set) => {
+            pull.requests.iter().any(|r| matches!(&r.reviewer, Reviewer::User(u) if set.contains(u)))
+                || pull.latest_reviews.iter().any(|r| set.contains(&r.author))
+        }
         Pred::ReviewedBy(u) => pull.reviewed_by(u),
         Pred::Involves(u) => pull.involves(u),
         Pred::Checks(want) => pull.checks.map(|c| c.state) == *want,
@@ -664,6 +673,7 @@ impl Resolved {
             | Pred::Draft(_)
             | Pred::Review(_)
             | Pred::Reviewer(_)
+            | Pred::ReviewerOf(_)
             | Pred::ReviewedBy(_)
             | Pred::Checks(_)
             | Pred::Queued(_)
@@ -870,7 +880,32 @@ impl Context<'_> {
                 "none" => None,
                 _ => return Err(bad("requested, approved, changes or none")),
             }),
-            Key::Reviewer => Pred::Reviewer(self.user(t).ok_or_else(|| unknown("user"))?),
+            Key::Reviewer => {
+                // A kind, unless written `@login`: `reviewer:@bot` names a user called bot.
+                let kind = match t.to_ascii_lowercase().as_str() {
+                    "ai" => Some(ReviewerKind::Ai),
+                    "bot" => Some(ReviewerKind::Bot),
+                    "human" => Some(ReviewerKind::Human),
+                    _ => None,
+                };
+                match kind {
+                    Some(kind) => {
+                        let ai = self
+                            .workspace
+                            .reviews
+                            .as_ref()
+                            .map_or(&[][..], |r| r.ai_reviewers.as_slice());
+                        Pred::ReviewerOf(
+                            self.users
+                                .iter()
+                                .filter(|(_, u)| ReviewerKind::of(&u.spec, ai) == kind)
+                                .map(|(id, _)| id.clone())
+                                .collect(),
+                        )
+                    }
+                    None => Pred::Reviewer(self.user(t).ok_or_else(|| unknown("user"))?),
+                }
+            }
             Key::ReviewedBy => Pred::ReviewedBy(self.user(t).ok_or_else(|| unknown("user"))?),
             Key::Involves => Pred::Involves(self.user(t).ok_or_else(|| unknown("user"))?),
             Key::Checks => Pred::Checks(match t.to_ascii_lowercase().as_str() {

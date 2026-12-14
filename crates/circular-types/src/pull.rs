@@ -689,6 +689,56 @@ impl ReviewConfig {
     }
 }
 
+/// What kind of reviewer a user is, so a client can fold and filter bots' and AI reviewers'
+/// comments (D158).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerKind {
+    #[default]
+    Human,
+    /// A `Bot` account that isn't a known AI reviewer, such as CI or a dependency updater.
+    Bot,
+    /// A bot [`AI_REVIEWERS`] names, or a login in the workspace's
+    /// [`ReviewConfig::ai_reviewers`].
+    Ai,
+}
+
+/// Bot logins every workspace treats as AI reviewers, beside its own list. Only `Bot`
+/// accounts match, so a person who shares one of these logins stays human.
+pub const AI_REVIEWERS: &[&str] = &[
+    "copilot-pull-request-reviewer",
+    "copilot",
+    "coderabbitai",
+    "gemini-code-assist",
+    "greptile-apps",
+    "sourcery-ai",
+    "cursor",
+    "claude",
+];
+
+impl ReviewerKind {
+    /// Classifies `user` against `ai_reviewers`, the workspace's list of AI reviewer logins.
+    /// Logins compare without case and without the `[bot]` suffix REST adds.
+    pub fn of(user: &crate::User, ai_reviewers: &[String]) -> Self {
+        let bare = |l: &str| l.strip_suffix("[bot]").unwrap_or(l).to_ascii_lowercase();
+        let login = bare(&user.login);
+        if ai_reviewers.iter().any(|l| bare(l) == login)
+            || (user.bot && AI_REVIEWERS.contains(&login.as_str()))
+        {
+            Self::Ai
+        } else if user.bot {
+            Self::Bot
+        } else {
+            Self::Human
+        }
+    }
+
+    /// Whether the user is a person.
+    pub fn is_human(&self) -> bool {
+        *self == Self::Human
+    }
+}
+
 /// Which kind of thing a conversation comment is on (D163).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -774,5 +824,36 @@ mod tests {
                 ("c", ReviewState::Approved, "2026-12-04T00:00:00+00:00".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn reviewers_classify_by_bot_and_list() {
+        let user = |login: &str, bot: bool| crate::User {
+            login: login.into(),
+            name: None,
+            avatar_url: String::new(),
+            bot,
+            reviewer: ReviewerKind::Human,
+        };
+        let list = vec!["acme-review[bot]".to_owned(), "Robo".to_owned()];
+        assert_eq!(ReviewerKind::of(&user("ana", false), &list), ReviewerKind::Human);
+        assert_eq!(ReviewerKind::of(&user("dependabot", true), &list), ReviewerKind::Bot);
+        assert_eq!(ReviewerKind::of(&user("copilot-pull-request-reviewer", true), &[]), ReviewerKind::Ai);
+        assert_eq!(ReviewerKind::of(&user("coderabbitai[bot]", true), &[]), ReviewerKind::Ai);
+        // The built-in list covers bots only; the workspace's covers anyone.
+        assert_eq!(ReviewerKind::of(&user("claude", false), &[]), ReviewerKind::Human);
+        assert_eq!(ReviewerKind::of(&user("acme-review", true), &list), ReviewerKind::Ai);
+        assert_eq!(ReviewerKind::of(&user("robo", false), &list), ReviewerKind::Ai);
+        let mut u = user("robo", false);
+        let reviews = ReviewConfig {
+            ai_reviewers: list,
+            ..ReviewConfig::default()
+        };
+        u.classify(Some(&reviews));
+        assert_eq!(u.reviewer, ReviewerKind::Ai);
+        // Never stored: the field is absent for a person.
+        let json = serde_json::to_value(user("ana", false)).unwrap();
+        assert!(json.get("reviewer").is_none());
+        assert_eq!(serde_json::to_value(&u).unwrap()["reviewer"], "ai");
     }
 }

@@ -53,6 +53,8 @@ struct State {
     page_size: usize,
     repos: BTreeMap<String, Repo>,
     users: BTreeMap<String, Value>,
+    /// Users that are `Bot` accounts, by id.
+    bots: HashSet<String>,
     issues: BTreeMap<String, Issue>,
     comments: BTreeMap<String, Comment>,
     projects: BTreeMap<String, Project>,
@@ -123,6 +125,8 @@ struct Comment {
     author: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// GitHub's `minimizedReason` once hidden, such as `OUTDATED`.
+    minimized: Option<String>,
 }
 
 struct Project {
@@ -303,6 +307,14 @@ impl FakeGitHub {
         let user = json!({"id": id, "login": login, "name": null,
             "avatarUrl": format!("https://avatars.example/{login}")});
         s.users.insert(id.clone(), user);
+        id
+    }
+
+    /// Adds a `Bot` account, such as an App or an AI reviewer, and returns its id. It reads as
+    /// a user whose `__typename` is `Bot`.
+    pub fn add_bot(&self, login: &str) -> String {
+        let id = self.add_user(login);
+        self.lock().bots.insert(id.clone());
         id
     }
 
@@ -565,9 +577,20 @@ impl FakeGitHub {
                 author: author.map(str::to_owned),
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         id
+    }
+
+    /// Hides a conversation comment as a maintainer does, with GitHub's reason, such as
+    /// `OUTDATED` or `SPAM`.
+    pub fn minimize_comment(&self, comment: &str, reason: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        let c = s.comments.get_mut(comment).expect("comment");
+        c.minimized = Some(reason.to_owned());
+        c.updated_at = now;
     }
 
     /// Deletes a comment.
@@ -855,7 +878,8 @@ impl State {
         let Some(u) = user.and_then(|u| self.users.get(u)) else {
             return Value::Null;
         };
-        json!({"__typename": "User", "login": u["login"], "avatarUrl": u["avatarUrl"], "id": u["id"]})
+        let typename = if self.bots.contains(u["id"].as_str().unwrap_or_default()) { "Bot" } else { "User" };
+        json!({"__typename": typename, "login": u["login"], "avatarUrl": u["avatarUrl"], "id": u["id"]})
     }
 
     fn issue_json(&self, id: &str) -> Value {
@@ -899,7 +923,8 @@ impl State {
         json!({"__typename": "IssueComment", "id": id, "body": c.body,
             "createdAt": c.created_at, "updatedAt": c.updated_at,
             "author": self.actor(c.author.as_ref()), "issue": {"id": c.subject},
-            "pullRequest": self.pr.pulls.contains_key(&c.subject).then(|| json!({"id": c.subject}))})
+            "pullRequest": self.pr.pulls.contains_key(&c.subject).then(|| json!({"id": c.subject})),
+            "isMinimized": c.minimized.is_some(), "minimizedReason": c.minimized})
     }
 
     fn item_json(&self, id: &str) -> Value {
@@ -1696,6 +1721,7 @@ impl State {
                         author: (actor != "installation").then(|| actor.to_owned()),
                         created_at: now,
                         updated_at: now,
+                        minimized: None,
                     },
                 );
                 Ok(json!({"commentEdge": {"node": {"id": id}}}))
