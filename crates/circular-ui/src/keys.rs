@@ -117,6 +117,8 @@ pub enum Action {
     SubmitReview,
     /// The reviewers picker.
     Reviewers,
+    /// The merge button's menu.
+    MergeMenu,
 }
 
 /// A modifier a binding needs.
@@ -293,6 +295,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["a"], N, R, "Assignees", A::Edit(Field::Assignees)),
     Binding::new(&["l"], N, R, "Labels", A::Edit(Field::Labels)),
     Binding::new(&["r"], S, R, "Submit review", A::SubmitReview),
+    Binding::new(&["m"], S, R, "Merge menu", A::MergeMenu),
     Binding::new(&["enter"], N, R, "Open the peek as a page", A::Open),
     Binding::new(&["escape"], N, R, "Close the peek", A::Close),
     Binding::new(&["down"], N, D, "Next line", A::Line { down: true, extend: false }),
@@ -310,7 +313,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["s"], N, D, "Unified or split", A::Split),
     Binding::new(&["w"], N, D, "Next whitespace mode", A::Whitespace),
     Binding::new(&["v"], S, D, "Revisions", A::Revisions),
-    Binding::new(&["{"], N, D, "Fold the file tree", A::ToggleTree),
+    Binding::new(&["[", "{"], S, D, "Fold the file tree", A::ToggleTree),
     Binding::new(&["f"], P, D, "Find", A::Find),
     Binding::new(&["enter"], N, D, "Comment on the line or range; reply on a thread", A::Comment),
     Binding::new(&["v"], N, D, "Viewed, then the next unviewed file", A::Viewed),
@@ -362,6 +365,11 @@ mod tests {
         assert_eq!(action(Scope::Changes, &ks("enter")), Some(Action::Comment));
         assert_eq!(action(Scope::Pull, &ks("shift-r")), Some(Action::SubmitReview));
         assert_eq!(action(Scope::Pull, &ks("r")), Some(Action::Reviewers));
+        assert_eq!(action(Scope::Pull, &ks("shift-m")), Some(Action::MergeMenu));
+        // ⇧[ arrives as `[` with shift natively and as `{` on the web.
+        assert_eq!(action(Scope::Changes, &ks("shift-[")), Some(Action::ToggleTree));
+        assert_eq!(action(Scope::Changes, &ks("shift-{")), Some(Action::ToggleTree));
+        assert_eq!(action(Scope::Changes, &ks("[")), None);
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

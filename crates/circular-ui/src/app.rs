@@ -926,6 +926,15 @@ impl Root {
             cx.stop_propagation();
             return;
         }
+        // ⇧[ folds Changes' file tree. Natively it arrives as `[` with shift, which the global
+        // `[` would take as shifted punctuation, so Changes sees it first.
+        if keys::action(Scope::Changes, &event.keystroke) == Some(Action::ToggleTree)
+            && let Some(view) = self.pull.clone()
+            && view.update(cx, |v, cx| v.key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         let signed_in = Session::get(cx).me.is_some();
         if signed_in && let Some(action) = keys::action(Scope::Global, &event.keystroke) {
             cx.stop_propagation();

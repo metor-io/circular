@@ -195,6 +195,32 @@ pub fn open_live<T: 'static>(
     menu
 }
 
+/// Opens `rows` as a menu, at `at` or centered, as [`open`] does: for a page of text rows and
+/// commands, such as a commit message and its confirmation, which choices can't hold.
+pub fn open_rows<T: 'static>(
+    rows: Vec<Box<dyn InspectorRow>>,
+    at: Option<Point<Pixels>>,
+    on_close: impl Fn(&mut T, EntityId, &mut Window, &mut Context<T>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Entity<Inspector> {
+    let parent = window.focused(cx);
+    let menu = cx.new(|cx| {
+        let mode = at.map_or(InspectorMode::Centered, InspectorMode::Anchored);
+        let mut menu = Inspector::new(rows, mode, cx);
+        if let Some(parent) = parent {
+            menu.set_parent_focus(parent);
+        }
+        menu
+    });
+    cx.subscribe_in(&menu, window, move |t, menu, _: &metor_gpui::motion::Closed, window, cx| {
+        on_close(t, menu.entity_id(), window, cx);
+    })
+    .detach();
+    menu.focus_handle(cx).focus(window, cx);
+    menu
+}
+
 /// What floats over a view while a property is being picked: a menu, or the date picker,
 /// which is a menu card of its own.
 pub enum Overlay {

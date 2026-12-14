@@ -21,7 +21,11 @@ use circular_types::diff::{
 use circular_client::PullEdit;
 use circular_types::diff::Commentable;
 use circular_types::pull::{PullRevision, PullViewer, ReviewThread, ThreadSubject, ViewedState};
-use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewEvent, SubmitReview};
+use circular_types::review::{ApplySuggestions, MarkViewed, NewReply, NewThread, ReviewEvent, SubmitReview};
+use circular_types::ReviewCommentId;
+use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, TextRow};
+use std::sync::Arc;
+use circular_types::codes::Code;
 use circular_types::{PullId, RepoId, Slug, ThreadId, UserId};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, EntityId, FocusHandle, Focusable, Hsla, IntoElement,
@@ -42,6 +46,7 @@ use crate::platform;
 use crate::review::{self, changes as core};
 use crate::review::changes::{Body, BlobRef, FileInput, NoticeAction, Place, RangeFile, RevRange, RowRef, Shown, SideText, Sides};
 use crate::review::thread::{self as rt, Card, CommentAt, ComposerFor, Mapping};
+use crate::review::suggest;
 use crate::route::{ChangesAt, LineAt, PullView, Rev};
 use crate::settings::Settings;
 use crate::views::common::{PROSE, SMALL, TEXT, hold_key, icon_action, selector};
@@ -152,6 +157,9 @@ pub struct Rows {
     ai_expanded: bool,
     /// Outdated threads' original lines, numbered, read from the commit they were written on.
     originals: HashMap<ThreadId, Vec<(u32, String)>>,
+    /// Each suggestion's box in the batch (plan 17 §6.3): checked, or why it can't be.
+    /// Empty when the caller can't apply suggestions.
+    marks: std::collections::BTreeMap<String, (bool, Option<suggest::Refusal>)>,
 }
 
 impl Rows {
@@ -293,6 +301,13 @@ impl Rows {
                 .children(when.map(|w| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(w)))
                 .when(c.edited, |r| r.child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("edited")))
                 .child(div().flex_1())
+                .children(self.marks.get(&c.id).map(|(checked, refusal)| {
+                    let (host, comment) = (host.clone(), c.id.clone());
+                    batch_box(("batch", ix * 1000 + k), *checked, *refusal, &theme).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = host.update(cx, |h, cx| h.toggle_batch(&comment, cx));
+                    })
+                }))
                 .when(!c.sending, |r| r.child(menu));
             let body: AnyElement = match &editing {
                 Some((composer, ComposerFor::Edit { comment, .. })) if *comment == c.id => composer.clone().into_any_element(),
@@ -451,6 +466,42 @@ fn viewed_box(id: impl Into<gpui::ElementId>, state: Option<ViewedState>, label:
         })
 }
 
+/// A suggestion's box in the batch to apply (plan 17 §6.3): checked, empty, or dimmed with
+/// why it can't join.
+fn batch_box(id: impl Into<gpui::ElementId>, checked: bool, refusal: Option<suggest::Refusal>, theme: &metor_gpui::Theme) -> gpui::Stateful<gpui::Div> {
+    let tip: SharedString = match refusal {
+        Some(r) => r.label().into(),
+        None if checked => "In the batch to apply".into(),
+        None => "Add to the batch to apply".into(),
+    };
+    let border = if checked { theme.control_active } else { theme.text_tertiary };
+    let check = div()
+        .flex_none()
+        .size(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(border)
+        .when(checked, |d| d.bg(theme.control_active).child(Icon::Check.svg(9.0, theme.bg_primary)));
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(SMALL))
+        .text_color(theme.text_secondary)
+        .when(refusal.is_some(), |d| d.opacity(0.5))
+        .when(refusal.is_none(), |d| d.cursor_pointer())
+        .tooltip(move |_, cx| TooltipText::build(tip.clone(), cx))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(check)
+        .child("Apply")
+}
+
 /// A small tag in the card's header.
 fn pill(text: &'static str, color: Hsla, theme: &metor_gpui::Theme) -> gpui::Div {
     div()
@@ -594,6 +645,10 @@ pub struct Changes {
     cards: Vec<(ThreadId, Card)>,
     /// Outdated threads whose original lines have been asked for.
     originals_asked: HashSet<ThreadId>,
+    /// Suggestions picked to apply in one commit, by comment id in the order picked.
+    batch: Vec<String>,
+    /// Why the last apply failed, shown in the tray until the batch changes.
+    batch_error: Option<String>,
     /// The viewed marks as last shown, to notice a change.
     viewed_seen: Option<std::collections::BTreeMap<String, ViewedState>>,
     /// Whether files viewed when the range showed have been folded, once the viewer is known.
@@ -666,6 +721,7 @@ impl Changes {
             host: cx.weak_entity(),
             ai_expanded: Settings::get(cx).ai_expanded,
             originals: HashMap::new(),
+            marks: Default::default(),
         };
         let settings = Settings::get(cx).clone();
         let diff = cx.new(|cx| {
@@ -714,6 +770,8 @@ impl Changes {
             diffs: HashMap::new(),
             cards: Vec::new(),
             originals_asked: HashSet::new(),
+            batch: Vec::new(),
+            batch_error: None,
             viewed_seen: None,
             folded_viewed: false,
             composer: None,
@@ -1368,6 +1426,7 @@ impl Changes {
             (cards, people)
         };
         if cards == self.cards {
+            self.sync_batch(cx);
             return false;
         }
         self.cards = cards;
@@ -1383,7 +1442,260 @@ impl Changes {
         let files = self.tree_files(cx);
         self.tree.update(cx, |t, cx| t.delegate_mut(cx).files = files);
         self.read_originals(cx);
+        self.sync_batch(cx);
         true
+    }
+
+    /// The suggestions the batch can take, and the boxes on their comments.
+    fn sync_batch(&mut self, cx: &mut Context<Self>) {
+        let can = self.workspace.read(cx).viewer(&self.pull).is_some_and(|v| v.can.apply_suggestions);
+        let offers = suggest::offers(&self.cards);
+        let before = self.batch.len();
+        self.batch.retain(|c| offers.iter().any(|(o, r)| o.comment == *c && r.is_none()));
+        if self.batch.len() != before {
+            cx.notify();
+        }
+        let marks = if can { suggest::marks(&offers, &self.batch) } else { Default::default() };
+        self.diff.update(cx, |d, cx| {
+            if d.delegate().marks != marks {
+                d.delegate_mut().marks = marks;
+                cx.notify();
+            }
+        });
+    }
+
+    /// A click on a suggestion's box: adds it to the batch, or takes it out.
+    pub fn toggle_batch(&mut self, comment: &str, cx: &mut Context<Self>) {
+        let offers = suggest::offers(&self.cards);
+        if suggest::toggle(&offers, &mut self.batch, comment) {
+            self.batch_error = None;
+            self.sync_batch(cx);
+            cx.notify();
+        }
+    }
+
+    /// The head's text of each file in the batch, once read.
+    fn batch_heads(&self) -> HashMap<String, Option<Rc<str>>> {
+        let Some(latest) = self.revisions.last() else {
+            return HashMap::new();
+        };
+        let offers = suggest::offers(&self.cards);
+        self.batch
+            .iter()
+            .filter_map(|c| offers.iter().find(|(o, _)| o.comment == *c))
+            .filter_map(|(o, _)| {
+                let oid = latest.files.iter().find(|f| f.path == o.path)?.head_blob.clone()?;
+                let text = match self.blobs.get(&oid) {
+                    Some(BlobState::Ready(b)) => b.text.clone(),
+                    _ => None,
+                };
+                Some((o.path.clone(), text))
+            })
+            .collect()
+    }
+
+    /// "Apply": reads the head blobs the preview needs, then opens the commit page.
+    pub fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch.is_empty() || self.workspace.read(cx).pending.applying(&self.pull) {
+            return;
+        }
+        let missing: Vec<String> = {
+            let Some(latest) = self.revisions.last() else {
+                return;
+            };
+            let heads = self.batch_heads();
+            heads
+                .iter()
+                .filter(|(_, t)| t.is_none())
+                .filter_map(|(p, _)| latest.files.iter().find(|f| f.path == *p)?.head_blob.clone())
+                .filter(|oid| !matches!(self.blobs.get(oid), Some(BlobState::Failed(_))))
+                .collect()
+        };
+        if missing.is_empty() {
+            self.open_apply_page(window, cx);
+            return;
+        }
+        let (client, ws, repo) = {
+            let w = self.workspace.read(cx);
+            (w.client.clone(), w.id.clone(), self.repo.clone())
+        };
+        let window_handle = window.window_handle();
+        cx.spawn(async move |view, cx| {
+            let mut got = Vec::new();
+            let result = client.blobs_each(&ws, &repo, &missing, |b: BlobText| got.push(b)).await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    for b in got {
+                        let lines = b.text.as_deref().map_or(0, |t| Text::new(t).len());
+                        let blob = Blob { missing: false, lines, text: b.text.map(Rc::from) };
+                        v.blobs.insert(b.oid, BlobState::Ready(Rc::new(blob)));
+                    }
+                    if let Err(e) = result {
+                        Toasts::push(StateTone::Failure, format!("Couldn't read the files to preview: {e}"), cx);
+                        return;
+                    }
+                    v.open_apply_page(window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// The commit page (plan 17 §6.3): the message, each file's preview from applying the
+    /// batch to its head here, and "Commit to {branch}".
+    #[expect(clippy::arc_with_non_send_sync, reason = "inspector rows take an Arc, on gpui's one thread")]
+    fn open_apply_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let heads = self.batch_heads();
+        let offers = suggest::offers(&self.cards);
+        let preview = suggest::preview(&offers, &self.batch, |p| heads.get(p).and_then(|t| t.as_deref()));
+        let (branch, expected) = {
+            let w = self.workspace.read(cx);
+            match w.pending.pull(&w.replica, &self.pull) {
+                Some((h, _)) => (h.head.name.clone(), h.head.oid.clone()),
+                None => return,
+            }
+        };
+        let n = self.batch.len();
+        let message = Rc::new(std::cell::RefCell::new(String::new()));
+        let m1 = message.clone();
+        let mut rows: Vec<Box<dyn InspectorRow>> = vec![
+            Box::new(HeaderRow::new(format!("Apply {n} suggestion{}", if n == 1 { "" } else { "s" }))),
+            Box::new(TextRow::new(
+                "Commit message".into(),
+                SharedString::new_static(ApplySuggestions::HEADLINE),
+                Arc::new(move |text, _, _| *m1.borrow_mut() = text),
+            )),
+        ];
+        let mut ok = true;
+        for f in &preview {
+            let what = match &f.result {
+                Some(Ok((add, del))) => format!("+{add} −{del} · {}", f.suggestions),
+                Some(Err(e)) => {
+                    ok = false;
+                    e.clone()
+                }
+                None => {
+                    ok = false;
+                    "Couldn't read the file".to_owned()
+                }
+            };
+            rows.push(Box::new(TextRow::readonly(f.path.clone().into(), what.into())));
+        }
+        if ok {
+            let view = cx.entity().downgrade();
+            rows.push(Box::new(CommandRow::new(
+                format!("Commit to {branch}"),
+                Arc::new(move |window: &mut Window, cx: &mut App| {
+                    let (view, expected, message) = (view.clone(), expected.clone(), message.clone());
+                    window.defer(cx, move |_, cx| {
+                        let text = message.borrow().trim().to_owned();
+                        let _ = view.update(cx, |v, cx| v.apply_batch(expected, Some(text).filter(|t| !t.is_empty()), cx));
+                    });
+                }),
+            )));
+        }
+        let on_close = |v: &mut Self, id: gpui::EntityId, _: &mut Window, cx: &mut Context<Self>| {
+            if v.menu.as_ref().is_some_and(|m| m.entity_id() == id) {
+                v.menu = None;
+            }
+            cx.notify();
+        };
+        self.menu = Some(crate::views::menu::open_rows(rows, None, on_close, window, cx));
+        cx.notify();
+    }
+
+    /// Commits the batch to the head branch as the caller. "Applying…" shows at once; a
+    /// branch the caller can't push to, an outdated thread or a moved head shows in the tray.
+    fn apply_batch(&mut self, expected: String, message: Option<String>, cx: &mut Context<Self>) {
+        let comments: Vec<ReviewCommentId> = self.batch.iter().map(|c| ReviewCommentId::from(c.clone())).collect();
+        let n = comments.len();
+        let edit = PullEdit::ApplySuggestions(ApplySuggestions { comments, expected_head: expected, message });
+        let pull = self.pull.clone();
+        self.batch_error = None;
+        let task = self.workspace.update(cx, |w, cx| w.pull_write(&pull, edit, cx));
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |v, cx| {
+                match result {
+                    Ok(_) => {
+                        v.batch.clear();
+                        Toasts::push(StateTone::Success, format!("Applied {n} suggestion{}", if n == 1 { "" } else { "s" }), cx);
+                    }
+                    Err(Some(e)) => {
+                        let details = match &e {
+                            circular_client::Error::Api { error, .. } => error.details.clone(),
+                            _ => serde_json::Value::Null,
+                        };
+                        v.batch_error = Some(if e.is(Code::HeadNotWritable) {
+                            let branch = details.get("branch").and_then(|b| b.as_str()).unwrap_or("the branch");
+                            format!("You can't push to {branch}")
+                        } else if e.is(Code::ThreadOutdated) {
+                            "A thread went outdated: pick again".to_owned()
+                        } else if e.is(Code::PullHeadMoved) {
+                            "The branch moved since the preview: apply again".to_owned()
+                        } else {
+                            format!("Couldn't apply: {e}")
+                        });
+                    }
+                    Err(None) => {}
+                }
+                v.sync_batch(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The toolbar's tray: "N suggestions · Apply", "Applying…", or why the last apply failed.
+    fn render_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let applying = self.workspace.read(cx).pending.applying(&self.pull);
+        if self.batch.is_empty() && !applying {
+            return None;
+        }
+        let theme = theme(cx);
+        let n = self.batch.len();
+        let label = if applying { "Applying…".to_owned() } else { format!("{n} suggestion{} · Apply", if n == 1 { "" } else { "s" }) };
+        let error = self.batch_error.clone().map(|e| {
+            div().text_size(px(SMALL)).text_color(theme.state_color(StateTone::Failure)).child(e)
+        });
+        let hover = theme.selection_bg;
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .children(error)
+                .child(
+                    div()
+                        .id("suggestion-tray")
+                        .h(px(CONTROL_HEIGHT - 4.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(metor_gpui::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme.border_primary)
+                        .bg(theme.bg_elevated)
+                        .text_size(px(SMALL))
+                        .text_color(theme.text_primary)
+                        .when(!applying, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(|v, _, window, cx| v.open_apply(window, cx)))
+                        })
+                        .child(label),
+                )
+                .when(!applying, |d| {
+                    d.child(icon_action("suggestion-tray-clear", Icon::Close, "Clear the batch", cx).on_click(cx.listener(|v, _, _, cx| {
+                        v.batch.clear();
+                        v.batch_error = None;
+                        v.sync_batch(cx);
+                        cx.notify();
+                    })))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Reads the lines outdated threads were written on, from their commits, once each.
@@ -2239,6 +2551,7 @@ impl Changes {
             )
             .children(fresh)
             .children(note)
+            .children(self.render_tray(cx))
             .child(whitespace)
             .child(mode)
             .children(progress)

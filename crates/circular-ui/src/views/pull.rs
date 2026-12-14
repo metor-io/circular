@@ -42,6 +42,7 @@ use crate::views::common::{
 };
 use crate::views::list::{issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Leading, Pick};
+use crate::views::merge::{MergeBar, MergeIssue};
 use crate::views::review_bar::ReviewBar;
 use crate::workspace::WorkspaceState;
 
@@ -94,6 +95,8 @@ pub struct PullPage {
     menu: Option<Entity<Inspector>>,
     /// The pending review's pill and submit card.
     review_bar: Entity<ReviewBar>,
+    /// The merge button in the page bar (D177).
+    merge_bar: Entity<MergeBar>,
     /// Reviews' and comments' bodies, by object id, laid out as the body is.
     readers: HashMap<String, Editor>,
     links: LinkHandler,
@@ -141,6 +144,7 @@ impl PullPage {
         let mut body = Editor::new("No description.", cx).with_scale(PROSE);
         body.on_link(links.clone());
         let review_bar = cx.new(|cx| ReviewBar::new(workspace.clone(), slug.clone(), pull.clone(), home.clone(), cx));
+        let merge_bar = cx.new(|cx| MergeBar::new(workspace.clone(), slug.clone(), pull.clone(), cx));
         let mut page = Self {
             workspace,
             slug,
@@ -158,6 +162,7 @@ impl PullPage {
             conflict: None,
             menu: None,
             review_bar,
+            merge_bar,
             readers: HashMap::new(),
             links,
             composer: Editor::new("Leave a comment…", cx).with_scale(PROSE),
@@ -256,6 +261,11 @@ impl PullPage {
         &self.review_bar
     }
 
+    /// The merge button in the page bar.
+    pub fn merge_bar(&self) -> &Entity<MergeBar> {
+        &self.merge_bar
+    }
+
     /// Changes, once it has been shown.
     pub fn changes(&self) -> Option<&Entity<Changes>> {
         self.changes.as_ref()
@@ -297,6 +307,7 @@ impl PullPage {
         match action {
             Action::SubmitReview => self.review_bar.update(cx, |b, cx| b.toggle(window, cx)),
             Action::Reviewers => self.open_reviewers(None, window, cx),
+            Action::MergeMenu if self.mode == PullMode::Page => self.merge_bar.update(cx, |b, cx| b.open_menu(None, window, cx)),
             Action::EditDescription if matches!(self.view, PullView::Overview) => self.edit_body(None, window, cx),
             Action::Edit(crate::views::fields::Field::Assignees) => self.open_field(PullField::Assignees, None, window, cx),
             Action::Edit(crate::views::fields::Field::Labels) => self.open_field(PullField::Labels, None, window, cx),
@@ -450,11 +461,6 @@ impl PullPage {
                 .text_color(theme.text_secondary)
                 .children(path.map(|p| format!("{}/{}#{}", p.owner, p.repo, p.number))),
         };
-        let ready = {
-            let w = self.workspace.read(cx);
-            let shown = w.pending.pull(&w.replica, &head.id).map(|(h, _)| h);
-            shown.is_some_and(|h| h.draft && h.state == PullState::Open && h.author.as_ref() == Some(&w.me))
-        };
         let changes = format!("Changes {}", head.spec.changed_files);
         let chosen = usize::from(matches!(self.view, PullView::Changes(_)) && self.mode == PullMode::Page);
         let tabs = selector("pull-view", &["Overview", &changes], Some(chosen), {
@@ -478,11 +484,6 @@ impl PullPage {
             .border_color(theme.border_primary)
             .child(place.flex_1().min_w_0().text_size(px(TEXT)))
             .child(tabs)
-            .when(ready, |row| {
-                row.child(DialogButton::new("ready-for-review", "Ready for review", None).on_click(cx.listener(|v, _, _, cx| {
-                    v.patch(PullPatch { draft: Some(false), ..Default::default() }, "mark it ready for review", cx)
-                })))
-            })
             .child(
                 div()
                     .id("open-github")
@@ -512,6 +513,7 @@ impl PullPage {
                     Toasts::push(StateTone::Success, "Copied the link", cx);
                 }
             }))
+            .when(self.mode == PullMode::Page, |row| row.child(self.merge_bar.clone()))
             .child(
                 icon_action(
                     "toggle-properties",
@@ -644,8 +646,14 @@ impl PullPage {
 
     fn render_merge_card(&self, head: &PullHead, cx: &App) -> AnyElement {
         let theme = theme(cx);
-        let replica = &self.workspace.read(cx).replica;
-        let (headline, lines) = review::merge_status(replica, head);
+        let w = self.workspace.read(cx);
+        let replica = &w.replica;
+        let (mut headline, lines) = review::merge_status(replica, head);
+        // A merge in flight shows at once (§7.2).
+        if w.pending.merging(&self.pull) {
+            headline = review::StatusLine { tone: StateTone::Active, text: "Merging…".to_owned() };
+        }
+        let issue = self.merge_bar.read(cx).issue().cloned();
         let line = |tone: StateTone, text: String, strong: bool| {
             div()
                 .flex()
@@ -672,6 +680,20 @@ impl PullPage {
             .bg(theme.bg_secondary)
             .child(line(headline.tone, headline.text, true))
             .children(lines.into_iter().map(|l| line(l.tone, l.text, false).pl(px(4.0))))
+            .children(issue.map(|issue| match issue {
+                // "The PR changed while you looked" (§7.3): what changed, and the way on.
+                MergeIssue::Moved { moved, .. } => div()
+                    .mt(px(4.0))
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.border_primary)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(line(StateTone::Queued, moved.headline(), false))
+                    .child(MergeBar::moved_body(&moved, &self.merge_bar, cx).pl(px(22.0))),
+                MergeIssue::Refused(why) => line(StateTone::Failure, format!("GitHub refused: {why}"), false).pl(px(4.0)),
+            }))
             .into_any_element()
     }
 
@@ -1212,6 +1234,7 @@ impl Render for PullPage {
                         .children(properties),
                 )
                 .children(review_bar)
+                .children(self.menu.clone())
                 .into_any_element();
         }
         let body: AnyElement = match (&shown_body, &self.detail) {
@@ -1289,6 +1312,7 @@ impl Render for PullPage {
             .children(banner)
             .child(div().flex_1().min_h_0().flex().flex_row().child(main).children(properties))
             .children(review_bar)
+            .children(self.menu.clone())
             .into_any_element()
     }
 }

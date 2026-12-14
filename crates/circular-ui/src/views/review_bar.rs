@@ -408,6 +408,7 @@ impl Render for ReviewBar {
             .gap(px(8.0))
             .children(card)
             .child(pill)
+            .children(self.menu.clone())
             .into_any_element()
     }
 }

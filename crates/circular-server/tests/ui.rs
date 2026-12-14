@@ -1868,6 +1868,76 @@ async fn db_ui_pulls_review(pool: PgPool) {
     .await;
 }
 
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_pulls_merge(pool: PgPool) {
+    use circular_types::pull::{MergeMethod, ReviewConfig};
+    use circular_ui::review::merge::MergeAction;
+    use circular_ui::route::{IssuePath, PullView};
+    use circular_ui::views::merge::MergeIssue;
+
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        let bob = ui.env.gh.add_user("bob");
+        let pr = ui.env.gh.add_pr(&repo, 30, "Merge me", "main", "g");
+        ui.env.gh.with_pr(&pr, |p| p.author = Some(bob.clone()));
+        let u = UpdateWorkspace {
+            reviews: Some(ReviewConfig { enabled: true, ..ReviewConfig::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        let (before, after) = ui.env.gh.push_pr(&pr, &[("src/merge.rs", Some("fn one() {}\n"))]);
+        let payload = ui.env.gh.synchronize_payload(&pr, &before, &after);
+        let rt = ui.runtime.clone();
+        rt.block_on(async {
+            ui.env.deliver("pull_request", payload).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+
+        let ws: circular_types::Slug = "metor".parse().unwrap();
+        let path = IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 30 };
+        let w = ui.open();
+        ui.live(w);
+        ui.cx.update(|cx| navigate(Route::Pull { ws, pull: path, view: PullView::Overview }, cx));
+        let control = |w: WindowHandle<Root>, cx: &TestAppContext| {
+            w.read_with(cx, |root, cx| root.pull().and_then(|p| p.read(cx).merge_bar().read(cx).control(cx))).unwrap()
+        };
+        ui.wait("the merge button", |cx| {
+            control(w, cx).is_some_and(|c| c.primary == Some(MergeAction::Merge(MergeMethod::Squash)))
+        });
+
+        // Bob pushes while Alice looks, before any webhook: her merge is refused, and the page
+        // says what changed and offers the new revision.
+        let (pushed, moved) = ui.env.gh.push_pr(&pr, &[("src/merge.rs", Some("fn one() {}\nfn two() {}\n"))]);
+        let bar = w.read_with(&ui.cx, |root, cx| root.pull().unwrap().read(cx).merge_bar().clone()).unwrap();
+        bar.update(&mut ui.cx, |b, cx| b.confirm(MergeAction::Merge(MergeMethod::Squash), None, cx));
+        ui.wait("the moved head", |cx| {
+            bar.read_with(cx, |b, _| matches!(b.issue(), Some(MergeIssue::Moved { moved: m, .. }) if m.head == moved))
+        });
+        // What changed fills in once GitHub's webhook records the new revision.
+        let payload = ui.env.gh.synchronize_payload(&pr, &pushed, &moved);
+        rt.block_on(async {
+            ui.env.deliver("pull_request", payload).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+        ui.wait("the changed flow", |cx| {
+            bar.read_with(cx, |b, _| {
+                matches!(b.issue(), Some(MergeIssue::Moved { moved: m, .. }) if m.head == moved && m.to == Some(3) && m.files == ["src/merge.rs"])
+            })
+        });
+        assert_eq!(ui.env.gh.pr(&pr).state, "OPEN");
+
+        // "Merge v3 anyway" sends it again against the new head, and it merges.
+        bar.update(&mut ui.cx, |b, cx| b.retry(cx));
+        ui.wait_gh("the merge on GitHub", |gh| gh.pr(&pr).state == "MERGED");
+        ui.wait("the button gone", |cx| control(w, cx).is_none());
+        assert!(bar.read_with(&ui.cx, |b, _| b.issue().is_none()));
+    })
+    .await;
+}
 impl Ui {
     /// Lets the app run until the fake GitHub holds what `done` looks for.
     fn wait_gh(&mut self, what: &str, done: impl Fn(&circular_github::fake::FakeGitHub) -> bool) {

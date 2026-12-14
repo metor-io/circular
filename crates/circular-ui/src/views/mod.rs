@@ -13,6 +13,7 @@ pub mod docs;
 pub mod list;
 pub mod live_text;
 pub mod menu;
+pub mod merge;
 pub mod palette;
 pub mod pull;
 pub mod pulls;

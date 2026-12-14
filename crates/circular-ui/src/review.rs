@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::route::{IssuePath, PullView, PullsTab, Route};
 
 pub mod changes;
+pub mod merge;
+pub mod suggest;
 pub mod thread;
 
 /// What the Open tab's rows group by (plan 17 §3.2).
@@ -712,9 +714,12 @@ pub fn reviewers(pull: &PullHead) -> Vec<(Reviewer, ReviewerState)> {
     out
 }
 
+/// A reviewer, where they stand, and whether a person, a bot or an AI reviewer.
+pub type ReviewerRow = (Reviewer, ReviewerState, ReviewerKind);
+
 /// [`reviewers`] split for the properties column (plan 17 §4.1): people and teams, then bots
 /// and AI reviewers, which sit under their own subheading. Each carries its kind (D158).
-pub fn reviewer_groups(replica: &Replica, pull: &PullHead) -> (Vec<(Reviewer, ReviewerState, ReviewerKind)>, Vec<(Reviewer, ReviewerState, ReviewerKind)>) {
+pub fn reviewer_groups(replica: &Replica, pull: &PullHead) -> (Vec<ReviewerRow>, Vec<ReviewerRow>) {
     reviewers(pull)
         .into_iter()
         .map(|(who, state)| {
