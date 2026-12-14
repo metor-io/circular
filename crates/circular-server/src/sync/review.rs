@@ -52,17 +52,21 @@ const fn side(s: Side) -> &'static str {
 
 /// What a write touched, for its answer.
 #[derive(Default)]
-struct Touched {
-    viewer: bool,
-    reviews: Vec<PullReviewId>,
-    threads: Vec<ThreadId>,
-    comments: Vec<ReviewCommentId>,
+pub(super) struct Touched {
+    pub(super) viewer: bool,
+    pub(super) reviews: Vec<PullReviewId>,
+    pub(super) threads: Vec<ThreadId>,
+    pub(super) comments: Vec<ReviewCommentId>,
 }
 
 impl SyncEngine {
     /// Runs `batch` as the user; fails with GitHub's refusal if any mutation failed. Answers
     /// the ids the mutations created.
-    async fn run_as(&self, token: &Secret, batch: &[Mutation]) -> Result<Vec<Option<String>>> {
+    pub(super) async fn run_as(
+        &self,
+        token: &Secret,
+        batch: &[Mutation],
+    ) -> Result<Vec<Option<String>>> {
         let labels: Vec<String> = batch.iter().map(label).collect();
         let results = self.github().mutate(Writer::User(token), batch).await?;
         if let Some(e) = batch_error(&results, &labels) {
@@ -86,14 +90,18 @@ impl SyncEngine {
             })
     }
 
-    async fn stored_pull(&self, pull: &PullId) -> Result<Object<PullRequest>> {
+    pub(super) async fn stored_pull(&self, pull: &PullId) -> Result<Object<PullRequest>> {
         store::find::<PullRequest>(&mut *self.pool().acquire().await?, pull)
             .await?
             .ok_or_else(|| missing(format!("pull request {pull}")))
     }
 
     /// A stored thread of `pull`.
-    async fn stored_thread(&self, pull: &PullId, thread: &ThreadId) -> Result<Object<ReviewThread>> {
+    pub(super) async fn stored_thread(
+        &self,
+        pull: &PullId,
+        thread: &ThreadId,
+    ) -> Result<Object<ReviewThread>> {
         store::find::<ReviewThread>(&mut *self.pool().acquire().await?, thread)
             .await?
             .filter(|t| t.spec.pull == *pull)
@@ -101,7 +109,12 @@ impl SyncEngine {
     }
 
     /// The answer: what `t` names as stored now, and the user's viewer if it was read.
-    async fn answer(&self, a: Acting<'_>, pull: &PullId, t: Touched) -> Result<PullWriteResult> {
+    pub(super) async fn answer(
+        &self,
+        a: Acting<'_>,
+        pull: &PullId,
+        t: Touched,
+    ) -> Result<PullWriteResult> {
         let viewer = if t.viewer {
             self.refresh_viewer(a.token, a.user, pull, true, &by(Some(a.user))).await?
         } else {

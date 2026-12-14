@@ -77,6 +77,13 @@ pub struct PullHead {
     pub queue: Option<QueueEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_merge: Option<AutoMerge>,
+    /// The merge methods the repo allows, in GitHub's order: merge commit, squash, rebase.
+    /// Empty until a refetch reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_methods: Vec<MergeMethod>,
+    /// Whether the base branch merges through a merge queue, so merging means enqueueing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackPlace>,
     /// Issues GitHub will close on merge (`closingIssuesReferences`), the "Development"
@@ -347,7 +354,7 @@ pub struct CheckSummary {
 /// A pull request's entry in its base branch's merge queue.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct QueueEntry {
-    /// 1 for the next to merge.
+    /// 1 for the next to merge; 0 while a client shows an enqueue GitHub hasn't placed yet.
     pub position: u32,
     pub state: QueueState,
     pub enqueued_at: DateTime<Utc>,
@@ -384,6 +391,17 @@ pub enum MergeMethod {
     Merge,
     Squash,
     Rebase,
+}
+
+impl MergeMethod {
+    /// GitHub's `PullRequestMergeMethod`.
+    pub const fn as_github(self) -> &'static str {
+        match self {
+            Self::Merge => "MERGE",
+            Self::Squash => "SQUASH",
+            Self::Rebase => "REBASE",
+        }
+    }
 }
 
 /// A pull request's layer in a GitHub stack.

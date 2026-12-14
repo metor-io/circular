@@ -64,6 +64,7 @@
 3021 doc_path_taken
 3022 doc_has_draft
 3023 doc_not_markdown
+3024 pull_head_moved
 3025 thread_outdated
 3026 blob_too_large
 4001 github_http
@@ -83,6 +84,8 @@
 4015 github_token_rejected
 4016 docs_not_permitted
 4017 reviews_not_permitted
+4018 merge_refused
+4019 head_not_writable
 5010 client_unknown_code
 5011 client_transport
 5012 client_decode

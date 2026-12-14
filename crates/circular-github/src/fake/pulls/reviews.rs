@@ -143,6 +143,11 @@ const FIELDS: &[&str] = &[
     "markPullRequestReadyForReview",
     "closePullRequest",
     "reopenPullRequest",
+    "mergePullRequest",
+    "enqueuePullRequest",
+    "dequeuePullRequest",
+    "enablePullRequestAutoMerge",
+    "disablePullRequestAutoMerge",
 ];
 
 /// GitHub's review state for a `PullRequestReviewEvent`.
@@ -186,6 +191,34 @@ impl State {
             "repository": {"viewerPermission": if write { "WRITE" } else { "READ" }},
             "files": self.page(files, vars["files"].as_str()),
             "reviews": {"nodes": pending.into_iter().collect::<Vec<_>>()}}})
+    }
+
+    /// `PullHeadAccess` as `user` reads it: nobody pushes to a fork in the fake, and only
+    /// users `deny_writes` doesn't name write to the base repo.
+    pub(in crate::fake) fn answer_head_access(
+        &mut self,
+        vars: &Value,
+        user: Option<&str>,
+    ) -> Value {
+        *self.calls.entry("PullHeadAccess".into()).or_default() += 1;
+        let id = vars["id"].as_str().unwrap_or_default();
+        let Some(p) = self.pr.pulls.get(id) else {
+            return json!({"node": null});
+        };
+        let writes = user.is_some_and(|u| !self.denied.contains(u));
+        let permission = |w: bool| if w { "WRITE" } else { "READ" };
+        let cross = p.head_repo.as_deref() != Some(p.repo.as_str());
+        let head = p
+            .head_repo
+            .as_ref()
+            .and_then(|r| self.repos.get(r))
+            .map(|r| {
+                json!({"nameWithOwner": format!("{}/{}", r.owner, r.name),
+                "viewerPermission": permission(writes && !cross)})
+            });
+        json!({"node": {"__typename": "PullRequest", "headRefName": p.head, "headRefOid": p.head_oid,
+            "isCrossRepository": cross, "maintainerCanModify": p.maintainer_can_modify,
+            "headRepository": head, "repository": {"viewerPermission": permission(writes)}}})
     }
 
     /// A pending review with its comments, as `PullViewer` selects it.
@@ -255,6 +288,47 @@ impl State {
             },
         );
         Ok(thread)
+    }
+
+    /// Why GitHub won't merge, queue or auto-merge `pull` with `method`, if it won't: a moved
+    /// head, a closed or draft pull request, a method the repo disallows, or conflicts.
+    fn merge_refusal(
+        &self,
+        pull: &str,
+        expected: Option<&str>,
+        method: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let p = &self.pr.pulls[pull];
+        let refuse = |m: &str| Err(("UNPROCESSABLE", m.to_owned()));
+        if expected.is_some_and(|e| e != p.head_oid) {
+            return refuse("Head branch was modified. Review and try the merge again.");
+        }
+        if p.state != "OPEN" {
+            return refuse("Pull request is not open");
+        }
+        if p.draft {
+            return refuse("Pull request is in draft state");
+        }
+        let allowed = &self.repos[&p.repo].merge_methods;
+        let disallowed = match method {
+            Some("MERGE") if !allowed[0] => {
+                Some("Merge commits are not allowed on this repository.")
+            }
+            Some("SQUASH") if !allowed[1] => {
+                Some("Squash merges are not allowed on this repository.")
+            }
+            Some("REBASE") if !allowed[2] => {
+                Some("Rebase merges are not allowed on this repository.")
+            }
+            _ => None,
+        };
+        if let Some(m) = disallowed {
+            return refuse(m);
+        }
+        if p.mergeable == "CONFLICTING" {
+            return refuse("Pull Request is not mergeable");
+        }
+        Ok(())
     }
 
     /// The review writes, if `field` is one.
@@ -511,6 +585,112 @@ impl State {
                     let close = field == "closePullRequest";
                     p.state = if close { "CLOSED" } else { "OPEN" }.into();
                     p.closed_at = close.then_some(now);
+                    p.updated_at = now;
+                    Ok(json!({"pullRequest": {"id": pull}}))
+                }
+                "mergePullRequest" => {
+                    let pull = s("pullRequestId");
+                    pull_of(self, &pull)?;
+                    self.merge_refusal(
+                        &pull,
+                        input["expectedHeadOid"].as_str(),
+                        input["mergeMethod"].as_str(),
+                    )?;
+                    if self.pr.pulls[&pull].queue_required {
+                        return Err((
+                            "UNPROCESSABLE",
+                            "Changes must be made through the merge queue".into(),
+                        ));
+                    }
+                    if self.pr.pulls[&pull].merge_state == "BLOCKED" {
+                        return Err((
+                            "UNPROCESSABLE",
+                            "At least 1 approving review is required by reviewers with write access.".into(),
+                        ));
+                    }
+                    self.merge_pr_head(&pull, actor);
+                    let now = self.tick();
+                    let p = self.pr.pulls.get_mut(&pull).expect("checked");
+                    p.state = "MERGED".into();
+                    p.merged_at = Some(now);
+                    p.closed_at = Some(now);
+                    p.merged_by = Some(actor.to_owned());
+                    p.auto_merge = None;
+                    p.updated_at = now;
+                    Ok(json!({"pullRequest": {"id": pull}}))
+                }
+                "enqueuePullRequest" => {
+                    let pull = s("pullRequestId");
+                    pull_of(self, &pull)?;
+                    self.merge_refusal(&pull, input["expectedHeadOid"].as_str(), None)?;
+                    let now = self.tick();
+                    let first = self
+                        .pr
+                        .pulls
+                        .values()
+                        .filter_map(|p| p.queue.as_ref().map(|q| q.enqueued_at))
+                        .min();
+                    let p = self.pr.pulls.get_mut(&pull).expect("checked");
+                    if !p.queue_required {
+                        return Err((
+                            "UNPROCESSABLE",
+                            "Merge queue is not enabled for the base branch".into(),
+                        ));
+                    }
+                    if p.queue.is_none() {
+                        // Jumping puts it ahead of everything queued.
+                        let at = match (input["jump"] == json!(true), first) {
+                            (true, Some(first)) => first - chrono::Duration::seconds(1),
+                            _ => now,
+                        };
+                        p.queue = Some(super::FakeQueue {
+                            position: u32::MAX,
+                            state: "QUEUED".into(),
+                            enqueued_at: at,
+                        });
+                        p.updated_at = now;
+                        let (repo, base) = (p.repo.clone(), p.base.clone());
+                        self.pr.renumber(&repo, &base);
+                    }
+                    Ok(json!({"mergeQueueEntry": {"id": format!("MQE_{pull}")}}))
+                }
+                "dequeuePullRequest" => {
+                    let pull = s("id");
+                    pull_of(self, &pull)?;
+                    let now = self.tick();
+                    let p = self.pr.pulls.get_mut(&pull).expect("checked");
+                    if p.queue.take().is_none() {
+                        return Err((
+                            "UNPROCESSABLE",
+                            "Pull request is not in the merge queue".into(),
+                        ));
+                    }
+                    p.updated_at = now;
+                    let (repo, base) = (p.repo.clone(), p.base.clone());
+                    self.pr.renumber(&repo, &base);
+                    Ok(json!({"mergeQueueEntry": {"id": format!("MQE_{pull}")}}))
+                }
+                "enablePullRequestAutoMerge" => {
+                    let pull = s("pullRequestId");
+                    pull_of(self, &pull)?;
+                    let method = s("mergeMethod");
+                    self.merge_refusal(&pull, input["expectedHeadOid"].as_str(), Some(&method))?;
+                    let now = self.tick();
+                    let p = self.pr.pulls.get_mut(&pull).expect("checked");
+                    // GitHub merges a clean pull request at once rather than waiting.
+                    if p.merge_state == "CLEAN" {
+                        return Err(("UNPROCESSABLE", "Pull request is in clean status".into()));
+                    }
+                    p.auto_merge = Some((method, Some(actor.to_owned())));
+                    p.updated_at = now;
+                    Ok(json!({"pullRequest": {"id": pull}}))
+                }
+                "disablePullRequestAutoMerge" => {
+                    let pull = s("pullRequestId");
+                    pull_of(self, &pull)?;
+                    let now = self.tick();
+                    let p = self.pr.pulls.get_mut(&pull).expect("checked");
+                    p.auto_merge = None;
                     p.updated_at = now;
                     Ok(json!({"pullRequest": {"id": pull}}))
                 }

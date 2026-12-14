@@ -515,3 +515,408 @@ async fn db_api_reviews_ai_reviewers_are_classified(pool: PgPool) -> R {
     assert_eq!(c.spec.minimized.as_deref(), Some("resolved"));
     Ok(())
 }
+
+/// The `details` of an API error.
+fn details(e: &circular_client::Error) -> serde_json::Value {
+    let circular_client::Error::Api { error, .. } = e else {
+        panic!("not an API error: {e:?}")
+    };
+    error.details.clone()
+}
+
+/// Delivers `edited`, so sync reads the pull request again.
+async fn edited(env: &mut Env, pr: &PullId) {
+    let payload = env.gh.pr_payload(pr.as_str(), "edited");
+    env.deliver("pull_request", payload).await;
+}
+
+async fn head_of(env: &Env, pr: &PullId) -> String {
+    env.alice
+        .pull(&env.ws, pr)
+        .await
+        .unwrap()
+        .spec
+        .fields
+        .head
+        .oid
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_merge(pool: PgPool) -> R {
+    use pull::{MergeMethod, PullState};
+    use review::MergePull;
+    let mut env = with_reviews(pool).await;
+    let pr = opened(&mut env, 90).await;
+    let head = head_of(&env, &pr).await;
+    let w = env.alice.pull(&env.ws, &pr).await?;
+    assert_eq!(
+        w.spec.fields.merge_methods,
+        [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase]
+    );
+    assert!(!w.spec.fields.queue_required);
+
+    // Someone pushes while alice looks: the merge is refused with the new head.
+    let (_, after) = env.gh.push_pr(pr.as_str(), &[("pr-90.txt", Some("2\n"))]);
+    let stale = MergePull {
+        method: MergeMethod::Squash,
+        expected_head: head.clone(),
+        headline: None,
+        body: None,
+    };
+    let e = env
+        .alice
+        .merge_pull(&env.ws, &pr, &stale)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PullHeadMoved);
+    assert_eq!(details(&e)["head"], after);
+    assert_eq!(env.gh.pr(pr.as_str()).state, "OPEN");
+
+    // GitHub's rules refuse with its message: a method the repo disallows, a blocking rule.
+    env.gh.set_merge_methods(&env.repo, true, false, true);
+    let squash = MergePull {
+        expected_head: after.clone(),
+        ..stale
+    };
+    let e = env
+        .alice
+        .merge_pull(&env.ws, &pr, &squash)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::MergeRefused);
+    assert!(
+        details(&e)["message"]
+            .as_str()
+            .unwrap()
+            .contains("Squash merges"),
+        "{e:?}"
+    );
+    env.gh
+        .with_pr(pr.as_str(), |p| p.merge_state = "BLOCKED".into());
+    let merge = MergePull {
+        method: MergeMethod::Merge,
+        headline: Some("Merge it".into()),
+        ..squash
+    };
+    let e = env
+        .alice
+        .merge_pull(&env.ws, &pr, &merge)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::MergeRefused);
+    assert!(
+        details(&e)["message"]
+            .as_str()
+            .unwrap()
+            .contains("approving review")
+    );
+
+    // Once clean it merges, as alice, and the answer shows it merged.
+    env.gh
+        .with_pr(pr.as_str(), |p| p.merge_state = "CLEAN".into());
+    let w = env.alice.merge_pull(&env.ws, &pr, &merge).await?;
+    assert_eq!(w.pull.spec.fields.state, PullState::Merged);
+    assert_eq!(
+        w.pull.spec.fields.merge_methods,
+        [MergeMethod::Merge, MergeMethod::Rebase]
+    );
+    assert_eq!(
+        w.pull.spec.fields.merged_by.as_ref().map(UserId::as_str),
+        Some(env.alice_id.as_str())
+    );
+    assert!(
+        env.gh
+            .writes()
+            .contains(&("mergePullRequest".to_owned(), env.alice_id.clone()))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_merge_queue(pool: PgPool) -> R {
+    use pull::{MergeMethod, QueueState};
+    use review::{Enqueue, MergePull};
+    let mut env = with_reviews(pool).await;
+    let first = opened(&mut env, 91).await;
+    let second = opened(&mut env, 92).await;
+    for pr in [&first, &second] {
+        env.gh.with_pr(pr.as_str(), |p| p.queue_required = true);
+        edited(&mut env, pr).await;
+    }
+    let w = env.alice.pull(&env.ws, &first).await?;
+    assert!(w.spec.fields.queue_required);
+    let head = w.spec.fields.head.oid;
+
+    // A queued branch merges only through the queue.
+    let merge = MergePull {
+        method: MergeMethod::Merge,
+        expected_head: head.clone(),
+        headline: None,
+        body: None,
+    };
+    let e = env
+        .alice
+        .merge_pull(&env.ws, &first, &merge)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::MergeRefused);
+
+    let enqueue = Enqueue {
+        expected_head: head,
+        jump: false,
+    };
+    let w = env.alice.enqueue_pull(&env.ws, &first, &enqueue).await?;
+    let q = w.pull.spec.fields.queue.unwrap();
+    assert_eq!((q.position, q.state), (1, QueueState::Queued));
+    // Jumping goes first, and the one behind moves back.
+    let jump = Enqueue {
+        expected_head: head_of(&env, &second).await,
+        jump: true,
+    };
+    let w = env.alice.enqueue_pull(&env.ws, &second, &jump).await?;
+    assert_eq!(w.pull.spec.fields.queue.unwrap().position, 1);
+    assert_eq!(
+        env.alice
+            .pull(&env.ws, &first)
+            .await?
+            .spec
+            .fields
+            .queue
+            .unwrap()
+            .position,
+        2
+    );
+    let payload = env
+        .gh
+        .merge_group_payload(&env.repo, "main", "checks_requested");
+    env.deliver("merge_group", payload).await;
+
+    // Leaving moves the rest up.
+    let w = env.alice.dequeue_pull(&env.ws, &second).await?;
+    assert!(w.pull.spec.fields.queue.is_none());
+    assert_eq!(
+        env.alice
+            .pull(&env.ws, &first)
+            .await?
+            .spec
+            .fields
+            .queue
+            .unwrap()
+            .position,
+        1
+    );
+    assert!(
+        env.gh
+            .writes()
+            .contains(&("dequeuePullRequest".to_owned(), env.alice_id.clone()))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_auto_merge(pool: PgPool) -> R {
+    use pull::MergeMethod;
+    use review::EnableAutoMerge;
+    let mut env = with_reviews(pool).await;
+    let lower = opened(&mut env, 93).await;
+    let upper = opened(&mut env, 94).await;
+    let enable = EnableAutoMerge {
+        method: MergeMethod::Squash,
+        include_stack: false,
+        expected_head: Some(head_of(&env, &upper).await),
+    };
+    // A clean pull request merges now rather than waiting.
+    let e = env
+        .alice
+        .enable_auto_merge(&env.ws, &upper, &enable)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::MergeRefused);
+    assert!(
+        details(&e)["message"]
+            .as_str()
+            .unwrap()
+            .contains("clean status")
+    );
+
+    // Blocked layers of a stack wait together.
+    for (pr, at) in [(&lower, 1), (&upper, 2)] {
+        env.gh.with_pr(pr.as_str(), |p| {
+            p.merge_state = "BLOCKED".into();
+            p.stack = Some(("ST_1".into(), at, 2));
+        });
+        edited(&mut env, pr).await;
+    }
+    let stack = EnableAutoMerge {
+        include_stack: true,
+        ..enable
+    };
+    let w = env.alice.enable_auto_merge(&env.ws, &upper, &stack).await?;
+    let auto = w.pull.spec.fields.auto_merge.unwrap();
+    assert_eq!(auto.method, MergeMethod::Squash);
+    assert_eq!(
+        auto.enabled_by.as_ref().map(UserId::as_str),
+        Some(env.alice_id.as_str())
+    );
+    assert!(
+        env.alice
+            .pull(&env.ws, &lower)
+            .await?
+            .spec
+            .fields
+            .auto_merge
+            .is_some()
+    );
+
+    let w = env.alice.disable_auto_merge(&env.ws, &upper).await?;
+    assert!(w.pull.spec.fields.auto_merge.is_none());
+    assert!(env.gh.pr(lower.as_str()).auto_merge.is_some());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_apply_suggestions(pool: PgPool) -> R {
+    use review::ApplySuggestions;
+    let mut env = with_reviews(pool).await;
+    let pr = opened(&mut env, 95).await;
+    let (before, after) = env.gh.push_pr(
+        pr.as_str(),
+        &[
+            ("pr-95.txt", Some("one\ntwo\nthree\n")),
+            ("b.txt", Some("x\ny\n")),
+        ],
+    );
+    let payload = env.gh.synchronize_payload(pr.as_str(), &before, &after);
+    env.deliver("pull_request", payload).await;
+    let bob = env.gh.add_user("bob");
+    let carol = env.gh.add_user("carol");
+    let (t1, c1) = env.gh.add_pr_thread(
+        pr.as_str(),
+        None,
+        &bob,
+        "pr-95.txt",
+        2,
+        "```suggestion\nTWO\n```",
+    );
+    let (t2, c2) = env.gh.add_pr_thread(
+        pr.as_str(),
+        None,
+        &carol,
+        "b.txt",
+        1,
+        "Better:\n```suggestion\nX\n```",
+    );
+    let (t3, c3) =
+        env.gh
+            .add_pr_thread(pr.as_str(), None, &bob, "b.txt", 2, "```suggestion\nY\n```");
+    env.gh.outdate_pr_thread(&t3);
+    let payload = env.gh.pr_review_payload(pr.as_str(), "created");
+    env.deliver("pull_request_review_comment", payload).await;
+    let id = |s: &str| ReviewCommentId::from(s.to_owned());
+
+    // An outdated thread is refused before anything is written.
+    let apply = ApplySuggestions {
+        comments: vec![id(&c1), id(&c3)],
+        expected_head: after.clone(),
+        message: None,
+    };
+    let e = env
+        .alice
+        .apply_suggestions(&env.ws, &pr, &apply)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::ThreadOutdated);
+    assert_eq!(details(&e)["comment"], c3);
+    assert_eq!(env.gh.pr(pr.as_str()).head_oid, after);
+
+    // One commit as alice, crediting the suggestions' authors, then the threads resolve.
+    let apply = ApplySuggestions {
+        comments: vec![id(&c1), id(&c2)],
+        ..apply
+    };
+    let w = env.alice.apply_suggestions(&env.ws, &pr, &apply).await?;
+    let head = env.gh.pr(pr.as_str()).head_oid;
+    assert_ne!(head, after);
+    assert_eq!(w.pull.spec.fields.head.oid, head);
+    let branch = env.gh.pr(pr.as_str()).head;
+    assert_eq!(
+        env.gh.file(&env.repo, &branch, "pr-95.txt").as_deref(),
+        Some("one\nTWO\nthree\n")
+    );
+    assert_eq!(
+        env.gh.file(&env.repo, &branch, "b.txt").as_deref(),
+        Some("X\ny\n")
+    );
+    let (message, author) = env.gh.commit_message(&head);
+    assert_eq!(author, env.alice_id);
+    assert!(
+        message.starts_with("Apply suggestions from code review\n\n"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Co-authored-by: bob <bob@users.noreply.github.com>"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Co-authored-by: carol <carol@users.noreply.github.com>"),
+        "{message}"
+    );
+    assert!(env.gh.thread_resolved(&t1) && env.gh.thread_resolved(&t2));
+    assert_eq!(w.threads.len(), 2);
+    assert!(w.threads.iter().all(|t| t.spec.resolved));
+    // The new head becomes a revision once sync runs the target the refetch queued.
+    env.sync.drain().await?;
+    assert_eq!(env.alice.pull(&env.ws, &pr).await?.spec.fields.revisions, 3);
+
+    // The old head again is refused with the new one.
+    let e = env
+        .alice
+        .apply_suggestions(&env.ws, &pr, &apply)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PullHeadMoved);
+    assert_eq!(details(&e)["head"], head);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_reviews_apply_suggestions_to_a_fork(pool: PgPool) -> R {
+    use review::ApplySuggestions;
+    let mut env = with_reviews(pool).await;
+    let pr = opened(&mut env, 96).await;
+    let fork = env.gh.add_repo("someone", "fork");
+    env.gh.with_pr(pr.as_str(), |p| {
+        p.head_repo = Some(fork.clone());
+        p.maintainer_can_modify = false;
+    });
+    let bob = env.gh.add_user("bob");
+    let (_, c) = env.gh.add_pr_thread(
+        pr.as_str(),
+        None,
+        &bob,
+        "pr-96.txt",
+        1,
+        "```suggestion\n2\n```",
+    );
+    let payload = env.gh.pr_review_payload(pr.as_str(), "created");
+    env.deliver("pull_request_review_comment", payload).await;
+    let apply = ApplySuggestions {
+        comments: vec![ReviewCommentId::from(c)],
+        expected_head: head_of(&env, &pr).await,
+        message: Some("Take bob's fix".into()),
+    };
+    let e = env
+        .alice
+        .apply_suggestions(&env.ws, &pr, &apply)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::HeadNotWritable);
+    assert_eq!(details(&e)["repo"], "someone/fork");
+    assert!(
+        !env.gh
+            .writes()
+            .iter()
+            .any(|(f, _)| f == "createCommitOnBranch")
+    );
+    Ok(())
+}

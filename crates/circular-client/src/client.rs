@@ -8,14 +8,17 @@ use circular_types::api::{
     FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser, SearchResults, SessionInfo,
     ProjectField, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
 };
-use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewersEdit, SubmitReview};
-use circular_types::{PullId, PullPatch, PullWriteResult, ReviewCommentId, ThreadId};
+use circular_types::review::{
+    ApplySuggestions, EnableAutoMerge, Enqueue, MarkViewed, MergePull, NewReply, NewThread,
+    ReviewersEdit, SubmitReview,
+};
 use circular_types::{
     BulkPatch, Chart, ChartId, CreateChart, ScheduleRequest, UpdateChart, Comment, CommentBody, CommentId, CreateFields, CreateIssue, FieldEvent, Issue,
     IssueId, IssuePatch, Object, RepoId, SessionId, UserId, Workflow, Workspace, WorkspaceId,
     WriteJob,
     WriteJobId, WriteResult,
 };
+use circular_types::{PullId, PullPatch, PullWriteResult, ReviewCommentId, ThreadId};
 use futures_util::StreamExt;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::Serialize;
@@ -653,6 +656,92 @@ impl Client {
             .await
     }
 
+    /// Merges a pull request now. A head that moved past `m.expected_head` fails with
+    /// `pull_head_moved`, whose details name the new head; GitHub's refusal fails with
+    /// `merge_refused`, whose details hold its message.
+    pub async fn merge_pull(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        m: &MergePull,
+    ) -> Result<PullWriteResult> {
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/merge"),
+            m,
+        )
+        .await
+    }
+
+    /// Adds a pull request to its base branch's merge queue.
+    pub async fn enqueue_pull(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        e: &Enqueue,
+    ) -> Result<PullWriteResult> {
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/enqueue"),
+            e,
+        )
+        .await
+    }
+
+    /// Takes a pull request out of its merge queue.
+    pub async fn dequeue_pull(&self, ws: &WorkspaceId, id: &PullId) -> Result<PullWriteResult> {
+        Self::json(self.request(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/enqueue"),
+        )?)
+        .await
+    }
+
+    /// Enables auto-merge.
+    pub async fn enable_auto_merge(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        e: &EnableAutoMerge,
+    ) -> Result<PullWriteResult> {
+        self.call(
+            Method::PUT,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/auto-merge"),
+            e,
+        )
+        .await
+    }
+
+    /// Disables auto-merge.
+    pub async fn disable_auto_merge(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+    ) -> Result<PullWriteResult> {
+        Self::json(self.request(
+            Method::DELETE,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/auto-merge"),
+        )?)
+        .await
+    }
+
+    /// Commits suggestions to the head branch as the caller and resolves their threads. Fails
+    /// with `pull_head_moved`, `thread_outdated`, `head_not_writable` or one of the
+    /// `suggestion_*` codes, whose details name the comment.
+    pub async fn apply_suggestions(
+        &self,
+        ws: &WorkspaceId,
+        id: &PullId,
+        a: &ApplySuggestions,
+    ) -> Result<PullWriteResult> {
+        self.call(
+            Method::POST,
+            &format!("api/v1/workspaces/{ws}/pulls/{id}/suggestions/apply"),
+            a,
+        )
+        .await
+    }
+
     /// Sends one [`PullEdit`](crate::PullEdit), as the overlay shows it, to its route.
     pub async fn pull_edit(&self, ws: &WorkspaceId, id: &PullId, edit: &crate::PullEdit) -> Result<PullWriteResult> {
         use crate::PullEdit as E;
@@ -665,6 +754,12 @@ impl Client {
             E::Reviewers(e) => self.edit_reviewers(ws, id, e).await,
             E::Submit(s) => self.submit_review(ws, id, s).await,
             E::Discard => self.discard_review(ws, id).await,
+            E::Merge(m) => self.merge_pull(ws, id, m).await,
+            E::Enqueue(e) => self.enqueue_pull(ws, id, e).await,
+            E::Dequeue => self.dequeue_pull(ws, id).await,
+            E::EnableAutoMerge(e) => self.enable_auto_merge(ws, id, e).await,
+            E::DisableAutoMerge => self.disable_auto_merge(ws, id).await,
+            E::ApplySuggestions(a) => self.apply_suggestions(ws, id, a).await,
         }
     }
 

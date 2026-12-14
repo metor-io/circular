@@ -1375,3 +1375,44 @@ that should change.
 - **`User::co_author`** moved from `live::files` onto the type, for suggestions' trailers.
 - **The fake** gained `add_bot` (a user whose `__typename` is `Bot`), `minimize_pr_comment`
   and `minimize_comment`.
+
+### Phase 5: Merge and suggestions
+
+- **Merge settings live on `PullHead`**, not `Repo`: `merge_methods` (from the pull request's
+  `repository { mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }`, in GitHub's
+  order) and `queue_required` (`isMergeQueueEnabled`). Every pull request refetch reads them,
+  so they stay current without a repo sync, and the `Repo` upsert can't clobber them. Both are
+  skipped in JSON when empty or false.
+- **Codes:** `pull_head_moved` (3024, 409; details `{expected, head}`), `merge_refused` (4018,
+  409; details `{mutation, type, message}` with GitHub's message) and `head_not_writable`
+  (4019, 403; details `{repo, branch}`).
+- **Routes:** `POST …/pulls/{id}/merge`, `POST|DELETE …/enqueue`, `PUT|DELETE …/auto-merge`,
+  `POST …/suggestions/apply`, all as the caller and answering `PullWriteResult`. The server
+  checks the expected head against the store first, refetching once if they differ, so a
+  moved head is refused before GitHub is asked; a GitHub refusal refetches and answers
+  `pull_head_moved` if the head moved meanwhile, else `merge_refused`. Merge-queue writes
+  also re-read the base branch's queue.
+- **Auto-merge on a stack** (`include_stack`) enables it on the stored lower layers that are
+  open and lack it, bottom up, then on this one, each with the same method. The layers'
+  heads aren't checked: the user only looked at this one.
+- **Applying suggestions** reads `PullHeadAccess` as the user to find the head repo and
+  whether they may push (`viewerPermission` on the head repo, or a cross-repo head with
+  `maintainerCanModify` and base write); otherwise `head_not_writable` before any blob is read.
+  Each file's text comes from the head's blob, `Suggestion::apply` builds the new text, and
+  one `createCommitOnBranch` commits them all with `expectedHeadOid`. The headline is the
+  user's first line or `Apply suggestions from code review`, and the body ends with a
+  `Co-authored-by:` trailer per suggestion author but the user (`User::co_author`). Threads
+  are resolved after the commit; the refetch then reads the new head, and the new revision
+  appears once sync runs the target it queued. A file thread or two comments in one thread
+  is refused with `suggestion_out_of_range` or `suggestion_invalid`.
+- **Client:** `merge_pull`, `enqueue_pull`, `dequeue_pull`, `enable_auto_merge`,
+  `disable_auto_merge` and `apply_suggestions`, and `PullEdit::{Merge, Enqueue, Dequeue,
+  EnableAutoMerge, DisableAutoMerge, ApplySuggestions}`. The overlay shows an enqueue as
+  queued at position 0 (placed by GitHub on refetch), auto-merge on or off at once, and
+  applied threads resolved; `Pending::merging(pull)` and `Pending::applying(pull)` say when to
+  show "Merging…" and "Applying…". Enqueue and auto-merge undo; merge and apply don't.
+- **The fake** merges (refusing a moved head, a closed or draft pull request, a disallowed
+  method, conflicts, `BLOCKED`, and a queue-required branch), queues with `jump`, enables
+  auto-merge (refusing a `CLEAN` pull request, as GitHub does), and moves a review pull
+  request's head when `createCommitOnBranch` commits to its branch. Forks are never writable
+  by the user there.

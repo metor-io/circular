@@ -302,6 +302,37 @@ impl State {
         self.git.head(&repo, &base).expect("base branch")
     }
 
+    /// After a commit to `branch` of `repo`, moves the head of each open review pull request
+    /// whose head is that branch, as a push does (plan 16 §9.6).
+    pub(in crate::fake) fn branch_moved(&mut self, repo: &str, branch: &str, commit: &str) {
+        let pulls: Vec<String> = self
+            .pr
+            .pulls
+            .iter()
+            .filter(|(_, p)| {
+                p.state == "OPEN" && p.head == branch && p.head_repo.as_deref() == Some(repo)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for pull in pulls {
+            self.move_head(&pull, commit, false);
+        }
+    }
+
+    /// Merges a review pull request's head into its base branch with a merge commit by
+    /// `author`; squash and rebase land the same tree.
+    pub(in crate::fake) fn merge_pr_head(&mut self, pull: &str, author: &str) {
+        let base_tip = self.base_tip(pull);
+        let p = &self.pr.pulls[pull];
+        let (repo, base, head) = (p.repo.clone(), p.base.clone(), p.head_oid.clone());
+        let tree = self.git.commits[&head].tree.clone();
+        let message = format!("Merge pull request #{}", p.number);
+        let commit = self
+            .git
+            .new_commit(tree, &message, author, vec![base_tip, head]);
+        self.git.branches.insert((repo, base), commit);
+    }
+
     /// Moves a review pull request's head to `commit`, recounting its files as GitHub does.
     fn move_head(&mut self, pull: &str, commit: &str, forced: bool) {
         let now = self.tick();

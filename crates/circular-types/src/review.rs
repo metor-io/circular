@@ -9,11 +9,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api::double_option;
-use crate::ids::{LabelId, MilestoneId, TeamId, UserId};
+use crate::ids::{LabelId, MilestoneId, ReviewCommentId, TeamId, UserId};
 use crate::object::Object;
 use crate::pull::{
-    PullHead, PullRequest, PullReview, PullState, PullViewer, ReviewComment, ReviewState,
-    ReviewThread, Reviewer, ThreadSubject,
+    MergeMethod, PullHead, PullRequest, PullReview, PullState, PullViewer, ReviewComment,
+    ReviewState, ReviewThread, Reviewer, ThreadSubject,
 };
 use crate::write::{BodyEdit, SetEdit};
 
@@ -280,6 +280,60 @@ impl PullPatch {
             }),
         }
     }
+}
+
+/// `POST …/pulls/{id}/merge`: merges the pull request now (plan 16 §9.5, D159).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MergePull {
+    pub method: MergeMethod,
+    /// The head the user looked at. GitHub refuses the merge if the head moved, and the
+    /// server answers `pull_head_moved` with the new head.
+    pub expected_head: String,
+    /// The merge or squash commit's headline; GitHub's default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<String>,
+    /// The commit message's body; GitHub's default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// `POST …/pulls/{id}/enqueue`: adds the pull request to its base branch's merge queue.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Enqueue {
+    pub expected_head: String,
+    /// Puts it at the front of the queue, if the user's permissions allow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jump: bool,
+}
+
+/// `PUT …/pulls/{id}/auto-merge`: merges the pull request once its requirements are met.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EnableAutoMerge {
+    pub method: MergeMethod,
+    /// Enables auto-merge on the layers of its stack below it too, bottom first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_stack: bool,
+    /// The head the user looked at; GitHub refuses if it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
+}
+
+/// `POST …/pulls/{id}/suggestions/apply`: commits the suggestions in `comments` to the head
+/// branch as the user, then resolves their threads (plan 16 §9.6, D160).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ApplySuggestions {
+    /// Review comments holding one suggestion each, at most one per thread.
+    pub comments: Vec<ReviewCommentId>,
+    pub expected_head: String,
+    /// The commit message; its first line is the headline. "Apply suggestions from code
+    /// review" when absent. `Co-authored-by:` trailers for the suggestions' authors follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl ApplySuggestions {
+    /// The commit headline when the user gives none, as github.com's.
+    pub const HEADLINE: &'static str = "Apply suggestions from code review";
 }
 
 /// What every pull request write answers: the objects it refetched, at the versions the

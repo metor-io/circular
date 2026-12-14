@@ -3,10 +3,13 @@
 
 use chrono::{DateTime, Utc};
 use circular_types::pull::{
-    PendingReply, PendingReview, PendingThread, PullHead, PullViewer, RepoPermission, ReviewThread,
-    ViewedState, ViewerCan,
+    AutoMerge, PendingReply, PendingReview, PendingThread, PullHead, PullViewer, QueueEntry,
+    QueueState, RepoPermission, ReviewThread, ViewedState, ViewerCan,
 };
-use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewersEdit, SubmitReview};
+use circular_types::review::{
+    ApplySuggestions, EnableAutoMerge, Enqueue, MarkViewed, MergePull, NewReply, NewThread,
+    ReviewersEdit, SubmitReview,
+};
 use circular_types::{PullId, PullPatch, PullReviewId, PullWriteResult, ThreadId, UserId};
 
 use super::{Pending, PendingId};
@@ -31,6 +34,15 @@ pub enum PullEdit {
     Submit(SubmitReview),
     /// Discards the pending review with its drafts.
     Discard,
+    /// Merges now; [`Pending::merging`] holds until the replica shows it merged.
+    Merge(MergePull),
+    /// Adds it to the merge queue; shown queued with no position (0) until the queue's read.
+    Enqueue(Enqueue),
+    Dequeue,
+    EnableAutoMerge(EnableAutoMerge),
+    DisableAutoMerge,
+    /// Commits suggestions and resolves their threads; [`Pending::applying`] holds meanwhile.
+    ApplySuggestions(ApplySuggestions),
 }
 
 /// The versions a write's answer carried, which the replica must reach before it drops.
@@ -91,7 +103,31 @@ impl Pending {
                     viewed: !m.viewed,
                 }))
             }
-            PullEdit::DraftThread(_) | PullEdit::Reply { .. } | PullEdit::Submit(_) | PullEdit::Discard => None,
+            PullEdit::Enqueue(_) => Some(PullEdit::Dequeue),
+            PullEdit::Dequeue => head.queue.as_ref().map(|_| {
+                PullEdit::Enqueue(Enqueue {
+                    expected_head: head.head.oid.clone(),
+                    jump: false,
+                })
+            }),
+            // Undoing restores the method auto-merge had, or turns it off again.
+            PullEdit::EnableAutoMerge(_) | PullEdit::DisableAutoMerge => match &head.auto_merge {
+                Some(was) => Some(PullEdit::EnableAutoMerge(EnableAutoMerge {
+                    method: was.method,
+                    include_stack: false,
+                    expected_head: None,
+                })),
+                None if matches!(edit, PullEdit::EnableAutoMerge(_)) => {
+                    Some(PullEdit::DisableAutoMerge)
+                }
+                None => None,
+            },
+            PullEdit::DraftThread(_)
+            | PullEdit::Reply { .. }
+            | PullEdit::Submit(_)
+            | PullEdit::Discard
+            | PullEdit::Merge(_)
+            | PullEdit::ApplySuggestions(_) => None,
         };
         let id = PendingId(self.next);
         self.next += 1;
@@ -168,6 +204,23 @@ impl Pending {
             match &e.edit {
                 PullEdit::Patch(p) => p.apply(&mut head, &mut body),
                 PullEdit::Reviewers(r) => r.apply(&mut head),
+                PullEdit::Enqueue(_) => {
+                    head.queue.get_or_insert(QueueEntry {
+                        position: 0,
+                        state: QueueState::Queued,
+                        enqueued_at: e.at,
+                        eta_secs: None,
+                    });
+                }
+                PullEdit::Dequeue => head.queue = None,
+                PullEdit::EnableAutoMerge(a) => {
+                    head.auto_merge = Some(AutoMerge {
+                        method: a.method,
+                        enabled_by: Some(e.me.clone()),
+                        enabled_at: Some(e.at),
+                    });
+                }
+                PullEdit::DisableAutoMerge => head.auto_merge = None,
                 _ => {}
             }
         }
@@ -224,17 +277,45 @@ impl Pending {
         Some(viewer)
     }
 
-    /// Thread `id` from the replica with pending resolves applied.
+    /// Thread `id` from the replica with pending resolves applied. Applying a suggestion in it
+    /// resolves it, as the write will.
     pub fn thread(&self, replica: &Replica, id: &ThreadId) -> Option<ReviewThread> {
         let mut thread = replica.threads.get(id)?.spec.clone();
         for e in &self.pull_entries {
-            if let PullEdit::Resolve { thread: t, resolved } = &e.edit
-                && t == id
-            {
-                thread.resolved = *resolved;
+            match &e.edit {
+                PullEdit::Resolve {
+                    thread: t,
+                    resolved,
+                } if t == id => thread.resolved = *resolved,
+                PullEdit::ApplySuggestions(a)
+                    if a.comments.iter().any(|c| {
+                        replica
+                            .review_comments
+                            .get(c)
+                            .is_some_and(|c| c.spec.thread == *id)
+                    }) =>
+                {
+                    thread.resolved = true;
+                }
+                _ => {}
             }
         }
         Some(thread)
+    }
+
+    /// Whether a merge of `pull` is in flight: the GUI shows "Merging…" until the replica
+    /// shows it merged.
+    pub fn merging(&self, pull: &PullId) -> bool {
+        self.pull_entries
+            .iter()
+            .any(|e| e.pull == *pull && matches!(e.edit, PullEdit::Merge(_)))
+    }
+
+    /// Whether suggestions are being applied to `pull`, for "Applying…".
+    pub fn applying(&self, pull: &PullId) -> bool {
+        self.pull_entries
+            .iter()
+            .any(|e| e.pull == *pull && matches!(e.edit, PullEdit::ApplySuggestions(_)))
     }
 
     /// Replies posted at once in thread `id` that the replica doesn't hold yet, oldest first.

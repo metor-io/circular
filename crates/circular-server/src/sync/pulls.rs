@@ -18,8 +18,8 @@ use circular_github::pulls::{
 use circular_github::queries::{Connection, GhActor};
 use circular_types::live::CheckState;
 use circular_types::pull::{
-    AutoMerge, BranchTip, CheckSummary, HeadRef, LineRef, Mergeable, PullHead, PullState,
-    QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Side, StackPlace, ThreadSubject,
+    AutoMerge, BranchTip, CheckSummary, HeadRef, LineRef, MergeMethod, Mergeable, PullHead,
+    PullState, QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Side, StackPlace, ThreadSubject,
     ThreadSummary,
 };
 use circular_types::api::{Check, CheckKind, PullChecks, PullDetail};
@@ -914,6 +914,20 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
                 eta_secs: q.estimated_time_to_merge,
             })
         }),
+        merge_methods: gh
+            .merge_settings
+            .map(|m| {
+                [
+                    (m.merge_commit_allowed, MergeMethod::Merge),
+                    (m.squash_merge_allowed, MergeMethod::Squash),
+                    (m.rebase_merge_allowed, MergeMethod::Rebase),
+                ]
+                .into_iter()
+                .filter_map(|(allowed, method)| allowed.then_some(method))
+                .collect()
+            })
+            .unwrap_or_default(),
+        queue_required: gh.is_merge_queue_enabled,
         auto_merge: gh.auto_merge_request.as_ref().and_then(|a| {
             Some(AutoMerge {
                 method: enum_of(&a.merge_method)?,

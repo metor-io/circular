@@ -876,6 +876,8 @@ fn pull_requests() {
             enabled_by: Some(node("U_kgDOme")),
             enabled_at: None,
         }),
+        merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash],
+        queue_required: true,
         stack: Some(StackPlace {
             stack: "ST_1".into(),
             position: 1,
@@ -909,6 +911,7 @@ fn pull_requests() {
         "queue": {"position": 2, "state": "awaiting_checks",
                   "enqueued_at": "2026-12-03T00:00:00Z", "eta_secs": 600},
         "auto_merge": {"method": "squash", "enabled_by": "U_kgDOme"},
+        "merge_methods": ["merge", "squash"], "queue_required": true,
         "stack": {"stack": "ST_1", "position": 1, "size": 2},
         "closes": ["I_kwDOAbc"],
         "comment_count": 3,

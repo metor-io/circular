@@ -98,6 +98,8 @@ struct Repo {
     archived: bool,
     labels: BTreeMap<String, Value>,
     milestones: BTreeMap<String, Value>,
+    /// Whether merge commits, squash merges and rebase merges are allowed, in that order.
+    merge_methods: [bool; 3],
 }
 
 struct Issue {
@@ -287,6 +289,7 @@ impl FakeGitHub {
                 archived: false,
                 labels: BTreeMap::new(),
                 milestones: BTreeMap::new(),
+                merge_methods: [true; 3],
             },
         );
         id
@@ -298,6 +301,12 @@ impl FakeGitHub {
         let r = s.repos.get_mut(repo).expect("repo");
         r.owner = owner.into();
         r.name = name.into();
+    }
+
+    /// Sets which merge methods a repository allows: merge commits, squash and rebase. All are
+    /// allowed by default.
+    pub fn set_merge_methods(&self, repo: &str, merge: bool, squash: bool, rebase: bool) {
+        self.lock().repos.get_mut(repo).expect("repo").merge_methods = [merge, squash, rebase];
     }
 
     /// Adds a user and returns its id.
@@ -1230,6 +1239,13 @@ impl Respond for GraphQl {
             let mut s = self.0.lock().expect("fake lock");
             let user = s.oauth.access.get(token).cloned();
             let data = s.answer_viewer(&body["variables"], user.as_deref());
+            return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
+        }
+        if op == "PullHeadAccess" {
+            // As the user: whether they may push to the head branch.
+            let mut s = self.0.lock().expect("fake lock");
+            let user = s.oauth.access.get(token).cloned();
+            let data = s.answer_head_access(&body["variables"], user.as_deref());
             return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
         }
         if op == "BlobsAt" {

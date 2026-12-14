@@ -59,6 +59,11 @@ pub struct FakePr {
     /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
     pub mergeable: String,
     pub merge_state: String,
+    /// Whether its base branch merges through a merge queue: merging is then refused and
+    /// enqueueing allowed.
+    pub queue_required: bool,
+    /// Whether a fork head allows edits by the base repo's maintainers.
+    pub maintainer_can_modify: bool,
     /// Pending review requests, oldest first.
     pub requests: Vec<FakeRequest>,
     /// Issue ids it closes on merge.
@@ -241,6 +246,8 @@ impl FakeGitHub {
                 deletions: 0,
                 mergeable: "MERGEABLE".into(),
                 merge_state: "CLEAN".into(),
+                queue_required: false,
+                maintainer_can_modify: true,
                 requests: Vec::new(),
                 closes: Vec::new(),
                 checks: Vec::new(),
@@ -669,6 +676,9 @@ impl State {
         let rest = json!({
             "changedFiles": p.changed_files, "additions": p.additions, "deletions": p.deletions,
             "mergeable": p.mergeable, "mergeStateStatus": p.merge_state,
+            "isMergeQueueEnabled": p.queue_required,
+            "mergeSettings": {"mergeCommitAllowed": repo.merge_methods[0],
+                "squashMergeAllowed": repo.merge_methods[1], "rebaseMergeAllowed": repo.merge_methods[2]},
             "reviewDecision": self.review_decision(id),
             "comments": {"totalCount": comments},
             "reviewRequests": {"nodes": requests},

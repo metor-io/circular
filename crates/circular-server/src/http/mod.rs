@@ -240,9 +240,31 @@ pub fn router(state: AppState) -> Router {
             "/workspaces/{ws}/pulls/{id}/review/comments/{comment}",
             patch(reviews::edit_comment).delete(reviews::delete_comment),
         )
-        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/replies", post(reviews::reply))
-        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/resolve", post(reviews::resolve))
-        .route("/workspaces/{ws}/pulls/{id}/threads/{thread}/unresolve", post(reviews::unresolve))
+        .route(
+            "/workspaces/{ws}/pulls/{id}/threads/{thread}/replies",
+            post(reviews::reply),
+        )
+        .route(
+            "/workspaces/{ws}/pulls/{id}/threads/{thread}/resolve",
+            post(reviews::resolve),
+        )
+        .route(
+            "/workspaces/{ws}/pulls/{id}/threads/{thread}/unresolve",
+            post(reviews::unresolve),
+        )
+        .route("/workspaces/{ws}/pulls/{id}/merge", post(reviews::merge))
+        .route(
+            "/workspaces/{ws}/pulls/{id}/enqueue",
+            post(reviews::enqueue).delete(reviews::dequeue),
+        )
+        .route(
+            "/workspaces/{ws}/pulls/{id}/auto-merge",
+            put(reviews::enable_auto_merge).delete(reviews::disable_auto_merge),
+        )
+        .route(
+            "/workspaces/{ws}/pulls/{id}/suggestions/apply",
+            post(reviews::apply_suggestions),
+        )
         .route("/workspaces/{ws}/pulls/{id}/detail", get(pulls::detail))
         .route("/workspaces/{ws}/pulls/{id}/checks", get(pulls::checks))
         .route(
