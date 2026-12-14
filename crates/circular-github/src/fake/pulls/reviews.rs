@@ -184,13 +184,26 @@ impl State {
             .and_then(|u| self.pr.pending_of(&id, u))
             .map(|rid| self.pending_json(&rid));
         let write = user.is_some_and(|u| !self.denied.contains(u));
+        // Every thread of the pull, its sides and first comment, as GitHub lists them to the
+        // author of a pending one too.
+        let threads: Vec<Value> = self
+            .pr
+            .threads
+            .values()
+            .filter(|t| t.pull == id && !t.file)
+            .map(|t| {
+                json!({"diffSide": t.side, "startDiffSide": t.start.map(|_| t.side.clone()),
+                "comments": {"nodes": t.comments.first().map(|c| json!({"id": c})).into_iter().collect::<Vec<_>>()}})
+            })
+            .collect();
         let p = &self.pr.pulls[&id];
         json!({"node": {"__typename": "PullRequest", "headRefOid": p.head_oid,
             "viewerCanUpdate": write, "viewerCanMergeAsAdmin": false,
             "viewerCanEnableAutoMerge": write, "viewerCanApplySuggestion": write,
             "repository": {"viewerPermission": if write { "WRITE" } else { "READ" }},
             "files": self.page(files, vars["files"].as_str()),
-            "reviews": {"nodes": pending.into_iter().collect::<Vec<_>>()}}})
+            "reviews": {"nodes": pending.into_iter().collect::<Vec<_>>()},
+            "reviewThreads": {"nodes": threads}}})
     }
 
     /// `PullHeadAccess` as `user` reads it: nobody pushes to a fork in the fake, and only
@@ -232,10 +245,8 @@ impl State {
             .map(|(cid, c)| {
                 let t = &self.pr.threads[&c.thread];
                 let line = (!t.file).then_some(t.line);
-                let side = (!t.file).then(|| t.side.clone());
                 (&c.created_at, json!({"id": cid, "body": c.body, "path": t.path,
-                    "line": line, "startLine": t.start, "diffSide": side,
-                    "startDiffSide": t.start.and(side.clone()),
+                    "line": line, "startLine": t.start,
                     "subjectType": if t.file { "FILE" } else { "LINE" },
                     "replyTo": c.reply_to.as_ref().map(|r| json!({"id": r}))}))
             })

@@ -224,7 +224,7 @@ impl SyncEngine {
                     replies: Vec::new(),
                 };
                 for c in r.comments.items() {
-                    pend(&mut conn, &mut review, c).await?;
+                    pend(&mut conn, &mut review, c, gh.sides_of(&c.id)).await?;
                 }
                 Some(review)
             }
@@ -309,8 +309,13 @@ impl SyncEngine {
 }
 
 /// Files a pending comment `c` under `review`: a reply when it answers a stored comment, else a
-/// new thread.
-async fn pend(conn: &mut PgConnection, review: &mut PendingReview, c: &GhPendingComment) -> Result<()> {
+/// new thread, on the `sides` its thread holds (the right side when GitHub listed none).
+async fn pend(
+    conn: &mut PgConnection,
+    review: &mut PendingReview,
+    c: &GhPendingComment,
+    sides: Option<(Option<&str>, Option<&str>)>,
+) -> Result<()> {
     if let Some(to) = &c.reply_to {
         let stored = store::find::<ReviewComment>(conn, &ReviewCommentId::from(to.id.clone())).await?;
         // A reply to a thread that is itself still a draft, or not yet synced, stays out.
@@ -329,9 +334,9 @@ async fn pend(conn: &mut PgConnection, review: &mut PendingReview, c: &GhPending
         path: c.path.clone(),
         subject: super::pulls::subject(
             file,
-            c.diff_side.as_deref(),
+            sides.and_then(|s| s.0),
             c.line,
-            c.start_diff_side.as_deref(),
+            sides.and_then(|s| s.1),
             c.start_line,
         ),
         body: c.body.clone(),

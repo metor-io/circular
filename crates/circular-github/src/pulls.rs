@@ -731,8 +731,8 @@ impl Query for PullViewerQuery {
     repository { viewerPermission }
     files(first: 100, after: $files) { pageInfo { hasNextPage endCursor } nodes { path viewerViewedState } }
     reviews(states: PENDING, first: 1) { nodes { id body commit { oid }
-      comments(first: 100) { nodes { id body path line startLine diffSide startDiffSide subjectType
-        replyTo { id } } } } }
+      comments(first: 100) { nodes { id body path line startLine subjectType replyTo { id } } } } }
+    reviewThreads(last: 100) { nodes { diffSide startDiffSide comments(first: 1) { nodes { id } } } }
   } } }";
     type Vars = ViewerPage;
     type Data = NodeData<GhPullViewer>;
@@ -750,6 +750,33 @@ pub struct GhPullViewer {
     pub repository: GhViewerRepo,
     pub files: Option<Connection<GhViewedFile>>,
     pub reviews: Option<Connection<GhPendingReview>>,
+    /// The sides of the pull request's threads, by first comment. A review comment has no side
+    /// of its own in GraphQL: its thread holds it, and the author's token sees their pending
+    /// threads here too.
+    #[serde(default)]
+    pub review_threads: Option<Connection<GhThreadSides>>,
+}
+
+/// A review thread's sides and its first comment, which names the thread for
+/// [`GhPullViewer::sides_of`].
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhThreadSides {
+    pub diff_side: Option<String>,
+    pub start_diff_side: Option<String>,
+    pub comments: Connection<Node>,
+}
+
+impl GhPullViewer {
+    /// The diff side and start side of the thread `comment` starts, `LEFT` or `RIGHT`; `None`
+    /// when no listed thread starts with it.
+    pub fn sides_of(&self, comment: &str) -> Option<(Option<&str>, Option<&str>)> {
+        self.review_threads
+            .iter()
+            .flat_map(|c| c.items())
+            .find(|t| t.comments.items().next().is_some_and(|c| c.id == comment))
+            .map(|t| (t.diff_side.as_deref(), t.start_diff_side.as_deref()))
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -835,8 +862,6 @@ pub struct GhPendingComment {
     pub path: String,
     pub line: Option<u32>,
     pub start_line: Option<u32>,
-    pub diff_side: Option<String>,
-    pub start_diff_side: Option<String>,
     /// `LINE` or `FILE`.
     pub subject_type: Option<String>,
     pub reply_to: Option<Node>,
