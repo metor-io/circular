@@ -273,7 +273,7 @@ async fn db_api_search_docs_sections_and_mentions(pool: PgPool) -> R {
     let found = env.search.search(&env.ws, "alpha", None, today, 20, None).await?;
     let doc_hit = found.hits.iter().find_map(|h| match &h.target {
         HitTarget::Document { document, section } => Some((document.clone(), section.clone())),
-        HitTarget::Issue { .. } => None,
+        HitTarget::Issue { .. } | HitTarget::Pull { .. } => None,
     });
     let (document, section) = doc_hit.expect("a document hit");
     assert_eq!(section.headings, ["Alpha"]);

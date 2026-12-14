@@ -409,6 +409,7 @@ async fn db_events_and_versions(pool: PgPool) -> R {
                 name: None,
                 avatar_url: "x".into(),
                 bot: false,
+                reviewer: circular_types::pull::ReviewerKind::Human,
             },
             &webhook(),
         )
@@ -496,6 +497,7 @@ async fn db_lost_insert_race_is_retryable(pool: PgPool) -> R {
         name: None,
         avatar_url: "x".into(),
         bot: false,
+        reviewer: circular_types::pull::ReviewerKind::Human,
     };
     let id: UserId = node("U_race");
     let mut first = Tx::begin(&pool).await?;

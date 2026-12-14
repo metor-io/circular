@@ -822,6 +822,7 @@ pub(crate) mod tests {
                     name: None,
                     avatar_url: String::new(),
                     bot: false,
+                    reviewer: circular_types::pull::ReviewerKind::Human,
                 },
             )));
         }

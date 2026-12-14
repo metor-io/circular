@@ -405,7 +405,10 @@ impl State {
                     false => format!("{headline}\n\n{body}"),
                 };
                 let expected = input["expectedHeadOid"].as_str();
-                let commit = self.git.commit(&repo, branch, expected, &additions, &deletions, &message, actor)?;
+                let commit = self.git.commit(
+                    &repo, branch, expected, &additions, &deletions, &message, actor,
+                )?;
+                self.branch_moved(&repo, branch, &commit);
                 Ok(json!({"commit": {"oid": commit}}))
             })(),
             "createPullRequest" => (|| {

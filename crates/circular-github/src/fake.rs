@@ -53,6 +53,8 @@ struct State {
     page_size: usize,
     repos: BTreeMap<String, Repo>,
     users: BTreeMap<String, Value>,
+    /// Users that are `Bot` accounts, by id.
+    bots: HashSet<String>,
     issues: BTreeMap<String, Issue>,
     comments: BTreeMap<String, Comment>,
     projects: BTreeMap<String, Project>,
@@ -96,6 +98,8 @@ struct Repo {
     archived: bool,
     labels: BTreeMap<String, Value>,
     milestones: BTreeMap<String, Value>,
+    /// Whether merge commits, squash merges and rebase merges are allowed, in that order.
+    merge_methods: [bool; 3],
 }
 
 struct Issue {
@@ -123,6 +127,8 @@ struct Comment {
     author: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// GitHub's `minimizedReason` once hidden, such as `OUTDATED`.
+    minimized: Option<String>,
 }
 
 struct Project {
@@ -283,6 +289,7 @@ impl FakeGitHub {
                 archived: false,
                 labels: BTreeMap::new(),
                 milestones: BTreeMap::new(),
+                merge_methods: [true; 3],
             },
         );
         id
@@ -296,6 +303,12 @@ impl FakeGitHub {
         r.name = name.into();
     }
 
+    /// Sets which merge methods a repository allows: merge commits, squash and rebase. All are
+    /// allowed by default.
+    pub fn set_merge_methods(&self, repo: &str, merge: bool, squash: bool, rebase: bool) {
+        self.lock().repos.get_mut(repo).expect("repo").merge_methods = [merge, squash, rebase];
+    }
+
     /// Adds a user and returns its id.
     pub fn add_user(&self, login: &str) -> String {
         let mut s = self.lock();
@@ -303,6 +316,14 @@ impl FakeGitHub {
         let user = json!({"id": id, "login": login, "name": null,
             "avatarUrl": format!("https://avatars.example/{login}")});
         s.users.insert(id.clone(), user);
+        id
+    }
+
+    /// Adds a `Bot` account, such as an App or an AI reviewer, and returns its id. It reads as
+    /// a user whose `__typename` is `Bot`.
+    pub fn add_bot(&self, login: &str) -> String {
+        let id = self.add_user(login);
+        self.lock().bots.insert(id.clone());
         id
     }
 
@@ -565,9 +586,20 @@ impl FakeGitHub {
                 author: author.map(str::to_owned),
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         id
+    }
+
+    /// Hides a conversation comment as a maintainer does, with GitHub's reason, such as
+    /// `OUTDATED` or `SPAM`.
+    pub fn minimize_comment(&self, comment: &str, reason: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        let c = s.comments.get_mut(comment).expect("comment");
+        c.minimized = Some(reason.to_owned());
+        c.updated_at = now;
     }
 
     /// Deletes a comment.
@@ -855,7 +887,8 @@ impl State {
         let Some(u) = user.and_then(|u| self.users.get(u)) else {
             return Value::Null;
         };
-        json!({"__typename": "User", "login": u["login"], "avatarUrl": u["avatarUrl"], "id": u["id"]})
+        let typename = if self.bots.contains(u["id"].as_str().unwrap_or_default()) { "Bot" } else { "User" };
+        json!({"__typename": typename, "login": u["login"], "avatarUrl": u["avatarUrl"], "id": u["id"]})
     }
 
     fn issue_json(&self, id: &str) -> Value {
@@ -899,7 +932,8 @@ impl State {
         json!({"__typename": "IssueComment", "id": id, "body": c.body,
             "createdAt": c.created_at, "updatedAt": c.updated_at,
             "author": self.actor(c.author.as_ref()), "issue": {"id": c.subject},
-            "pullRequest": self.pr.pulls.contains_key(&c.subject).then(|| json!({"id": c.subject}))})
+            "pullRequest": self.pr.pulls.contains_key(&c.subject).then(|| json!({"id": c.subject})),
+            "isMinimized": c.minimized.is_some(), "minimizedReason": c.minimized})
     }
 
     fn item_json(&self, id: &str) -> Value {
@@ -1205,6 +1239,13 @@ impl Respond for GraphQl {
             let mut s = self.0.lock().expect("fake lock");
             let user = s.oauth.access.get(token).cloned();
             let data = s.answer_viewer(&body["variables"], user.as_deref());
+            return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
+        }
+        if op == "PullHeadAccess" {
+            // As the user: whether they may push to the head branch.
+            let mut s = self.0.lock().expect("fake lock");
+            let user = s.oauth.access.get(token).cloned();
+            let data = s.answer_head_access(&body["variables"], user.as_deref());
             return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
         }
         if op == "BlobsAt" {
@@ -1696,6 +1737,7 @@ impl State {
                         author: (actor != "installation").then(|| actor.to_owned()),
                         created_at: now,
                         updated_at: now,
+                        minimized: None,
                     },
                 );
                 Ok(json!({"commentEdge": {"node": {"id": id}}}))

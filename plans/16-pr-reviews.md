@@ -1347,3 +1347,95 @@ change.
   denied user. It answers every mutation above and REST `DELETE …/requested_reviewers`, and
   tests read its state with `viewed_marks`, `pending_review`, `review_state`,
   `review_comments` and `thread_resolved`.
+
+## Implementation notes (phases 4–6)
+
+Small choices made while building AI reviewers, merging and suggestions, and search. Flag any
+that should change.
+
+### Phase 4: AI reviewers
+
+- **`ReviewerKind::of(user, ai_reviewers)`** is the one classifier: a login in the
+  workspace's `ai_reviewers` is `Ai` whatever the account; a `Bot` account is `Ai` if its login
+  is in the built-in `pull::AI_REVIEWERS` (Copilot's reviewer, CodeRabbit, Gemini Code
+  Assist, Greptile, Sourcery, Cursor, Claude), else `Bot`; everyone else is `Human`. Logins
+  compare without case and without REST's `[bot]` suffix. The built-in list is a gap-fill:
+  without it every workspace would have to list Copilot by hand.
+- **`User.reviewer`** is filled when served: the snapshot, the hub's user events and its
+  fill-ins classify with the serving workspace's list. It is skipped in JSON when `Human`, and
+  the store always holds `Human`, so no wire golden of a person changed. A change to the list
+  resends nothing, so the client's `Replica::reviewer_kind(user)` recomputes from the
+  replica's workspace; the GUI should use it rather than the served field.
+- **Minimized state.** Review comments already carried `minimized`; conversation comments now
+  do too (`Comment.minimized`, GitHub's `minimizedReason` lowercased), from
+  `isMinimized minimizedReason` on `IssueComments` and `Comment`.
+- **The filter.** `reviewer:` takes `ai`, `bot` or `human` besides a login: a pull request
+  matches when someone of that kind is asked for a review or has given one (requests and
+  `latest_reviews`). `reviewer:@bot` still names a user called `bot`.
+- **`User::co_author`** moved from `live::files` onto the type, for suggestions' trailers.
+- **The fake** gained `add_bot` (a user whose `__typename` is `Bot`), `minimize_pr_comment`
+  and `minimize_comment`.
+
+### Phase 5: Merge and suggestions
+
+- **Merge settings live on `PullHead`**, not `Repo`: `merge_methods` (from the pull request's
+  `repository { mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }`, in GitHub's
+  order) and `queue_required` (`isMergeQueueEnabled`). Every pull request refetch reads them,
+  so they stay current without a repo sync, and the `Repo` upsert can't clobber them. Both are
+  skipped in JSON when empty or false.
+- **Codes:** `pull_head_moved` (3024, 409; details `{expected, head}`), `merge_refused` (4018,
+  409; details `{mutation, type, message}` with GitHub's message) and `head_not_writable`
+  (4019, 403; details `{repo, branch}`).
+- **Routes:** `POST …/pulls/{id}/merge`, `POST|DELETE …/enqueue`, `PUT|DELETE …/auto-merge`,
+  `POST …/suggestions/apply`, all as the caller and answering `PullWriteResult`. The server
+  checks the expected head against the store first, refetching once if they differ, so a
+  moved head is refused before GitHub is asked; a GitHub refusal refetches and answers
+  `pull_head_moved` if the head moved meanwhile, else `merge_refused`. Merge-queue writes
+  also re-read the base branch's queue.
+- **Auto-merge on a stack** (`include_stack`) enables it on the stored lower layers that are
+  open and lack it, bottom up, then on this one, each with the same method. The layers'
+  heads aren't checked: the user only looked at this one.
+- **Applying suggestions** reads `PullHeadAccess` as the user to find the head repo and
+  whether they may push (`viewerPermission` on the head repo, or a cross-repo head with
+  `maintainerCanModify` and base write); otherwise `head_not_writable` before any blob is read.
+  Each file's text comes from the head's blob, `Suggestion::apply` builds the new text, and
+  one `createCommitOnBranch` commits them all with `expectedHeadOid`. The headline is the
+  user's first line or `Apply suggestions from code review`, and the body ends with a
+  `Co-authored-by:` trailer per suggestion author but the user (`User::co_author`). Threads
+  are resolved after the commit; the refetch then reads the new head, and the new revision
+  appears once sync runs the target it queued. A file thread or two comments in one thread
+  is refused with `suggestion_out_of_range` or `suggestion_invalid`.
+- **Client:** `merge_pull`, `enqueue_pull`, `dequeue_pull`, `enable_auto_merge`,
+  `disable_auto_merge` and `apply_suggestions`, and `PullEdit::{Merge, Enqueue, Dequeue,
+  EnableAutoMerge, DisableAutoMerge, ApplySuggestions}`. The overlay shows an enqueue as
+  queued at position 0 (placed by GitHub on refetch), auto-merge on or off at once, and
+  applied threads resolved; `Pending::merging(pull)` and `Pending::applying(pull)` say when to
+  show "Merging…" and "Applying…". Enqueue and auto-merge undo; merge and apply don't.
+- **The fake** merges (refusing a moved head, a closed or draft pull request, a disallowed
+  method, conflicts, `BLOCKED`, and a queue-required branch), queues with `jump`, enables
+  auto-merge (refusing a `CLEAN` pull request, as GitHub does), and moves a review pull
+  request's head when `createCommitOnBranch` commits to its branch. Forks are never writable
+  by the user there.
+
+### Phase 6: Search
+
+- **One table for both.** Migration 12 adds `search_docs.kind` (`issue` or `pull`) and marks
+  every stored pull request dirty. The `issue` columns of `search_docs` and `search_dirty`
+  now hold a pull request's id too; renaming them wasn't worth the churn of every query.
+- **`Tx`** marks a pull request dirty when it is written and when a conversation comment on it
+  is (`subject.pull`). Review comments aren't indexed (§10).
+- **The text** is the title (A), the body (B) and the conversation (C), one vector per pull
+  request, as issues. Snippets come from the same three.
+- **Scope.** Candidates are the board's issues and the pull requests in the workspace's
+  replica (`replica::pulls_in!`, now exported), so a pull request outside every review repo,
+  or closed past `closed_days`, isn't found. Filters run `Resolved::matches_pull` on the
+  replica's heads without the caller's viewer, so in search every pull request counts as
+  unviewed for `viewed:`.
+- **Hits** are `HitTarget::Pull { pull }` (`{"kind": "pull", "pull": "PR_…"}`), with
+  `HitTarget::pull()` beside `issue()`. Text queries rank issues, pull requests and documents
+  together; `is:pr` and `is:issue` narrow them, and pull-request-only filters (`is:draft`,
+  `review:` and the rest) drop issues. A filter-only `is:pr` lists the replica's pull requests
+  by `github_updated_at`, newest first, unpaged: `after` answers nothing more.
+- **Bodies for search (gap-fill 9).** A refetch queues a `pull_body` read when the stored body
+  was never read or the title changed, as an edit does. Pushes and CI churn don't reread it;
+  a body edited alone is read when someone opens the page, as before.

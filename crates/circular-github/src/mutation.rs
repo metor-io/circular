@@ -179,7 +179,38 @@ pub enum Mutation {
     /// Converts a pull request to a draft, or with `draft` false, marks it ready for review.
     SetDraft { id: String, draft: bool },
     /// Closes a pull request, or with `open`, reopens it.
-    SetPullOpen { id: String, open: bool },
+    SetPullOpen {
+        id: String,
+        open: bool,
+    },
+    /// Merges a pull request with `method` (GitHub's `PullRequestMergeMethod`), refused unless
+    /// its head is still `expected_head` (plan 16 §9.5).
+    MergePull {
+        pull: String,
+        method: &'static str,
+        expected_head: String,
+        headline: Option<String>,
+        body: Option<String>,
+    },
+    /// Adds a pull request to its base branch's merge queue, at the front with `jump`.
+    Enqueue {
+        pull: String,
+        expected_head: String,
+        jump: bool,
+    },
+    /// Takes a pull request out of its merge queue.
+    Dequeue {
+        pull: String,
+    },
+    /// Enables auto-merge with `method`, refused if the head moved past `expected_head`.
+    EnableAutoMerge {
+        pull: String,
+        method: &'static str,
+        expected_head: Option<String>,
+    },
+    DisableAutoMerge {
+        pull: String,
+    },
 }
 
 /// A new review thread: a line, a range of lines, or with `line` `None`, the whole file.
@@ -230,10 +261,11 @@ impl MutationError {
         self.message.contains("updateIssueFieldValue")
     }
 
-    /// Whether GitHub refused a commit because its branch moved past the expected head.
+    /// Whether GitHub refused a commit or merge because the branch moved past the expected head.
     pub fn is_stale_head(&self) -> bool {
         self.kind.as_deref() == Some("STALE_DATA")
             || self.message.contains("Expected branch to point to")
+            || self.message.contains("Head branch was modified")
     }
 
     /// Whether GitHub refused for lack of permission.
@@ -378,12 +410,41 @@ impl Mutation {
                 "MarkPullRequestReadyForReviewInput",
                 "pullRequest { id }",
             ),
-            Self::SetPullOpen { open: true, .. } => {
-                ("reopenPullRequest", "ReopenPullRequestInput", "pullRequest { id }")
-            }
-            Self::SetPullOpen { .. } => {
-                ("closePullRequest", "ClosePullRequestInput", "pullRequest { id }")
-            }
+            Self::SetPullOpen { open: true, .. } => (
+                "reopenPullRequest",
+                "ReopenPullRequestInput",
+                "pullRequest { id }",
+            ),
+            Self::SetPullOpen { .. } => (
+                "closePullRequest",
+                "ClosePullRequestInput",
+                "pullRequest { id }",
+            ),
+            Self::MergePull { .. } => (
+                "mergePullRequest",
+                "MergePullRequestInput",
+                "pullRequest { id }",
+            ),
+            Self::Enqueue { .. } => (
+                "enqueuePullRequest",
+                "EnqueuePullRequestInput",
+                "mergeQueueEntry { id }",
+            ),
+            Self::Dequeue { .. } => (
+                "dequeuePullRequest",
+                "DequeuePullRequestInput",
+                "mergeQueueEntry { id }",
+            ),
+            Self::EnableAutoMerge { .. } => (
+                "enablePullRequestAutoMerge",
+                "EnablePullRequestAutoMergeInput",
+                "pullRequest { id }",
+            ),
+            Self::DisableAutoMerge { .. } => (
+                "disablePullRequestAutoMerge",
+                "DisablePullRequestAutoMergeInput",
+                "pullRequest { id }",
+            ),
         }
     }
 
@@ -701,6 +762,48 @@ impl Mutation {
             Self::SetDraft { id, .. } | Self::SetPullOpen { id, .. } => {
                 put("pullRequestId", json!(id));
             }
+            Self::MergePull {
+                pull,
+                method,
+                expected_head,
+                headline,
+                body,
+            } => {
+                put("pullRequestId", json!(pull));
+                put("mergeMethod", json!(method));
+                put("expectedHeadOid", json!(expected_head));
+                if let Some(h) = headline {
+                    put("commitHeadline", json!(h));
+                }
+                if let Some(b) = body {
+                    put("commitBody", json!(b));
+                }
+            }
+            Self::Enqueue {
+                pull,
+                expected_head,
+                jump,
+            } => {
+                put("pullRequestId", json!(pull));
+                put("expectedHeadOid", json!(expected_head));
+                if *jump {
+                    put("jump", json!(true));
+                }
+            }
+            // `dequeuePullRequest` names the pull request `id`.
+            Self::Dequeue { pull } => put("id", json!(pull)),
+            Self::EnableAutoMerge {
+                pull,
+                method,
+                expected_head,
+            } => {
+                put("pullRequestId", json!(pull));
+                put("mergeMethod", json!(method));
+                if let Some(h) = expected_head {
+                    put("expectedHeadOid", json!(h));
+                }
+            }
+            Self::DisableAutoMerge { pull } => put("pullRequestId", json!(pull)),
         }
         Value::Object(m)
     }

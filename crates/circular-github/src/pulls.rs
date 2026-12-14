@@ -32,7 +32,8 @@ fragment PullFields on PullRequest {
   milestone { id number title dueOn state }
   baseRefName baseRefOid headRefName headRefOid
   headRepository { id owner { login } }
-  changedFiles additions deletions mergeable mergeStateStatus reviewDecision
+  changedFiles additions deletions mergeable mergeStateStatus reviewDecision isMergeQueueEnabled
+  mergeSettings: repository { mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }
   comments { totalCount }
   reviewRequests(first: 50) { nodes { requestedReviewer { ...Reviewer } } }
   latestOpinionatedReviews(first: 50) { nodes { ...ReviewStamp } }
@@ -117,6 +118,21 @@ pub struct GhPull {
     pub closing_issues_references: Connection<Node>,
     pub commits: Connection<GhPullCommit>,
     pub timeline_items: Connection<GhRequestedEvent>,
+    /// Whether the base branch merges through a merge queue.
+    #[serde(default)]
+    pub is_merge_queue_enabled: bool,
+    /// The repo's allowed merge methods.
+    #[serde(default)]
+    pub merge_settings: Option<GhMergeSettings>,
+}
+
+/// Which merge methods a repo allows.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhMergeSettings {
+    pub merge_commit_allowed: bool,
+    pub squash_merge_allowed: bool,
+    pub rebase_merge_allowed: bool,
 }
 
 /// The repo a head branch lives in.
@@ -741,6 +757,56 @@ pub struct GhPullViewer {
 pub struct GhViewerRepo {
     /// `ADMIN`, `MAINTAIN`, `WRITE`, `TRIAGE` or `READ`; null without access.
     pub viewer_permission: Option<String>,
+}
+
+/// Where a pull request's head branch lives and whether the token's user may push to it, for
+/// applying suggestions (plan 16 §9.6). Run with the user's token.
+pub struct PullHeadAccessQuery;
+impl Query for PullHeadAccessQuery {
+    const NAME: &'static str = "PullHeadAccess";
+    const TEXT: &'static str = "query PullHeadAccess($id: ID!) {
+  node(id: $id) { __typename ... on PullRequest {
+    headRefName headRefOid isCrossRepository maintainerCanModify
+    headRepository { nameWithOwner viewerPermission }
+    repository { viewerPermission }
+  } } }";
+    type Vars = crate::queries::ById;
+    type Data = NodeData<GhHeadAccess>;
+}
+
+/// [`PullHeadAccessQuery`]'s pull request.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhHeadAccess {
+    pub head_ref_name: String,
+    pub head_ref_oid: String,
+    pub is_cross_repository: bool,
+    pub maintainer_can_modify: bool,
+    /// `None` when the fork is gone.
+    pub head_repository: Option<GhHeadRepoAccess>,
+    pub repository: GhViewerRepo,
+}
+
+/// A head repo, by `owner/name`, with the user's permission on it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhHeadRepoAccess {
+    pub name_with_owner: String,
+    pub viewer_permission: Option<String>,
+}
+
+impl GhHeadAccess {
+    /// The `owner/name` of the head repo, if the user may push to its branch: they write to
+    /// it, or it is a fork that allows edits by maintainers and they write to the base.
+    pub fn writable(&self) -> Option<&str> {
+        let writes = |p: Option<&str>| matches!(p, Some("WRITE" | "MAINTAIN" | "ADMIN"));
+        let head = self.head_repository.as_ref()?;
+        let fork_edits = self.is_cross_repository
+            && self.maintainer_can_modify
+            && writes(self.repository.viewer_permission.as_deref());
+        (writes(head.viewer_permission.as_deref()) || fork_edits)
+            .then_some(head.name_with_owner.as_str())
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]

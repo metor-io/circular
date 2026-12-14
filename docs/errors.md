@@ -81,6 +81,7 @@
 | CIR-3021 | `doc_path_taken` | 409 | a file already has that path; choose another name or folder |
 | CIR-3022 | `doc_has_draft` | 409 | the document has unsaved changes; save them before moving or deleting it |
 | CIR-3023 | `doc_not_markdown` | 422 | only Markdown files (.md or .markdown) open as documents |
+| CIR-3024 | `pull_head_moved` | 409 | the pull request's head moved since you looked; review what changed, then try again with the new head |
 | CIR-3025 | `thread_outdated` | 409 | the suggestion's lines changed since it was written; ask for a new suggestion on the current revision |
 | CIR-3026 | `blob_too_large` | 413 | the file is over 10 MiB, which Circular never reads; comment on the file as a whole or view it on GitHub |
 
@@ -105,6 +106,8 @@
 | CIR-4015 | `github_token_rejected` | 502 | GitHub rejected the server token at [server.github] token_path: it is invalid, expired or revoked; put a new token in the file and restart the server |
 | CIR-4016 | `docs_not_permitted` | 403 | the GitHub App lacks Contents or Pull requests access on this repository; an org owner must approve the App's new permissions |
 | CIR-4017 | `reviews_not_permitted` | 403 | the GitHub App lacks the Checks, Commit statuses or Merge queues read permission review needs (D161); an org owner must approve the App's new permissions |
+| CIR-4018 | `merge_refused` | 409 | GitHub refused to merge or queue the pull request; its message in the details says why, such as a required review, a failing check or a disallowed method |
+| CIR-4019 | `head_not_writable` | 403 | the head branch is in a fork you can't push to; ask its author to apply the suggestions, or to allow edits by maintainers |
 
 ## Client (5000–5099)
 

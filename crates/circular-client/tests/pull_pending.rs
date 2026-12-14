@@ -3,8 +3,11 @@
 use chrono::{DateTime, Utc};
 use circular_client::{Pending, PullEdit, Replica};
 use circular_types::api::{AnyEvent, SnapshotLine, WatchFrame};
+use circular_types::pull::{MergeMethod, QueueState};
 use circular_types::pull::{PullHead, PullViewer, ThreadSubject, ViewedState};
-use circular_types::review::{MarkViewed, NewReply, NewThread, ReviewEvent, SubmitReview};
+use circular_types::review::{
+    EnableAutoMerge, Enqueue, MarkViewed, MergePull, NewReply, NewThread, ReviewEvent, SubmitReview,
+};
 use circular_types::*;
 use serde_json::json;
 
@@ -286,4 +289,54 @@ fn a_viewer_shows_before_the_replica_has_one() {
     let v = p.viewer(&r, &pr).unwrap();
     assert_eq!(v.owner, id::<UserId>("U_me"));
     assert_eq!(v.viewed["a.rs"], ViewedState::Viewed);
+}
+
+#[test]
+fn merging_queueing_and_auto_merge_show_at_once() {
+    let r = replica();
+    let pr: PullId = id("PR_1");
+    let me: UserId = id("U_me");
+    let mut p = Pending::default();
+    let merge = MergePull {
+        method: MergeMethod::Squash,
+        expected_head: "h".into(),
+        headline: None,
+        body: None,
+    };
+    let m = p
+        .apply_pull(&r, &pr, PullEdit::Merge(merge), &me, t())
+        .unwrap();
+    assert!(p.merging(&pr));
+    assert!(p.undo_pull(m).is_none(), "a merge has no undo");
+    p.resolve_pull(m, Err::<&PullWriteResult, ()>(()));
+    assert!(!p.merging(&pr));
+
+    let enqueue = Enqueue {
+        expected_head: "h".into(),
+        jump: false,
+    };
+    let q = p
+        .apply_pull(&r, &pr, PullEdit::Enqueue(enqueue), &me, t())
+        .unwrap();
+    let auto = EnableAutoMerge {
+        method: MergeMethod::Rebase,
+        include_stack: false,
+        expected_head: None,
+    };
+    let a = p
+        .apply_pull(&r, &pr, PullEdit::EnableAutoMerge(auto), &me, t())
+        .unwrap();
+    let (shown, _) = p.pull(&r, &pr).unwrap();
+    let queued = shown.queue.unwrap();
+    assert_eq!((queued.position, queued.state), (0, QueueState::Queued));
+    let auto = shown.auto_merge.unwrap();
+    assert_eq!(
+        (auto.method, auto.enabled_by),
+        (MergeMethod::Rebase, Some(me.clone()))
+    );
+    assert!(matches!(p.undo_pull(q), Some((_, PullEdit::Dequeue))));
+    assert!(matches!(
+        p.undo_pull(a),
+        Some((_, PullEdit::DisableAutoMerge))
+    ));
 }

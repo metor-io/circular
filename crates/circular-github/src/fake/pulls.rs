@@ -59,6 +59,11 @@ pub struct FakePr {
     /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
     pub mergeable: String,
     pub merge_state: String,
+    /// Whether its base branch merges through a merge queue: merging is then refused and
+    /// enqueueing allowed.
+    pub queue_required: bool,
+    /// Whether a fork head allows edits by the base repo's maintainers.
+    pub maintainer_can_modify: bool,
     /// Pending review requests, oldest first.
     pub requests: Vec<FakeRequest>,
     /// Issue ids it closes on merge.
@@ -177,6 +182,8 @@ struct FakeReviewComment {
     commit: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// GitHub's `minimizedReason` once hidden.
+    minimized: Option<String>,
 }
 
 impl Prs {
@@ -239,6 +246,8 @@ impl FakeGitHub {
                 deletions: 0,
                 mergeable: "MERGEABLE".into(),
                 merge_state: "CLEAN".into(),
+                queue_required: false,
+                maintainer_can_modify: true,
                 requests: Vec::new(),
                 closes: Vec::new(),
                 checks: Vec::new(),
@@ -370,6 +379,7 @@ impl FakeGitHub {
                 commit,
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         (thread, comment)
@@ -398,6 +408,7 @@ impl FakeGitHub {
                 commit,
                 created_at: now,
                 updated_at: now,
+                minimized: None,
             },
         );
         comment
@@ -414,6 +425,15 @@ impl FakeGitHub {
     /// Marks a thread outdated, as a push past its lines does.
     pub fn outdate_pr_thread(&self, thread: &str) {
         self.lock().pr.threads.get_mut(thread).expect("thread").outdated = true;
+    }
+
+    /// Hides a review comment as a maintainer does, with GitHub's reason, such as `OUTDATED`.
+    pub fn minimize_pr_comment(&self, comment: &str, reason: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        let c = s.pr.comments.get_mut(comment).expect("review comment");
+        c.minimized = Some(reason.to_owned());
+        c.updated_at = now;
     }
 
     /// Deletes a review comment; a thread left empty goes too.
@@ -656,6 +676,9 @@ impl State {
         let rest = json!({
             "changedFiles": p.changed_files, "additions": p.additions, "deletions": p.deletions,
             "mergeable": p.mergeable, "mergeStateStatus": p.merge_state,
+            "isMergeQueueEnabled": p.queue_required,
+            "mergeSettings": {"mergeCommitAllowed": repo.merge_methods[0],
+                "squashMergeAllowed": repo.merge_methods[1], "rebaseMergeAllowed": repo.merge_methods[2]},
             "reviewDecision": self.review_decision(id),
             "comments": {"totalCount": comments},
             "reviewRequests": {"nodes": requests},
@@ -702,7 +725,7 @@ impl State {
     fn review_comment_json(&self, id: &str) -> Value {
         let c = &self.pr.comments[id];
         json!({"id": id, "body": c.body, "createdAt": c.created_at, "updatedAt": c.updated_at,
-            "isMinimized": false, "minimizedReason": null,
+            "isMinimized": c.minimized.is_some(), "minimizedReason": c.minimized,
             "author": self.actor(c.author.as_ref()),
             "commit": {"oid": c.commit}, "originalCommit": {"oid": c.commit},
             "pullRequestReview": c.review.as_ref().map(|r| json!({"id": r}))})

@@ -6,7 +6,7 @@ use circular_github::queries::{
     GhActor, GhComment, GhField, GhFieldValue, GhIssue, GhIssueFieldValue, GhIssueState, GhItem, GhLabel, GhMilestone,
     GhProject, GhRepo, GhUser,
 };
-use circular_types::pull::CommentSubject;
+use circular_types::pull::{CommentSubject, ReviewerKind};
 use circular_types::{
     CloseReason, Comment, PullId, CommentId, FieldId, FieldValue, Issue, IssueFieldRef, IssueId, IssueRef, IssueState,
     Iteration, IterationId, Label, LabelId, MetaState, Milestone, MilestoneId, OptionId,
@@ -114,6 +114,7 @@ pub fn actor(a: &GhActor) -> Option<(UserId, User)> {
         name: None,
         avatar_url: a.avatar_url.clone(),
         bot: a.typename == "Bot",
+        reviewer: ReviewerKind::Human,
     };
     Some((id, user))
 }
@@ -131,6 +132,7 @@ pub fn user(u: &GhUser) -> (UserId, User) {
         name: u.name.clone().filter(|n| !n.is_empty()),
         avatar_url: u.avatar_url.clone(),
         bot: false,
+        reviewer: ReviewerKind::Human,
     };
     (UserId::from(u.id.clone()), user)
 }
@@ -164,6 +166,9 @@ pub fn comment(c: &GhComment) -> (CommentId, Comment) {
         },
         author: c.author.as_ref().and_then(actor_id),
         body: c.body.clone(),
+        minimized: c
+            .is_minimized
+            .then(|| c.minimized_reason.clone().unwrap_or_default().to_lowercase()),
         github_created_at: c.created_at,
         github_updated_at: c.updated_at,
     };

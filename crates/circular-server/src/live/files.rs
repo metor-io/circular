@@ -187,23 +187,6 @@ fn refused(e: MutationError) -> ServerError {
     }
 }
 
-/// The trailer naming `user` as a co-author. A user's numeric id, which GitHub's noreply
-/// address needs, is in their avatar URL.
-fn co_author(user: &User) -> String {
-    let id = user
-        .avatar_url
-        .split("/u/")
-        .nth(1)
-        .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
-        .filter(|id| !id.is_empty());
-    let email = match id {
-        Some(id) => format!("{id}+{}@users.noreply.github.com", user.login),
-        None => format!("{}@users.noreply.github.com", user.login),
-    };
-    let name = user.name.clone().unwrap_or_else(|| user.login.clone());
-    format!("Co-authored-by: {name} <{email}>")
-}
-
 /// A review's state from GitHub's pull request.
 pub fn review_of(pr: &circular_github::files::GhPullRequest, opened_by: &UserId) -> Review {
     let state = match pr.state.as_str() {
@@ -282,7 +265,7 @@ impl Live {
             }
             (head, users, Document::title_of(text, path))
         };
-        let trailers: Vec<String> = users.iter().map(co_author).collect();
+        let trailers: Vec<String> = users.iter().map(User::co_author).collect();
         let review = doc.spec.review.as_ref().filter(|r| r.open());
         let target_branch = review.map_or(branch.clone(), |r| r.branch.clone());
         // What GitHub holds where the save goes. Before a review exists, that's the default
@@ -781,14 +764,15 @@ mod tests {
             name: Some("Ana".into()),
             avatar_url: "https://avatars.githubusercontent.com/u/4242?v=4".into(),
             bot: false,
+            reviewer: circular_types::pull::ReviewerKind::Human,
         };
-        assert_eq!(co_author(&user), "Co-authored-by: Ana <4242+ana@users.noreply.github.com>");
+        assert_eq!(user.co_author(), "Co-authored-by: Ana <4242+ana@users.noreply.github.com>");
         let fake = User {
             avatar_url: "https://avatars.example/ana".into(),
             name: None,
             ..user
         };
-        assert_eq!(co_author(&fake), "Co-authored-by: ana <ana@users.noreply.github.com>");
+        assert_eq!(fake.co_author(), "Co-authored-by: ana <ana@users.noreply.github.com>");
     }
 
     #[test]

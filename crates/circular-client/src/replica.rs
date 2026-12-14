@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use circular_types::api::{AnyEvent, IssueHead, PullDetail, SnapshotLine, WatchFrame};
-use circular_types::pull::{PullHead, PullViewer};
+use circular_types::pull::{PullHead, PullViewer, ReviewerKind};
 use circular_types::query::{Context, Resolved};
 use circular_types::{
     Chart, Comment, Event, Issue, IssueId, IssueRef, Label, Member, Milestone, Object, ObjectType, OptionId,
@@ -370,6 +370,20 @@ impl Replica {
     /// them do (D150).
     pub fn viewer_of(&self, pull: &PullId) -> Option<&Object<PullViewer>> {
         self.viewers.values().find(|v| v.spec.pull == *pull)
+    }
+
+    /// How the workspace classifies `user` as a reviewer (D158), from the workspace's AI
+    /// reviewer list as it is now: unknown users are human. Prefer this to the served
+    /// [`User::reviewer`], which a change to the list doesn't resend.
+    pub fn reviewer_kind(&self, user: &UserId) -> ReviewerKind {
+        let ai = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.spec.reviews.as_ref())
+            .map_or(&[][..], |r| r.ai_reviewers.as_slice());
+        self.users
+            .get(user)
+            .map_or(ReviewerKind::Human, |u| ReviewerKind::of(&u.spec, ai))
     }
 
     /// Forgets a pull request's body, reviews, threads, comments and revisions, when the view

@@ -18,8 +18,8 @@ use circular_github::pulls::{
 use circular_github::queries::{Connection, GhActor};
 use circular_types::live::CheckState;
 use circular_types::pull::{
-    AutoMerge, BranchTip, CheckSummary, HeadRef, LineRef, Mergeable, PullHead, PullState,
-    QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Side, StackPlace, ThreadSubject,
+    AutoMerge, BranchTip, CheckSummary, HeadRef, LineRef, MergeMethod, Mergeable, PullHead,
+    PullState, QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Side, StackPlace, ThreadSubject,
     ThreadSummary,
 };
 use circular_types::api::{Check, CheckKind, PullChecks, PullDetail};
@@ -197,6 +197,14 @@ impl SyncEngine {
         let new_count = spec.fields.comment_count;
         if put == Put::Created {
             let t = Target::new(Kind::PullThreads, id, installation, p.clone());
+            store::enqueue(&mut conn, &t, NOW).await?;
+        }
+        // Search needs the body (gap-fill 9): read it once, and again when the title changes,
+        // as an edit does; CI churn never rereads it. An open page reads it fresh anyway.
+        let unread = stored.as_ref().is_none_or(|s| s.spec.body_at.is_none());
+        let retitled = stored.as_ref().is_some_and(|s| s.spec.fields.title != spec.fields.title);
+        if unread || retitled {
+            let t = Target::new(Kind::PullBody, id, installation, Provenance::new(FieldSource::Reconcile));
             store::enqueue(&mut conn, &t, NOW).await?;
         }
         if old_count != Some(new_count) && (new_count > 0 || old_count.is_some_and(|c| c > 0)) {
@@ -914,6 +922,20 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
                 eta_secs: q.estimated_time_to_merge,
             })
         }),
+        merge_methods: gh
+            .merge_settings
+            .map(|m| {
+                [
+                    (m.merge_commit_allowed, MergeMethod::Merge),
+                    (m.squash_merge_allowed, MergeMethod::Squash),
+                    (m.rebase_merge_allowed, MergeMethod::Rebase),
+                ]
+                .into_iter()
+                .filter_map(|(allowed, method)| allowed.then_some(method))
+                .collect()
+            })
+            .unwrap_or_default(),
+        queue_required: gh.is_merge_queue_enabled,
         auto_merge: gh.auto_merge_request.as_ref().and_then(|a| {
             Some(AutoMerge {
                 method: enum_of(&a.merge_method)?,

@@ -250,9 +250,9 @@ impl Tx {
             .await
     }
 
-    /// Marks the issue behind an issue or comment write, or a document, for reindexing (plan 06
-    /// §3.2, plan 14 §7.2), in this transaction, so no write can skip the index. The indexer
-    /// deletes the index entries of what is gone.
+    /// Marks the issue or pull request a write or its comment is about, or a document, for
+    /// reindexing (plan 06 §3.2, plan 14 §7.2, plan 16 §10), in this transaction, so no write
+    /// can skip the index. The indexer deletes the index entries of what is gone.
     async fn mark_search(&mut self, ty: ObjectType, id: &str, payload: &Value) -> Result<()> {
         if ty == ObjectType::Document {
             sqlx::query(
@@ -264,9 +264,14 @@ impl Tx {
             .await?;
             return Ok(());
         }
+        // Pull requests are indexed beside issues, keyed by their own id (plan 16 §10).
+        let subject = payload
+            .pointer("/subject/issue")
+            .or_else(|| payload.pointer("/subject/pull"))
+            .and_then(Value::as_str);
         let issue = match ty {
-            ObjectType::Issue => id,
-            ObjectType::Comment => match payload.pointer("/subject/issue").and_then(Value::as_str) {
+            ObjectType::Issue | ObjectType::PullRequest => id,
+            ObjectType::Comment => match subject {
                 Some(i) => i,
                 None => return Ok(()),
             },

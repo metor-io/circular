@@ -35,7 +35,7 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
 /// workspace as `$1`.
 macro_rules! pulls_in {
     () => {
-        pulls_in!("$1")
+        $crate::replica::pulls_in!("$1")
     };
     ($ws:literal) => {
         concat!("type = 'pull_request' AND (
@@ -50,6 +50,8 @@ macro_rules! pulls_in {
               SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = ", $ws, "))")
     };
 }
+
+pub(crate) use pulls_in;
 
 /// The workspace's pull requests, as heads.
 const PULLS: &str = select_objects!(concat!("WHERE ", pulls_in!(), " ORDER BY id"));
@@ -183,7 +185,9 @@ pub async fn read(
     else {
         return Ok(false);
     };
-    emit(vec![SnapshotLine::Workspace(Object::<Workspace>::try_from(row)?)]).await?;
+    let workspace = Object::<Workspace>::try_from(row)?;
+    let reviews = workspace.spec.reviews.clone();
+    emit(vec![SnapshotLine::Workspace(workspace)]).await?;
     let members = typed::<Member>(rows(conn, MEMBERS, ws, None).await?)?;
     emit(members.into_iter().map(SnapshotLine::Member).collect()).await?;
     let items = typed::<ProjectItem>(rows(conn, ITEMS, ws, None).await?)?;
@@ -214,7 +218,13 @@ pub async fn read(
         let r = rows(conn, SHARED, ws, Some(ty)).await?;
         let lines = match ty {
             ObjectType::Repo => typed::<Repo>(r)?.into_iter().map(SnapshotLine::Repo).collect(),
-            ObjectType::User => typed::<User>(r)?.into_iter().map(SnapshotLine::User).collect(),
+            ObjectType::User => typed::<User>(r)?
+                .into_iter()
+                .map(|mut u| {
+                    u.spec.classify(reviews.as_ref());
+                    SnapshotLine::User(u)
+                })
+                .collect(),
             ObjectType::Label => typed::<Label>(r)?.into_iter().map(SnapshotLine::Label).collect(),
             _ => typed::<Milestone>(r)?
                 .into_iter()

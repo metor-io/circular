@@ -5,7 +5,7 @@ mod support;
 
 use circular_github::fake::Content;
 use circular_server::search::{Embedder, Search};
-use circular_types::api::{MatchedBy, SearchResults, SnippetSource};
+use circular_types::api::{MatchedBy, SearchResults, SnippetSource, UpdateWorkspace};
 use circular_types::codes::Code;
 use circular_types::*;
 use serde_json::json;
@@ -267,5 +267,85 @@ async fn db_api_search_bge(pool: PgPool) -> R {
         .await?;
     assert_eq!(r.hits[0].target.issue().unwrap().as_str(), crash);
     assert_eq!(r.hits[0].matched, MatchedBy::Meaning);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn db_api_search_pull_requests(pool: PgPool) -> R {
+    use circular_types::api::HitTarget;
+    let mut env = Env::new(pool).await;
+    let u = UpdateWorkspace {
+        reviews: Some(ReviewConfig {
+            enabled: true,
+            ..ReviewConfig::default()
+        }),
+        ..UpdateWorkspace::default()
+    };
+    env.root.update_workspace(&env.ws, &u).await?;
+    env.sync.drain().await?;
+    let issue = on_board(&mut env, 3, "Flaky login test", "It fails one run in ten.").await;
+    let pr = env.gh.add_pr(&env.repo, 71, "Fix the flaky login", "main", "flaky");
+    env.gh.with_pr(&pr, |p| p.body = "Retries the websocket handshake.".into());
+    let said = env.gh.add_comment(&pr, Some(&env.alice_id), "The timeout was far too short.");
+    let payload = env.gh.pr_payload(&pr, "opened");
+    env.deliver("pull_request", payload).await;
+    env.sync.drain().await?;
+    env.search.index_now().await?;
+    let pulls = |r: &SearchResults| -> Vec<String> {
+        r.hits.iter().filter_map(|h| Some(h.target.pull()?.to_string())).collect()
+    };
+
+    // The body, read once for search though no one opened the page, and the conversation.
+    let r = search(&env, "handshake").await;
+    assert_eq!(pulls(&r), std::slice::from_ref(&pr));
+    assert_eq!(r.hits[0].snippet.as_ref().unwrap().source, SnippetSource::Body);
+    let r = search(&env, "timeout").await;
+    assert_eq!(pulls(&r), std::slice::from_ref(&pr));
+    assert_eq!(
+        r.hits[0].snippet.as_ref().unwrap().source,
+        SnippetSource::Comment { id: CommentId::from(said) }
+    );
+
+    // Issues and pull requests rank together; `is:` picks one.
+    let r = search(&env, "flaky").await;
+    assert_eq!(ids(&r), [issue.as_str()]);
+    assert_eq!(pulls(&r), std::slice::from_ref(&pr));
+    let r = search(&env, "flaky is:pr").await;
+    assert!(ids(&r).is_empty());
+    assert_eq!(pulls(&r), std::slice::from_ref(&pr));
+    let r = search(&env, "flaky is:issue").await;
+    assert_eq!(ids(&r), [issue.as_str()]);
+    assert!(pulls(&r).is_empty());
+    // Pull request filters apply only to pull requests.
+    let r = search(&env, "flaky is:draft").await;
+    assert!(r.hits.is_empty());
+
+    // Filters alone list pull requests, the latest updated first.
+    let older = env.gh.add_pr(&env.repo, 72, "Older", "main", "older");
+    let payload = env.gh.pr_payload(&older, "opened");
+    env.deliver("pull_request", payload).await;
+    env.gh.with_pr(&pr, |p| p.title = "Fix the flaky login for good".into());
+    let payload = env.gh.pr_payload(&pr, "edited");
+    env.deliver("pull_request", payload).await;
+    let r = search(&env, "is:pr").await;
+    assert_eq!(pulls(&r), [pr.clone(), older.clone()]);
+    assert!(r.hits.iter().all(|h| h.matched == MatchedBy::Filter));
+
+    // An edit reindexes it.
+    env.search.index_now().await?;
+    let r = search(&env, "good").await;
+    assert_eq!(pulls(&r), std::slice::from_ref(&pr));
+    let hit = &r.hits[0];
+    assert_eq!(hit.target, HitTarget::Pull { pull: PullId::from(pr) });
+
+    // Pull requests outside every review repo are not found.
+    let u = UpdateWorkspace {
+        reviews: Some(ReviewConfig::default()),
+        ..UpdateWorkspace::default()
+    };
+    env.root.update_workspace(&env.ws, &u).await?;
+    let r = search(&env, "flaky").await;
+    assert_eq!(ids(&r), [issue.as_str()]);
+    assert!(pulls(&r).is_empty());
     Ok(())
 }

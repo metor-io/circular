@@ -169,6 +169,7 @@ fn applies_each_kind() {
             name: None,
             avatar_url: String::new(),
             bot: false,
+            reviewer: circular_types::pull::ReviewerKind::Human,
         },
     );
     assert!(r.apply(&event(AnyEvent::User(Event::Create {
@@ -208,6 +209,7 @@ fn applies_each_kind() {
             subject: i1.clone().into(),
             author: None,
             body: "Hi".into(),
+            minimized: None,
             github_created_at: t(),
             github_updated_at: t(),
         },

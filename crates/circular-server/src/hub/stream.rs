@@ -16,7 +16,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use circular_types::api::{
-    AnyEvent, ApiError, CLOSE_ERROR, CLOSE_RESYNC, ClientFrame, IssueHead, MAX_OPEN, WatchFrame,
+    AnyEvent, ApiError, CLOSE_ERROR, CLOSE_RESYNC, ClientFrame, IssueHead, MAX_OPEN, SnapshotLine,
+    WatchFrame,
 };
 use circular_types::codes::Code;
 use circular_types::pull::{PullHead, ReviewConfig};
@@ -630,7 +631,13 @@ impl Watcher {
                 }
                 match ty {
                     ObjectType::Repo => AnyEvent::Repo(typed::<Repo>(row)?),
-                    ObjectType::User => AnyEvent::User(typed::<User>(row)?),
+                    ObjectType::User => {
+                        let mut e = typed::<User>(row)?;
+                        if let Event::Create { object, .. } | Event::Update { object, .. } = &mut e {
+                            object.spec.classify(self.reviews.as_ref());
+                        }
+                        AnyEvent::User(e)
+                    }
                     ObjectType::Label => AnyEvent::Label(typed::<Label>(row)?),
                     _ => AnyEvent::Milestone(typed::<Milestone>(row)?),
                 }
@@ -670,7 +677,10 @@ impl Watcher {
             if *ty != ObjectType::Issue {
                 self.known.insert(id.clone());
             }
-            if let Some(object) = line {
+            if let Some(mut object) = line {
+                if let SnapshotLine::User(u) = &mut object {
+                    u.spec.classify(self.reviews.as_ref());
+                }
                 self.send(frame(&WatchFrame::Fill { object })).await?;
             }
         }

@@ -7,6 +7,7 @@
 mod docs;
 pub(crate) use docs::by_path as docs_by_path;
 mod map;
+mod merge;
 mod pulls;
 mod review;
 pub(crate) mod viewer;

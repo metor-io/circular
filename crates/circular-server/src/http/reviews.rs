@@ -1,4 +1,4 @@
-//! Per-user review state and review writes (plan 16 §8, §9.1–9.4). Every write runs with the
+//! Per-user review state and review writes (plan 16 §8, §9). Every write runs with the
 //! caller's own token, which answers `user_token_missing` when they have none, and answers a
 //! [`PullWriteResult`] of what it refetched.
 
@@ -6,7 +6,8 @@ use axum::Json;
 use axum::extract::State;
 use circular_auth::Operation;
 use circular_types::review::{
-    MarkViewed, NewReply, NewThread, PullWriteResult, ReviewersEdit, SubmitReview,
+    ApplySuggestions, EnableAutoMerge, Enqueue, MarkViewed, MergePull, NewReply, NewThread,
+    PullWriteResult, ReviewersEdit, SubmitReview,
 };
 use circular_types::{
     CommentBody, FieldSource, Object, Provenance, PullId, PullPatch, ReviewCommentId, ThreadId,
@@ -182,4 +183,64 @@ pub(super) async fn reviewers(
     Body(e): Body<ReviewersEdit>,
 ) -> Result<Json<PullWriteResult>> {
     acting!(s, caller, ws, id, |a| s.sync.edit_reviewers(a, &id, &e))
+}
+
+/// `POST /api/v1/workspaces/{ws}/pulls/{id}/merge`.
+pub(super) async fn merge(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+    Body(m): Body<MergePull>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |a| s.sync.merge_pull(a, &id, &m))
+}
+
+/// `POST /api/v1/workspaces/{ws}/pulls/{id}/enqueue`.
+pub(super) async fn enqueue(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+    Body(e): Body<Enqueue>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |a| s.sync.enqueue_pull(a, &id, &e))
+}
+
+/// `DELETE /api/v1/workspaces/{ws}/pulls/{id}/enqueue`.
+pub(super) async fn dequeue(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |a| s.sync.dequeue_pull(a, &id))
+}
+
+/// `PUT /api/v1/workspaces/{ws}/pulls/{id}/auto-merge`.
+pub(super) async fn enable_auto_merge(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+    Body(e): Body<EnableAutoMerge>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |a| s.sync.enable_auto_merge(a, &id, &e))
+}
+
+/// `DELETE /api/v1/workspaces/{ws}/pulls/{id}/auto-merge`.
+pub(super) async fn disable_auto_merge(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |a| s.sync.disable_auto_merge(a, &id))
+}
+
+/// `POST /api/v1/workspaces/{ws}/pulls/{id}/suggestions/apply`.
+pub(super) async fn apply_suggestions(
+    State(s): State<AppState>,
+    caller: Caller,
+    Path((ws, id)): Path<(WorkspaceId, PullId)>,
+    Body(a): Body<ApplySuggestions>,
+) -> Result<Json<PullWriteResult>> {
+    acting!(s, caller, ws, id, |acting| s
+        .sync
+        .apply_suggestions(acting, &id, &a))
 }
