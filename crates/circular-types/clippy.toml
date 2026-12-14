@@ -1,0 +1,38 @@
+# Diffs must be histogram with no deadline (plan 16 §5.1, D154). A unit enum variant such as
+# `similar::Algorithm::Myers` can't be banned by path, so every entry point that defaults to
+# Myers, takes an algorithm, or takes a deadline is banned instead. `diff::engine` and
+# `diff::merge_engine` are the only sites allowed to build a configuration, and they select
+# `Algorithm::Histogram`.
+disallowed-methods = [
+    { path = "similar::TextDiffConfig::new", reason = "defaults to Myers; use diff::engine" },
+    { path = "similar::TextDiff::configure", reason = "defaults to Myers; use diff::engine" },
+    { path = "similar::TextDiffConfig::algorithm", reason = "only diff::engine selects the algorithm (histogram)" },
+    { path = "similar::TextDiffConfig::deadline", reason = "deadlines make diffs machine-dependent and panic on wasm32" },
+    { path = "similar::TextDiffConfig::timeout", reason = "deadlines make diffs machine-dependent and panic on wasm32" },
+    { path = "similar::TextDiff::from_lines", reason = "Myers; use diff::LineDiff" },
+    { path = "similar::TextDiff::from_words", reason = "Myers; use diff::engine" },
+    { path = "similar::TextDiff::from_chars", reason = "Myers; use diff::engine" },
+    { path = "similar::TextDiff::from_slices", reason = "Myers; use diff::engine" },
+    { path = "similar::TextMergeConfig::new", reason = "defaults to Myers; use diff::merge_engine" },
+    { path = "similar::TextMerge::configure", reason = "defaults to Myers; use diff::merge_engine" },
+    { path = "similar::TextMerge::from_lines", reason = "Myers; use diff::merge_engine" },
+    { path = "similar::TextMergeConfig::algorithm", reason = "only diff::merge_engine selects the algorithm (histogram)" },
+    { path = "similar::EditScript::from_lines", reason = "Myers; build from a diff::engine diff" },
+    { path = "similar::EditScriptConfig::diff_lines", reason = "Myers; build from a diff::engine diff" },
+    { path = "similar::capture_diff", reason = "takes an algorithm and a deadline; use diff::engine" },
+    { path = "similar::capture_diff_deadline", reason = "takes an algorithm and a deadline; use diff::engine" },
+    { path = "similar::capture_diff_slices", reason = "takes an algorithm; use diff::engine" },
+    { path = "similar::capture_diff_slices_deadline", reason = "takes an algorithm and a deadline; use diff::engine" },
+    { path = "similar::capture_diff_slices_by_key", reason = "takes an algorithm; use diff::engine" },
+    { path = "similar::capture_diff_slices_by_key_deadline", reason = "takes an algorithm and a deadline; use diff::engine" },
+    { path = "similar::get_close_matches", reason = "Myers with a deadline" },
+    { path = "similar::algorithms::myers::diff", reason = "histogram only" },
+    { path = "similar::algorithms::myers::diff_deadline", reason = "histogram only, no deadlines" },
+    { path = "similar::algorithms::patience::diff", reason = "histogram only" },
+    { path = "similar::algorithms::patience::diff_deadline", reason = "histogram only, no deadlines" },
+    { path = "similar::algorithms::histogram::diff_deadline", reason = "no deadlines; use diff::engine" },
+    { path = "similar::algorithms::diff", reason = "takes an algorithm; use diff::engine" },
+    { path = "similar::algorithms::diff_deadline", reason = "takes an algorithm and a deadline; use diff::engine" },
+    { path = "similar::algorithms::diff_slices", reason = "takes an algorithm; use diff::engine" },
+    { path = "similar::algorithms::diff_slices_deadline", reason = "takes an algorithm and a deadline; use diff::engine" },
+]

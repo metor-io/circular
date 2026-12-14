@@ -97,6 +97,7 @@ codes! {
     LinkSelf = 1021, "link_self", 422, "an issue can't be linked to itself";
     ChartRowUnknown = 1022, "chart_row_unknown", 422, "a chart's members must be issues in the workspace's Project; the details list those that aren't";
     ChartNameEmpty = 1023, "chart_name_empty", 422, "give the chart a name";
+    SuggestionInvalid = 1025, "suggestion_invalid", 422, "each thread must hold one suggestion on the new side of the file, and no two may change the same lines";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
@@ -135,6 +136,7 @@ codes! {
     DocPathTaken = 3021, "doc_path_taken", 409, "a file already has that path; choose another name or folder";
     DocHasDraft = 3022, "doc_has_draft", 409, "the document has unsaved changes; save them before moving or deleting it";
     DocNotMarkdown = 3023, "doc_not_markdown", 422, "only Markdown files (.md or .markdown) open as documents";
+    ThreadOutdated = 3025, "thread_outdated", 409, "the suggestion's lines changed since it was written; ask for a new suggestion on the current revision";
     // 4000–4999: GitHub and sync (plan 02)
     GithubHttp = 4001, "github_http", 502, "GitHub returned an HTTP error; see the message, and GitHub's status page if it persists";
     GithubGraphql = 4002, "github_graphql", 502, "a GitHub GraphQL query returned errors; see the message";
