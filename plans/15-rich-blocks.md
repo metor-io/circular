@@ -340,3 +340,16 @@ of the right edge.
     share. It does nothing if the word has changed since the menu opened.
 - **Settings.** The account page's "Writing" section has the switch and, once there are added
   words, a "Clear" button.
+- **Technical words.** The en_US dictionary (SCOWL size 60) lacks jargon such as config,
+  async and enum, and rarer words such as designator. SCOWL's large list doesn't have them
+  either.
+  - **The list.** metor-gpui loads 3,273 more words, from `assets/dictionaries/technical.txt`:
+    - cspell-dicts' software terms, tools and protocols (MIT, license alongside), as plain
+      lowercase or capitalized words;
+    - a list written for metor: software, flight software, aerospace, electronics and robotics
+      terms. These carry en_US affix flags (S, D, G) so plurals and verb forms check, with
+      doubled consonants such as "unwrapped" spelled out.
+  - **Behavior.**
+    - A capitalized name, such as Kubernetes, isn't accepted in lowercase.
+    - Loading the list takes no measurable time.
+  - **Size.** The list adds 31 KB raw.
