@@ -125,7 +125,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D66 | GitHub client | **reqwest plus hand-written GraphQL**: query strings next to serde response types, REST where GraphQL lacks something, App JWT and installation-token handling, rate-limit tracking. In a `circular-github` crate. |
 | D67 | Sync model | **A webhook is a signal; sync refetches.** A delivery only names what changed, and sync refetches it through GraphQL and writes the result. Out-of-order or dropped deliveries can't corrupt state. |
 | D68 | Webhook inbox | A **durable `webhook_deliveries` table**, outside `objects`. The signature is verified before insert, the response is 202, and a worker processes with retries, deduplicating by `X-GitHub-Delivery`. Old rows are pruned. |
-| D69 | PRs and drafts | Project items that are pull requests or draft issues are **ignored**. Only issues are synced. |
+| D69 | PRs and drafts | Project items that are pull requests or draft issues are **ignored**. Only issues are synced. *Amended by D149: PRs sync by repo for review; PR Project items are still ignored.* |
 | D70 | Reconciliation | **Incremental hourly plus a daily full sweep.** Hourly: page the Project's items (IDs and `updatedAt` only) and refetch the changed ones, plus each referenced repo's issues updated since its watermark. Daily: refetch everything and remove what's gone. Both log as `reconcile`. |
 | D71 | Mirror scope | **Only what's referenced.** Repos, users, labels and milestones are mirrored when an issue references them. Pickers for anything else ask GitHub live (plan 07). |
 | D72 | Sync testing | A **fake GitHub (wiremock)** with hand-built GraphQL and REST responses and signed deliveries runs in CI. An **opt-in live suite** against a real test org runs only when its environment variables are set. |
@@ -235,6 +235,21 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D146 | Drawing diagrams | **merman's DrawList, replayed with gpui's paths, quads and shaped text,** in the theme's colors and fonts (plan 15 decision 3). |
 | D147 | Highlighting and diagram set | **arborium with a short language list and merman with five diagram kinds,** within about 3 MB of brotli'd wasm. Other languages and diagrams stay plain code (plan 15 decision 4). |
 | D148 | Spell checking | **English only, with spellbook and the bundled en_US Hunspell dictionary, on by default.** Misspelled prose is underlined; a right-click offers suggestions and adding the word, which is kept in the browser's settings. Nested pinned folders stay flat (D139) (plan 15, after its first pass). |
+| D149 | PR scope | **PRs sync by repo:** every open PR in the workspace's review repos (default: its issues' repos), closed and merged ones for 14 days, and any PR linked to a workspace issue. Amends D69: PR Project items are still not `ProjectItem`s (plan 16). |
+| D150 | Per-user state | **Mirrored into one owner-private `PullViewer` per user and PR:** viewed files, the pending review and `viewerCan*`, read with the user's token on open, after their writes, after pushes and by a 15-minute poll, and delivered only to the owner (plan 16). |
+| D151 | Draft reviews | **GitHub's pending review.** "Add to review" writes to it at once; submit is `submitPullRequestReview`. Circular holds no draft review (plan 16). |
+| D152 | Diffs | **Computed in the client from blobs,** by `circular_types::diff`, shared with the server (plan 16). |
+| D153 | Blobs | **A derived `git_blobs` cache in Postgres,** filled at each push for PRs in scope and on demand, 1 MiB per blob, pruned after 30 days unread (plan 16). |
+| D154 | Diff crate | **`similar`, histogram with the indent heuristic only, no deadlines,** behind a wrapper (plan 16). |
+| D155 | Interdiff | **Rebase-aware per file:** head-to-head when the merge base holds, else the old change re-applied onto the new base, falling back to head-to-head with "due to rebase" marks (plan 16). |
+| D156 | Thresholds | **The thresholds of decision 8:** binary by NUL, collapse over 1 MiB or 20k lines or generated, store blobs up to 1 MiB, intra-line and move cutoffs (plan 16). |
+| D157 | Attention | **Deferred.** No whose-turn system for now; the synced data a later plan would need is kept (plan 16). |
+| D158 | AI reviewers | **Bots plus a workspace list of AI logins** are classified, and keep GitHub's minimized state (plan 16). |
+| D159 | Merging | **Merge, enqueue and auto-merge from Circular** with the user's token and `expectedHeadOid`. D137 still governs document saves (plan 16). |
+| D160 | Suggestions | **Applied in Circular** as one commit by the user on the head branch, then resolved (plan 16). |
+| D161 | App permissions | **Checks, Commit statuses and Merge queues: read,** with the review events. Review stays off for an installation until approved (plan 16). |
+| D162 | PR search | **PRs are indexed beside issues** (title, body, conversation), with `is:pr` (plan 16). |
+| D163 | PR conversation comments | **`Comment.issue` becomes `Comment.subject`,** an issue or a PR, so conversation comments reuse the comment kind and routes; payloads are migrated once and the wire golden changes (plan 16). |
 
 ## Plan index and ordering (D51)
 
@@ -255,6 +270,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 13 | [Live editing: Markdown live preview, CRDT documents, saving to GitHub](13-live-editing.md) | 05, 07 |
 | 14 | [Documents: Markdown files in repos, edited live](14-documents.md) | 02, 06, 07, 13 |
 | 15 | [Rich blocks: syntax highlighting, tables and Mermaid](15-rich-blocks.md) | 13, 14 |
+| 16 | [Pull-request review (backend)](16-pr-reviews.md) | 02, 03, 04, 05, 06, 14 |
 
 ## Open questions
 
