@@ -1136,3 +1136,60 @@ palette, the issue page's section and the PR chip. Small choices made along the 
 
 Not yet: the Viewed column (phase B), team membership for "requested of my team", and the
 palette's list of every pull request by title (only `repo#n` and pasted URLs jump).
+
+## Implementation notes (phase B)
+
+Phase B (Diff) landed as `views::changes` (the view) over `review::changes` (its pure core:
+ranges, the files a range compares, each file's rows, thread placement, navigation, find).
+Small choices made along the way:
+
+1. **Caches live in the Changes view,** not in `OpenPull` on `WorkspaceState`: blobs by oid,
+   `commit:path` lookups, highlighting by blob and diffs by blobs and whitespace mode. The view
+   lives as long as the page, so switching to Overview and back reuses them; a range change
+   reuses every file whose blobs didn't change. No LRU cap yet (§5.8's 64 MB).
+2. **Diff order is the tree's order** (folders first, then by name, `review::changes::tree_order`),
+   so `N`/`P`, the tree and the scroll agree.
+3. **Work is sliced** on the foreground executor: blobs come by `blobs_each`, the files at and
+   below the top first (8 files in the first batch, then 50 oids a batch); diffs run in slices of
+   at most 8 ms with a 1 ms timer between them, so the browser draws; files near the view are
+   highlighted after their diff, others only when the view nears them. Rows draw plain, then
+   colour, with the same row count, so nothing moves. A slice never splits one file's diff:
+   measured natively, a 15,000-line file with 2,000 changed blocks takes about 170 ms to diff
+   and 130 ms to highlight in release, which is a frame drop in wasm (see Not yet).
+4. **Splices are per file run:** a file's rows are rebuilt and spliced into `DiffView` by the
+   range of files that changed, keeping the scroll and measured heights. Building 17,000 rows
+   took 2.6 ms and laying them out 0.2 ms natively.
+5. **A push while reading doesn't move the view.** The range resolves once; later revisions show
+   as fresh chips and "New: vN · Show". A revision in the shown range that changes in place (a
+   base change) rebuilds it.
+6. **Threads not on shown lines** gather with outdated ones in one notice under the header,
+   "Outdated · 2, not on the lines shown · 1", with Show/Hide. Right-side threads place only
+   when the range ends at the head; left-side ones only when it is also not an interdiff (they
+   anchor to the head's merge base). A thread whose line lies in folded context joins the fold
+   rather than expanding it. Resolved cards fold to "Resolved by bo · 3 comments".
+7. **Outdated cards say where they were written** ("path · line 12 of abc1234") instead of
+   showing the original lines read from `original_commit`; that read waits for phase C.
+8. **Interdiff blobs a revision doesn't list** are its merge base's: the other revision's
+   `base_blob` when the merge bases agree, else `blob_at(merge_base, path)`, and a refused
+   lookup reads as the file being absent. Interdiff counts in headers and the tree come from the
+   computed diff; files listed by both revisions with the same blobs are dimmed in the tree and
+   left out of the diff, and the tree's footer counts them.
+9. **Settings** gain `diff_split`, `diff_wrap`, `diff_moves`, `changes_tree_collapsed` and
+   `changes_properties_collapsed` (true by default, so properties fold on Changes). Whitespace
+   mode is per view, not remembered.
+10. **Keys:** a `Scope::Changes`, checked before `Scope::Pull`. `↑`/`↓` (with `⇧` to extend)
+    drive the cursor from the root too; `{` folds the tree (gpui on the web reports `⇧[` as `{`;
+    natively the global `[` takes it). The root passes keys on when Changes' diff or tree has
+    focus, as it does for the timeline's plot. `DiffView` gained `set_cursor` (metor-gpui
+    `46eaf5ab`) so `J`/`K`/`N`/`P`/`⇧N`/`⇧P` light the cursor as the arrows do.
+11. **The route follows the cursor:** `file=` and `line=` are written (replacing history) on
+    cursor moves, file picks and range picks; a route's line is reached once its file is diffed,
+    expanding the fold that hides it.
+12. **Tabs** are expanded to 4 columns in the rows, with token, word and find ranges mapped.
+13. **Comment `+`s are off** (`commentable: false`) until the composer lands in phase C.
+
+Not yet: the original-lines snippet of outdated cards; find across folded context; "Unchanged
+since vN" as its own tree group; a resizable tree; the rebase-conflict header note; the blob
+LRU; splitting a huge file's diff or highlight across slices (or folding files by changed-block
+count); AI folding (phase D). No visual pass was possible in this environment (no browser or
+display), and the 50,000-row scroll wasn't measured on screen.

@@ -50,6 +50,16 @@ pub struct Settings {
     pub dictionary: BTreeSet<String>,
     /// The Pull requests view's display options (plan 17 §3.1).
     pub pull_display: PullDisplay,
+    /// Changes shows the diff split rather than unified (plan 17 §5.2, D167).
+    pub diff_split: bool,
+    /// Changes wraps long lines rather than scrolling them sideways.
+    pub diff_wrap: bool,
+    /// Changes marks moved blocks of code.
+    pub diff_moves: bool,
+    /// Changes' file tree is folded away.
+    pub changes_tree_collapsed: bool,
+    /// The properties column is folded away on Changes, apart from Overview's (plan 17 §5.2).
+    pub changes_properties_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +80,11 @@ impl Default for Settings {
             spell_check: true,
             dictionary: BTreeSet::new(),
             pull_display: PullDisplay::default(),
+            diff_split: false,
+            diff_wrap: false,
+            diff_moves: true,
+            changes_tree_collapsed: false,
+            changes_properties_collapsed: true,
         }
     }
 }

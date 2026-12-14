@@ -30,6 +30,7 @@ use crate::review::{self, Activity, ReviewerState};
 use crate::route::{PullView, Route};
 use crate::settings::Settings;
 use crate::views::account::AccountPage;
+use crate::views::changes::Changes;
 use crate::views::common::{
     Ease, HEADING, PROSE, SMALL, TEXT, TITLE, TITLE_LINE, hold_key, icon_action, label_pill, option_color,
     release_outside, selector, status_icon,
@@ -91,6 +92,9 @@ pub struct PullPage {
     sending: Vec<String>,
     /// The review threads' list is unfolded.
     threads_open: bool,
+    /// Changes, once shown: kept while the page is, so its blobs and diffs stay read.
+    changes: Option<Entity<Changes>>,
+    changes_properties: Ease,
     properties: Ease,
     _load: Task<()>,
     _checks: Task<()>,
@@ -138,6 +142,8 @@ impl PullPage {
             blur: None,
             sending: Vec::new(),
             threads_open: false,
+            changes: None,
+            changes_properties: Ease::default(),
             properties: Ease::default(),
             _load: Task::ready(()),
             _checks: Task::ready(()),
@@ -145,6 +151,7 @@ impl PullPage {
         };
         page.load(cx);
         page.load_checks(cx);
+        page.follow_changes(cx);
         page
     }
 
@@ -195,8 +202,38 @@ impl PullPage {
     pub fn set_view(&mut self, view: PullView, cx: &mut Context<Self>) {
         if self.view != view {
             self.view = view;
+            self.follow_changes(cx);
             cx.notify();
         }
+    }
+
+    /// Opens Changes at what the route names, or moves it there.
+    fn follow_changes(&mut self, cx: &mut Context<Self>) {
+        let PullView::Changes(at) = &self.view else {
+            return;
+        };
+        if self.mode != PullMode::Page {
+            return;
+        }
+        let at = at.clone();
+        match &self.changes {
+            Some(c) => c.update(cx, |c, cx| c.set_at(at, cx)),
+            None => {
+                let (workspace, slug, pull, home, links) =
+                    (self.workspace.clone(), self.slug.clone(), self.pull.clone(), self.home.clone(), self.links.clone());
+                self.changes = Some(cx.new(|cx| Changes::new(workspace, slug, pull, at, home, links, cx)));
+            }
+        }
+    }
+
+    /// Changes, once it has been shown.
+    pub fn changes(&self) -> Option<&Entity<Changes>> {
+        self.changes.as_ref()
+    }
+
+    /// Whether Changes' diff or file tree has the keys.
+    pub fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        matches!(self.view, PullView::Changes(_)) && self.changes.as_ref().is_some_and(|c| c.read(cx).holds_focus(window, cx))
     }
 
     pub fn view(&self) -> &PullView {
@@ -215,6 +252,13 @@ impl PullPage {
 
     /// Handles a key the root passed on. Returns whether it was the view's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.view, PullView::Changes(_))
+            && self.mode == PullMode::Page
+            && let Some(changes) = self.changes.clone()
+            && changes.update(cx, |c, cx| c.key(event, window, cx))
+        {
+            return true;
+        }
         keys::action(keys::Scope::Pull, &event.keystroke).is_some_and(|a| self.act(a, window, cx))
     }
 
@@ -248,6 +292,7 @@ impl PullPage {
         let route = review::pull_route(&self.slug, &self.workspace.read(cx).replica, &self.pull, view.clone());
         if self.mode == PullMode::Page {
             self.view = view;
+            self.follow_changes(cx);
         }
         if let Some(route) = route {
             navigate(route, cx);
@@ -328,7 +373,11 @@ impl PullPage {
 
     fn render_header(&self, head: &Object<PullHead>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
-        let collapsed = Settings::get(cx).properties_collapsed;
+        let on_changes = matches!(self.view, PullView::Changes(_)) && self.mode == PullMode::Page;
+        let collapsed = match on_changes {
+            true => Settings::get(cx).changes_properties_collapsed,
+            false => Settings::get(cx).properties_collapsed,
+        };
         let (path, key, link) = {
             let replica = &self.workspace.read(cx).replica;
             let link = review::pull_route(&self.slug, replica, &head.id, PullView::Overview)
@@ -422,7 +471,12 @@ impl PullPage {
                     if collapsed { "Show properties" } else { "Hide properties" },
                     cx,
                 )
-                .on_click(|_, _, cx| Settings::update(cx, |s| s.properties_collapsed = !s.properties_collapsed)),
+                .on_click(move |_, _, cx| {
+                    Settings::update(cx, |s| match on_changes {
+                        true => s.changes_properties_collapsed = !s.changes_properties_collapsed,
+                        false => s.properties_collapsed = !s.properties_collapsed,
+                    })
+                }),
             )
             .when(self.mode == PullMode::Peek, |row| {
                 row.child(
@@ -929,28 +983,23 @@ impl PullPage {
         col.into_any_element()
     }
 
-    fn render_changes(&self, head: &PullHead, cx: &App) -> AnyElement {
+    /// The properties column, sliding with `open` (0 shut, 1 open).
+    fn render_properties_column(&self, head: &PullHead, open: f32, cx: &App) -> Option<AnyElement> {
         let theme = theme(cx);
-        let github = review::pull_path(&self.workspace.read(cx).replica, &self.pull)
-            .map(|p| format!("https://github.com/{}/{}/pull/{}/files", p.owner, p.repo, p.number));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.0))
-            .text_color(theme.text_secondary)
-            .child(format!(
-                "{} files changed, +{} −{}. The diff view comes in the next phase of review.",
-                head.changed_files, head.additions, head.deletions
-            ))
-            .child(DialogButton::new("changes-on-github", "Open the files on GitHub", None).on_click(move |_, _, _| {
-                if let Some(url) = &github {
-                    platform::open_tab(url);
-                }
-            }))
-            .into_any_element()
+        (open > 0.0).then(|| {
+            let inner = div()
+                .id("pull-properties")
+                .w(px(280.0))
+                .flex_none()
+                .h_full()
+                .overflow_y_scroll()
+                .border_l_1()
+                .border_color(theme.border_primary)
+                .bg(theme.bg_secondary)
+                .p(px(12.0))
+                .child(self.render_properties(head, cx));
+            div().flex_none().h_full().w(px(280.0 * open)).overflow_hidden().child(inner).into_any_element()
+        })
     }
 }
 
@@ -984,13 +1033,26 @@ impl Render for PullPage {
         };
         let header = self.render_header(&head, cx);
         if matches!(self.view, PullView::Changes(_)) && self.mode == PullMode::Page {
-            let changes = self.render_changes(&head.spec, cx);
+            if self.changes.is_none() {
+                self.follow_changes(cx);
+            }
+            let collapsed = Settings::get(cx).changes_properties_collapsed;
+            let open = self.changes_properties.amount(!collapsed, window, cx);
+            let properties = self.render_properties_column(&head.spec, open, cx);
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(div().flex_1().min_h_0().child(changes))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .child(div().flex_1().min_w_0().h_full().children(self.changes.clone()))
+                        .children(properties),
+                )
                 .into_any_element();
         }
         let body_text = self.workspace.read(cx).replica.pull_bodies.get(&self.pull).map(|(_, b)| b.clone());
@@ -1069,20 +1131,7 @@ impl Render for PullPage {
             .child(content);
         let collapsed = Settings::get(cx).properties_collapsed;
         let open = self.properties.amount(!collapsed, window, cx);
-        let properties = (open > 0.0).then(|| {
-            let inner = div()
-                .id("pull-properties")
-                .w(px(280.0))
-                .flex_none()
-                .h_full()
-                .overflow_y_scroll()
-                .border_l_1()
-                .border_color(theme.border_primary)
-                .bg(theme.bg_secondary)
-                .p(px(12.0))
-                .child(self.render_properties(&head.spec, cx));
-            div().flex_none().h_full().w(px(280.0 * open)).overflow_hidden().child(inner)
-        });
+        let properties = self.render_properties_column(&head.spec, open, cx);
         div()
             .relative()
             .size_full()

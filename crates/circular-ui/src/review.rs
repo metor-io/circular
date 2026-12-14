@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::route::{IssuePath, PullView, PullsTab, Route};
 
+pub mod changes;
+
 /// What the Open tab's rows group by (plan 17 §3.2).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod board;
+pub mod changes;
 pub mod common;
 pub mod create;
 pub mod fields;

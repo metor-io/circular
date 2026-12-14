@@ -902,7 +902,10 @@ impl Root {
         // during a drag: the page's keys still apply there, as Enter on a waiting push.
         let timeline = self.shown_timeline().cloned();
         let in_plot = timeline.as_ref().is_some_and(|t| t.read(cx).plan().focus_handle(cx).is_focused(window));
-        if !self.focus.is_focused(window) && !in_plot {
+        // Changes' diff and file tree take arrows and Enter themselves; other keys go on to the
+        // shortcuts, as from the root.
+        let in_changes = self.pull.as_ref().is_some_and(|p| p.read(cx).holds_focus(window, cx));
+        if !self.focus.is_focused(window) && !in_plot && !in_changes {
             return;
         }
         // A waiting push takes Enter and Escape before anything else, the peek included.

@@ -24,10 +24,12 @@ pub enum Scope {
     Pulls,
     /// A pull request's page or peek (plan 17 §9.1).
     Pull,
+    /// A pull request's Changes: the diff and its file tree (plan 17 §9.1).
+    Changes,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 7] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue, Self::Pulls, Self::Pull];
+    pub const ALL: [Scope; 8] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue, Self::Pulls, Self::Pull, Self::Changes];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +40,7 @@ impl Scope {
             Self::Issue => "Issue",
             Self::Pulls => "Pull requests",
             Self::Pull => "Pull request",
+            Self::Changes => "Changes",
         }
     }
 }
@@ -85,6 +88,25 @@ pub enum Action {
     /// The pull request below or above this one in its stack.
     StackDown,
     StackUp,
+    /// Moves the diff's line cursor a line, extending the selection with `extend`.
+    Line { down: bool, extend: bool },
+    /// The next or previous change, file or unresolved thread in the diff.
+    Change { forward: bool },
+    File { forward: bool },
+    Thread { forward: bool },
+    /// The revision menu.
+    Revisions,
+    /// Go to a file.
+    GoToFile,
+    /// Unified or split.
+    Split,
+    /// The next whitespace mode.
+    Whitespace,
+    /// Folds or unfolds the file at the cursor.
+    FoldFile,
+    /// Folds or unfolds the file tree.
+    ToggleTree,
+    Find,
 }
 
 /// A modifier a binding needs.
@@ -161,7 +183,7 @@ impl Binding {
 
 use Action as A;
 use Mod::{Alt as O, None as N, Primary as P, Shift as S};
-use Scope::{Board as B, Global as G, Issue as I, List as L, Pull as R, Pulls as Q, Timeline as T};
+use Scope::{Board as B, Changes as D, Global as G, Issue as I, List as L, Pull as R, Pulls as Q, Timeline as T};
 
 /// Every binding, in the order the sheet lists them.
 pub const BINDINGS: &[Binding] = &[
@@ -258,6 +280,24 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["k"], S, R, "Up the stack", A::StackUp),
     Binding::new(&["enter"], N, R, "Open the peek as a page", A::Open),
     Binding::new(&["escape"], N, R, "Close the peek", A::Close),
+    Binding::new(&["down"], N, D, "Next line", A::Line { down: true, extend: false }),
+    Binding::new(&["up"], N, D, "Previous line", A::Line { down: false, extend: false }),
+    Binding::new(&["down"], S, D, "Extend the range down", A::Line { down: true, extend: true }),
+    Binding::new(&["up"], S, D, "Extend the range up", A::Line { down: false, extend: true }),
+    Binding::new(&["j"], N, D, "Next change", A::Change { forward: true }),
+    Binding::new(&["k"], N, D, "Previous change", A::Change { forward: false }),
+    Binding::new(&["n"], N, D, "Next file", A::File { forward: true }),
+    Binding::new(&["p"], N, D, "Previous file", A::File { forward: false }),
+    Binding::new(&["n"], S, D, "Next unresolved thread", A::Thread { forward: true }),
+    Binding::new(&["p"], S, D, "Previous unresolved thread", A::Thread { forward: false }),
+    Binding::new(&["o"], N, D, "Fold or unfold the file", A::FoldFile),
+    Binding::new(&["t"], N, D, "Go to file", A::GoToFile),
+    Binding::new(&["s"], N, D, "Unified or split", A::Split),
+    Binding::new(&["w"], N, D, "Next whitespace mode", A::Whitespace),
+    Binding::new(&["v"], S, D, "Revisions", A::Revisions),
+    Binding::new(&["{"], N, D, "Fold the file tree", A::ToggleTree),
+    Binding::new(&["f"], P, D, "Find", A::Find),
+    Binding::new(&["escape"], N, D, "Clear the range, or close find", A::Close),
 ];
 
 /// The action `ks` presses in `scope`.
@@ -297,6 +337,9 @@ mod tests {
         assert_eq!(action(Scope::Pulls, &ks("down")), Some(Action::Next));
         assert_eq!(action(Scope::Pull, &ks("shift-j")), Some(Action::StackDown));
         assert_eq!(action(Scope::Pull, &ks("j")), None);
+        assert_eq!(action(Scope::Changes, &ks("j")), Some(Action::Change { forward: true }));
+        assert_eq!(action(Scope::Changes, &ks("shift-n")), Some(Action::Thread { forward: true }));
+        assert_eq!(action(Scope::Changes, &ks("shift-v")), Some(Action::Revisions));
     }
 
     /// No two bindings in a scope share a key, so the table never shadows itself.

@@ -1568,6 +1568,41 @@ fn pull_rows(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<String> {
         .unwrap()
 }
 
+/// Changes' rows: `H path` for a header, `N text [action]` for a notice, `+ 2 text` for a line
+/// (its sign and number), `F n` for a fold and `T` for a thread.
+fn changes_rows(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<String> {
+    use metor_gpui::diff::{DiffRow, LineKind};
+    w.read_with(cx, |root, cx| {
+        let Some(changes) = root.pull().and_then(|p| p.read(cx).changes()) else {
+            return Vec::new();
+        };
+        changes
+            .read(cx)
+            .rows(cx)
+            .rows()
+            .iter()
+            .map(|r| match r {
+                DiffRow::File(h) => format!("H {}", h.path),
+                DiffRow::Notice(n) => match &n.action {
+                    Some(a) => format!("N {} [{a}]", n.text),
+                    None => format!("N {}", n.text),
+                },
+                DiffRow::Fold(f) => format!("F {}", f.hidden),
+                DiffRow::Line(l) => {
+                    let (sign, n) = match l.kind {
+                        LineKind::Added => ('+', l.new),
+                        LineKind::Removed => ('-', l.old),
+                        LineKind::Context => (' ', l.new),
+                    };
+                    format!("{sign} {} {}", n.unwrap_or(0), l.text)
+                }
+                DiffRow::Block { .. } => "T".to_owned(),
+            })
+            .collect()
+    })
+    .unwrap()
+}
+
 #[sqlx::test(migrations = false)]
 async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
     use circular_github::fake::FakeReviewer;
@@ -1639,6 +1674,58 @@ async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
         ui.wait("the redirect to the pull request", |cx| {
             w.read_with(cx, |root, _| matches!(root.route(), Route::Pull { .. })).unwrap()
         });
+
+        // Bob pushes v2: a Rust file and a lockfile.
+        let (before, after) = ui.env.gh.push_pr(
+            &asked,
+            &[("src/lib.rs", Some("fn main() {\n    let x = 1;\n}\n")), ("Cargo.lock", Some("lock\n"))],
+        );
+        let payload = ui.env.gh.synchronize_payload(&asked, &before, &after);
+        let rt = ui.runtime.clone();
+        rt.block_on(async {
+            ui.env.deliver("pull_request", payload).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+
+        ui.wait("v2 in the replica", |cx| {
+            w.read_with(cx, |root, cx| root.workspace().unwrap().read(cx).replica.revisions.len() == 2).unwrap()
+        });
+
+        // Changes lists every change since the base, in the tree's order, and draws the
+        // files' rows once their blobs are in; the lockfile waits behind Load diff.
+        let changes = PullView::Changes(Default::default());
+        ui.cx.update(|cx| navigate(Route::Pull { ws: "metor".parse().unwrap(), pull: path.clone(), view: changes }, cx));
+        ui.wait("the diff's first rows", |cx| {
+            changes_rows(w, cx).iter().any(|r| r == "+ 2     let x = 1;")
+        });
+        let rows = changes_rows(w, &ui.cx);
+        assert_eq!(rows[0], "H src/lib.rs");
+        assert_eq!(&rows[1..4], ["+ 1 fn main() {", "+ 2     let x = 1;", "+ 3 }"]);
+        assert!(rows.contains(&"H Cargo.lock".to_owned()));
+        assert!(rows.contains(&"N Generated [Load diff]".to_owned()));
+        assert!(rows.contains(&"+ 1 1".to_owned()), "pr-20.txt's line: {rows:?}");
+        let range = w
+            .read_with(&ui.cx, |root, cx| root.pull().and_then(|p| p.read(cx).changes()).and_then(|c| c.read(cx).range()))
+            .unwrap();
+        assert_eq!(range, Some(circular_ui::review::changes::RevRange { from: circular_ui::route::Rev::Base, to: 2 }));
+
+        // J puts the cursor on the first change, and the route follows it; S splits.
+        ui.keys(w, "j");
+        ui.wait("the cursor's line in the route", |cx| {
+            w.read_with(cx, |root, _| match root.route() {
+                Route::Pull { view: PullView::Changes(at), .. } => {
+                    at.file.as_deref() == Some("src/lib.rs") && at.line.is_some_and(|l| l.line == 1)
+                }
+                _ => false,
+            })
+            .unwrap()
+        });
+        ui.keys(w, "s");
+        ui.cx.run_until_parked();
+        assert!(ui.cx.update(|cx| Settings::get(cx).diff_split));
+        ui.keys(w, "s");
+        ui.cx.run_until_parked();
+        assert!(!ui.cx.update(|cx| Settings::get(cx).diff_split));
 
         // Leaving closes it: the detail goes.
         ui.cx.update(|cx| navigate(Route::issues("metor".parse().unwrap()), cx));
