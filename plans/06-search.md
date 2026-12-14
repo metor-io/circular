@@ -221,7 +221,10 @@ threads = 4                                        # optional
   which the real-model test reads.
 - **Container.** `packages.container`, a `dockerTools.buildLayeredImage` holding the
   `circular` binary, CA certificates and the model at `/share/circular/bge-small-en-v1.5`, with
-  `circular serve` as its command. The config file is mounted at run time.
+  `circular serve` as its command. The config file is mounted at run time. Now `packages.server-image`
+  (`circular-server:dev`), built by `nix/images.nix` in metor-ci's form: it runs as
+  65534:65534, exposes 8080, and reads its config from `/etc/circular/circular.toml`
+  (`CIRCULAR_CONFIG`).
 
 ## 7. Codes
 

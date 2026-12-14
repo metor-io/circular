@@ -129,19 +129,11 @@
           inherit circular circular-web;
           bge-small = bgeSmall;
         }
-        // lib.optionalAttrs pkgs.stdenv.isLinux {
-          # The server image. Set `[server.search] model_dir = "/share/circular/bge-small-en-v1.5"`.
-          container = pkgs.dockerTools.buildLayeredImage {
-            name = "circular";
-            tag = "latest";
-            contents = [circular bgeSmall pkgs.cacert];
-            config = {
-              Entrypoint = ["/bin/circular"];
-              Cmd = ["serve"];
-              Env = ["SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"];
-            };
-          };
-        };
+        // lib.optionalAttrs pkgs.stdenv.isLinux (let
+          images = import ./nix/images.nix {inherit pkgs circular bgeSmall;};
+        in {
+          server-image = images.server;
+        });
 
       checks = {
         clippy = craneLib.cargoClippy (commonArgs
