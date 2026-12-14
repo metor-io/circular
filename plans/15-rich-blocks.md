@@ -253,8 +253,15 @@ The user took every recommendation on 2026-12-14. The options are kept for the r
     the delimiter row.
   - **The delimiter row is drawn as its dimmed dashes, not a rule.** D122 still shows every
     marker.
+  - **A table wider than the editor wraps** (the user chose this after the first pass, which
+    fell back to source for any wide table):
+    - Narrow columns keep their width, and the wide ones split what is left evenly.
+    - Their cells wrap within it, and a row is as tall as its tallest cell.
+    - Pipes repeat down a tall row, drawn only, so the columns stay ruled.
+    - A cell that wraps is drawn left-aligned whatever its column's alignment.
   - A table keeps its source's spacing when it is inside a list or quote, longer than 200
-    rows, or wider than the editor.
+    rows, or so wide that a shared column would be under 4 ems.
+  - **↑ and ↓ step past a tall row** when the caret's cell has no line above or below in it.
 - **Clicks** pick the offset whose drawn x is nearest. gpui's `closest_index_for_x` returns the
   line's end past the last glyph, and shapers give a trailing space no glyph.
 - **Keys.**
