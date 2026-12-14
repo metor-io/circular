@@ -441,7 +441,8 @@ impl DocsView {
         let replica = &self.workspace.read(cx).replica;
         if url.contains("://") || url.starts_with("mailto:") {
             // Issues and pull requests the replica holds open in Circular (plan 17 §2.3).
-            let route = crate::review::github_route(&self.slug, replica, url);
+            let github = crate::session::Session::github_url(cx);
+            let route = crate::review::github_route(&self.slug, replica, url, github);
             return match route {
                 Some(route) => {
                     navigate(route, cx);
@@ -461,7 +462,7 @@ impl DocsView {
                 navigate(route, cx);
             }
         } else {
-            platform::open_tab(&blob_url(&repo.spec.owner, &repo.spec.name, &self.branch(cx), &target));
+            platform::open_tab(&blob_url(crate::session::Session::github_url(cx), &repo.spec.owner, &repo.spec.name, &self.branch(cx), &target));
         }
         true
     }
@@ -1213,7 +1214,7 @@ impl DocsView {
                         EntryKind::File => {
                             // Other files open on GitHub.
                             let r = self.workspace.read(cx).replica.repos.get(repo);
-                            let url = r.map(|r| tree_url(&r.spec.owner, &r.spec.name, &entry.path));
+                            let url = r.map(|r| tree_url(crate::session::Session::github_url(cx), &r.spec.owner, &r.spec.name, &entry.path));
                             let id = SharedString::from(format!("browse-{repo}-{}", entry.path));
                             col.child(
                                 tree_row(id, depth + 1, Icon::Entity, entry.name.clone(), false, cx)
@@ -1339,7 +1340,7 @@ impl DocsView {
                         .into_any_element(),
                 );
             }
-            let url = w.replica.repos.get(&page.repo).map(|r| blob_url(&r.spec.owner, &r.spec.name, &self.branch(cx), &page.path));
+            let url = w.replica.repos.get(&page.repo).map(|r| blob_url(crate::session::Session::github_url(cx), &r.spec.owner, &r.spec.name, &self.branch(cx), &page.path));
             let dirty = page.text.doc(cx).is_some_and(|d| d.spec.dirty());
             controls.push(
                 header_link("open-github", "GitHub".to_owned(), cx)
@@ -1396,7 +1397,7 @@ impl DocsView {
                         EntryKind::File => (Icon::Entity, true),
                     };
                     let route = self.route_to(&repo, &entry.path, None, cx);
-                    let url = self.workspace.read(cx).replica.repos.get(&repo).map(|r| tree_url(&r.spec.owner, &r.spec.name, &entry.path));
+                    let url = self.workspace.read(cx).replica.repos.get(&repo).map(|r| tree_url(crate::session::Session::github_url(cx), &r.spec.owner, &r.spec.name, &entry.path));
                     let kind = entry.kind;
                     tree_row(id, 0, icon, entry.name.clone(), false, cx)
                         .when(muted, |r| r.text_color(theme.text_tertiary))
@@ -1518,9 +1519,11 @@ impl DocsView {
     fn render_outline(&self, text: &str, repo: &RepoId, path: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let headings = Heading::all(text);
+        let github = crate::session::Session::github_url(cx);
+        let host = github.split_once("://").map_or(github, |(_, h)| h).to_owned();
         let replica = &self.workspace.read(cx).replica;
         let mut issues: Vec<IssueId> = Vec::new();
-        for r in Reference::all(text, path) {
+        for r in Reference::all(text, path, &host) {
             let Reference::Issue { repo: named, number } = r else { continue };
             let in_repo = match &named {
                 Some((owner, name)) => repo_id(replica, owner, name),
@@ -1796,15 +1799,15 @@ fn encode_path(path: &str) -> String {
     path.split('/').map(|p| url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>().replace('+', "%20")).collect::<Vec<_>>().join("/")
 }
 
-/// A file on GitHub, as `branch` holds it.
-fn blob_url(owner: &str, name: &str, branch: &str, path: &str) -> String {
+/// A file on GitHub, whose web origin is `github`, as `branch` holds it.
+fn blob_url(github: &str, owner: &str, name: &str, branch: &str, path: &str) -> String {
     let branch = if branch.is_empty() { "HEAD" } else { branch };
-    format!("https://github.com/{owner}/{name}/blob/{}/{}", encode_path(branch), encode_path(path))
+    format!("{github}/{owner}/{name}/blob/{}/{}", encode_path(branch), encode_path(path))
 }
 
 /// A file on GitHub on the default branch.
-fn tree_url(owner: &str, name: &str, path: &str) -> String {
-    blob_url(owner, name, "", path)
+fn tree_url(github: &str, owner: &str, name: &str, path: &str) -> String {
+    blob_url(github, owner, name, "", path)
 }
 
 // Shared pieces of the tree and outline.
@@ -1928,10 +1931,10 @@ mod tests {
     #[test]
     fn blob_urls_encode_each_part() {
         assert_eq!(
-            blob_url("o", "r", "circular/docs/a", "docs/design notes.md"),
+            blob_url("https://github.com", "o", "r", "circular/docs/a", "docs/design notes.md"),
             "https://github.com/o/r/blob/circular/docs/a/docs/design%20notes.md"
         );
-        assert_eq!(tree_url("o", "r", "x.png"), "https://github.com/o/r/blob/HEAD/x.png");
+        assert_eq!(tree_url("https://ghe.example", "o", "r", "x.png"), "https://ghe.example/o/r/blob/HEAD/x.png");
     }
 
     #[test]

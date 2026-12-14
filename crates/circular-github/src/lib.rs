@@ -4,6 +4,7 @@
 mod auth;
 mod client;
 mod error;
+mod features;
 pub mod files;
 pub mod mutation;
 mod oauth;
@@ -18,6 +19,7 @@ pub mod fake;
 pub use auth::{AppCredentials, Credentials};
 pub use client::{GitHub, Query, TOKEN_INSTALLATION};
 pub use error::GitHubError;
+pub use features::{Feature, Features};
 pub use mutation::{DraftThread, FieldInput, Mutation, MutationError, NewField, Writer};
 pub use oauth::{OAuthApp, UserTokens};
 pub use secret::Secret;

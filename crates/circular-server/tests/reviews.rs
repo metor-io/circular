@@ -853,12 +853,13 @@ async fn db_api_reviews_apply_suggestions(pool: PgPool) -> R {
         message.starts_with("Apply suggestions from code review\n\n"),
         "{message}"
     );
+    let noreply = env.gh.client().noreply_domain();
     assert!(
-        message.contains("Co-authored-by: bob <bob@users.noreply.github.com>"),
+        message.contains(&format!("Co-authored-by: bob <bob@{noreply}>")),
         "{message}"
     );
     assert!(
-        message.contains("Co-authored-by: carol <carol@users.noreply.github.com>"),
+        message.contains(&format!("Co-authored-by: carol <carol@{noreply}>")),
         "{message}"
     );
     assert!(env.gh.thread_resolved(&t1) && env.gh.thread_resolved(&t2));

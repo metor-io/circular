@@ -77,6 +77,8 @@ pub struct SearchConfig {
 pub struct Search {
     pool: PgPool,
     embedder: Option<Arc<Embedder>>,
+    /// GitHub's web host, whose issue links documents reference.
+    github_host: Arc<str>,
 }
 
 /// A dirty issue claimed for indexing, with the mark it was claimed at.
@@ -91,7 +93,15 @@ impl Search {
         Self {
             pool,
             embedder: embedder.map(Arc::new),
+            github_host: Arc::from("github.com"),
         }
+    }
+
+    /// Reads issue links on `host`, such as a GHES host, in documents.
+    #[must_use]
+    pub fn with_github_host(mut self, host: &str) -> Self {
+        self.github_host = Arc::from(host);
+        self
     }
 
     /// Loads the model `config` names, if it names one. An unreadable model is

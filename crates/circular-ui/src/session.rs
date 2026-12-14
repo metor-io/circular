@@ -160,6 +160,13 @@ impl Session {
     pub fn get(cx: &App) -> &Self {
         cx.global::<Self>()
     }
+
+    /// GitHub's web origin from `/me`, `https://github.com` before it loads.
+    pub fn github_url(cx: &App) -> &str {
+        cx.try_global::<Self>()
+            .and_then(|s| s.me.as_ref())
+            .map_or("https://github.com", |me| me.github_url.as_str())
+    }
 }
 
 /// What a sign-in left in the URL when the server sent the browser back.

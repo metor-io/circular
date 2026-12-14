@@ -85,7 +85,10 @@ impl AppState {
     pub fn from_config(pool: PgPool, config: &ServerConfig) -> Result<Self> {
         let sync = SyncEngine::from_config(pool.clone(), config.github.clone())?;
         let auth = Auth::from_config(pool.clone(), sync.github().clone(), config.auth.clone())?;
-        let search = Search::from_config(pool.clone(), &config.search)?;
+        let mut search = Search::from_config(pool.clone(), &config.search)?;
+        if let Some(host) = config.auth.oauth_url.host_str() {
+            search = search.with_github_host(host);
+        }
         let live = crate::live::Live::new(pool.clone(), config.live.clone());
         let hub = Hub::new(pool.clone()).with_live(live);
         Ok(Self::new(pool, auth, sync)

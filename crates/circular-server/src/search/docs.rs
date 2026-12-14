@@ -185,7 +185,7 @@ impl Search {
     async fn links(&self, doc: &Object<Document>, repo: Option<&Object<Repo>>, text: &str) -> Result<Vec<(&'static str, String)>> {
         let mut conn = self.pool.acquire().await?;
         let mut out = Vec::new();
-        for r in Reference::all(text, &doc.spec.path) {
+        for r in Reference::all(text, &doc.spec.path, &self.github_host) {
             match r {
                 Reference::Issue { repo: named, number } => {
                     let (owner, name) = match (named, repo) {

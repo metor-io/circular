@@ -2752,7 +2752,7 @@ impl Changes {
                         let w = this.workspace.read(cx);
                         let head = w.replica.pulls.get(&this.pull).map(|p| p.spec.head.oid.clone());
                         if let (Some(p), Some(head)) = (review::pull_path(&w.replica, &this.pull), head) {
-                            platform::open_tab(&format!("https://github.com/{}/{}/blob/{head}/{path}", p.owner, p.repo));
+                            platform::open_tab(&format!("{}/{}/{}/blob/{head}/{path}", crate::session::Session::github_url(cx), p.owner, p.repo));
                         }
                     }
                     "others" => {
@@ -3582,7 +3582,7 @@ impl Changes {
                     }
                     "github" => {
                         if let Some(p) = review::pull_path(&this.workspace.read(cx).replica, &this.pull) {
-                            platform::open_tab(&format!("https://github.com/{}/{}/pull/{}/files", p.owner, p.repo, p.number));
+                            platform::open_tab(&format!("{}/{}/{}/pull/{}/files", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
                         }
                     }
                     _ => {}

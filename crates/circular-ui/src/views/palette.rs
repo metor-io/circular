@@ -222,13 +222,14 @@ impl InspectorRow for Section {
 
     fn query_rows(&self, query: &str, _cursor: usize, cx: &mut App) -> Option<Vec<Box<dyn InspectorRow>>> {
         let (workspace, slug, run) = self.jump.as_ref()?;
+        let github = crate::session::Session::github_url(cx).to_owned();
         let replica = &workspace.read(cx).replica;
-        let row = if let Some(link) = GithubLink::parse(query) {
+        let row = if let Some(link) = GithubLink::parse(query, &github) {
             // A pasted link opens in Circular when the replica holds it (plan 17 §2.3).
             let key = format!("{}/{}#{}", link.path.owner, link.path.repo, link.path.number);
             match link.route(slug, replica) {
                 Some(route) => command(format!("Open {key}"), Command::Go(route), run),
-                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url()), run),
+                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url(&github)), run),
             }
         } else if let Some((id, title)) = jump(query, replica) {
             command(format!("{} {title}", query.trim()), Command::Issue(id), run)

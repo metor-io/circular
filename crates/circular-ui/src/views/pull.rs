@@ -432,7 +432,7 @@ impl PullPage {
         };
         let github = path
             .as_ref()
-            .map(|p| format!("https://github.com/{}/{}/pull/{}", p.owner, p.repo, p.number));
+            .map(|p| format!("{}/{}/{}/pull/{}", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
         let place = match self.mode {
             PullMode::Page => {
                 let slug = self.slug.clone();
@@ -1325,7 +1325,7 @@ pub fn link_handler(workspace: &Entity<WorkspaceState>, slug: &Slug) -> LinkHand
         let Some(w) = workspace.upgrade() else {
             return false;
         };
-        let Some(route) = review::github_route(&slug, &w.read(cx).replica, url) else {
+        let Some(route) = review::github_route(&slug, &w.read(cx).replica, url, crate::session::Session::github_url(cx)) else {
             return false;
         };
         navigate_with(route, History::Push, cx);
@@ -1780,7 +1780,7 @@ impl PullPage {
                     }
                     "github" => {
                         if let Some(p) = review::pull_path(&view.workspace.read(cx).replica, &view.pull) {
-                            platform::open_tab(&format!("https://github.com/{}/{}/pull/{}", p.owner, p.repo, p.number));
+                            platform::open_tab(&format!("{}/{}/{}/pull/{}", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
                         }
                         (None, "")
                     }

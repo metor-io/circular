@@ -1269,7 +1269,7 @@ impl TimelineView {
         };
         let w = self.workspace.read(cx);
         let path = issue_path(&w.replica, &issue);
-        let github = path.as_ref().map(|p| format!("https://github.com/{}/{}/issues/{}", p.owner, p.repo, p.number));
+        let github = path.as_ref().map(|p| format!("{}/{}/{}/issues/{}", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
         let link = self.route_of(&issue, cx).map(|r| format!("{}{r}", platform::origin()));
         type MenuAction = Box<dyn Fn(&mut TimelineView, &mut Window, &mut Context<TimelineView>)>;
         let item = |ix: usize, label: &'static str, cx: &mut Context<Self>, f: MenuAction| {

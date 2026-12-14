@@ -54,8 +54,9 @@ impl User {
 
     /// The `Co-authored-by:` trailer naming the user, as commits Circular makes for people
     /// carry (plan 14, D160). GitHub's noreply address needs the user's numeric id, which is
-    /// in their avatar URL.
-    pub fn co_author(&self) -> String {
+    /// in their avatar URL. `noreply` is the address's domain: `users.noreply.github.com`, or
+    /// `users.noreply.{host}` on GHES.
+    pub fn co_author(&self, noreply: &str) -> String {
         let id = self
             .avatar_url
             .split("/u/")
@@ -63,8 +64,8 @@ impl User {
             .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
             .filter(|id| !id.is_empty());
         let email = match id {
-            Some(id) => format!("{id}+{}@users.noreply.github.com", self.login),
-            None => format!("{}@users.noreply.github.com", self.login),
+            Some(id) => format!("{id}+{}@{noreply}", self.login),
+            None => format!("{}@{noreply}", self.login),
         };
         let name = self.name.clone().unwrap_or_else(|| self.login.clone());
         format!("Co-authored-by: {name} <{email}>")

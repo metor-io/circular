@@ -420,11 +420,12 @@ impl IssueList {
         let Some(issue) = self.sel.focused.clone() else {
             return div().into_any_element();
         };
+        let origin = crate::session::Session::github_url(cx).to_owned();
         let w = self.workspace.read(cx);
         let path = issue_path(&w.replica, &issue);
         let github = path
             .as_ref()
-            .map(|p| format!("https://github.com/{}/{}/issues/{}", p.owner, p.repo, p.number));
+            .map(|p| format!("{origin}/{}/{}/issues/{}", p.owner, p.repo, p.number));
         let link = self
             .route_of(&issue, cx)
             .map(|r| format!("{}{r}", platform::origin()));

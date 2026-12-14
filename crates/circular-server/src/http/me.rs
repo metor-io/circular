@@ -37,6 +37,7 @@ pub(super) async fn me(State(s): State<AppState>, Caller(p): Caller) -> Result<J
         login: p.login,
         server_admin: p.server_admin,
         workspaces,
+        github_url: s.auth.config().github_url(),
     }))
 }
 

@@ -607,9 +607,10 @@ pub struct GithubLink {
 }
 
 impl GithubLink {
-    /// Reads `https://github.com/{owner}/{repo}/{issues|pull}/{n}[/…][#…]`.
-    pub fn parse(url: &str) -> Option<Self> {
-        let rest = url.trim().strip_prefix("https://github.com/")?;
+    /// Reads `{github}/{owner}/{repo}/{issues|pull}/{n}[/…][#…]`, where `github` is GitHub's
+    /// web origin, such as `https://github.com`.
+    pub fn parse(url: &str, github: &str) -> Option<Self> {
+        let rest = url.trim().strip_prefix(github.trim_end_matches('/'))?.strip_prefix('/')?;
         let rest = rest.split(['#', '?']).next()?;
         let mut parts = rest.split('/');
         let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -633,17 +634,18 @@ impl GithubLink {
         Some(Route::Issue { ws: slug.clone(), issue: self.path.clone() })
     }
 
-    /// The link on github.com.
-    pub fn url(&self) -> String {
+    /// The link on GitHub, whose web origin is `github`.
+    pub fn url(&self, github: &str) -> String {
         let kind = if self.pull { "pull" } else { "issues" };
-        format!("https://github.com/{}/{}/{kind}/{}", self.path.owner, self.path.repo, self.path.number)
+        let github = github.trim_end_matches('/');
+        format!("{github}/{}/{}/{kind}/{}", self.path.owner, self.path.repo, self.path.number)
     }
 }
 
 /// The page in Circular a link in Markdown names, if it names an issue or pull request the
 /// replica holds: what descriptions, documents and pull request bodies follow.
-pub fn github_route(slug: &Slug, replica: &Replica, url: &str) -> Option<Route> {
-    GithubLink::parse(url)?.route(slug, replica)
+pub fn github_route(slug: &Slug, replica: &Replica, url: &str, github: &str) -> Option<Route> {
+    GithubLink::parse(url, github)?.route(slug, replica)
 }
 
 // A pull request's page.
@@ -1120,11 +1122,13 @@ mod tests {
         assert!(d.shows(PullProp::Checks));
     }
 
+    const GH: &str = "https://github.com";
+
     #[test]
     fn links_and_redirects() {
         let r = inbox();
         let slug: Slug = "metor".parse().unwrap();
-        let link = GithubLink::parse("https://github.com/metor-io/ci/pull/4/files#diff-abcR12").unwrap();
+        let link = GithubLink::parse("https://github.com/metor-io/ci/pull/4/files#diff-abcR12", GH).unwrap();
         assert!(link.pull && link.changes);
         assert_eq!(
             link.route(&slug, &r).map(|r| r.to_string()).as_deref(),
@@ -1132,12 +1136,15 @@ mod tests {
         );
         // One sequence: an issues URL to a pull request's number opens the pull request.
         assert_eq!(
-            github_route(&slug, &r, "https://github.com/Metor-IO/CI/issues/4").map(|r| r.to_string()).as_deref(),
+            github_route(&slug, &r, "https://github.com/Metor-IO/CI/issues/4", GH).map(|r| r.to_string()).as_deref(),
             Some("/metor/pull/Metor-IO/CI/4")
         );
-        assert_eq!(github_route(&slug, &r, "https://github.com/metor-io/ci/pull/99"), None);
-        assert_eq!(GithubLink::parse("https://github.com/metor-io/ci/tree/main"), None);
-        assert_eq!(GithubLink::parse("https://example.com/metor-io/ci/pull/4"), None);
+        assert_eq!(github_route(&slug, &r, "https://github.com/metor-io/ci/pull/99", GH), None);
+        assert_eq!(GithubLink::parse("https://github.com/metor-io/ci/tree/main", GH), None);
+        assert_eq!(GithubLink::parse("https://example.com/metor-io/ci/pull/4", GH), None);
+        let ghe = GithubLink::parse("https://ghe.example/metor-io/ci/issues/7", "https://ghe.example/").unwrap();
+        assert_eq!(ghe.url("https://ghe.example"), "https://ghe.example/metor-io/ci/issues/7");
+        assert_eq!(GithubLink::parse("https://ghe.example.org/metor-io/ci/issues/7", "https://ghe.example"), None);
 
         let issue_route = Route::from("/metor/issue/metor-io/ci/4");
         assert_eq!(redirect(&issue_route, &r).map(|r| r.to_string()).as_deref(), Some("/metor/pull/metor-io/ci/4"));

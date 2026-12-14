@@ -440,9 +440,10 @@ impl SyncEngine {
         authors.dedup();
         let mut conn = self.pool().acquire().await?;
         let mut trailers = Vec::new();
+        let noreply = self.github().noreply_domain();
         for u in &authors {
             if let Some(user) = store::find::<User>(&mut conn, u).await? {
-                trailers.push(user.spec.co_author());
+                trailers.push(user.spec.co_author(&noreply));
             }
         }
         if !trailers.is_empty() {
