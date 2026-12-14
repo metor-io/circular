@@ -151,6 +151,9 @@ pub enum Kind {
     /// One head of a pull request to record as a revision, keyed by `pull:head` (plan 16
     /// §4.3). `previous` carries why: see [`RevisionCause`](super::revisions::RevisionCause).
     PullRevision,
+    /// One user's own state on a pull request, keyed by `owner:pull`, read with the owner's
+    /// token (plan 16 §8).
+    PullViewer,
 }
 
 impl Kind {
@@ -173,6 +176,7 @@ impl Kind {
             Self::MergeQueue => "merge_queue",
             Self::PullList => "pull_list",
             Self::PullRevision => "pull_revision",
+            Self::PullViewer => "pull_viewer",
         }
     }
 
@@ -195,6 +199,7 @@ impl Kind {
             "merge_queue" => Self::MergeQueue,
             "pull_list" => Self::PullList,
             "pull_revision" => Self::PullRevision,
+            "pull_viewer" => Self::PullViewer,
             _ => return None,
         })
     }

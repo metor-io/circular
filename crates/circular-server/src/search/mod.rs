@@ -644,7 +644,7 @@ impl Tables {
         let (out, mut lines) = tokio::sync::mpsc::channel(1024);
         let ws_owned = ws.clone();
         let read = async move {
-            let r = crate::replica::read(&mut conn, &ws_owned, &out).await;
+            let r = crate::replica::read(&mut conn, &ws_owned, None, &out).await;
             drop(out);
             r
         };

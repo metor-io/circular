@@ -16,6 +16,9 @@ use circular_types::{
 
 use crate::{ChartEdit, Error, Replica};
 
+mod pull;
+pub use pull::PullEdit;
+
 /// One pending edit's handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PendingId(u64);
@@ -78,6 +81,8 @@ pub struct Pending {
     chart_sending: BTreeSet<ChartId>,
     /// Deleted charts, and whether the server has confirmed it.
     chart_deletes: BTreeMap<ChartId, bool>,
+    /// Pull request edits, oldest first (plan 16 §9).
+    pull_entries: Vec<pull::PullEntry>,
 }
 
 impl Pending {
@@ -130,6 +135,7 @@ impl Pending {
 
     /// Drops confirmed edits the replica has caught up with. Call after applying frames.
     pub fn settle(&mut self, replica: &Replica) {
+        self.settle_pulls(replica);
         self.chart_bases.retain(|id, base| {
             replica
                 .charts
@@ -260,6 +266,7 @@ impl Pending {
             && self.chart_edits.is_empty()
             && self.chart_bases.is_empty()
             && self.chart_deletes.is_empty()
+            && self.pull_entries.is_empty()
     }
 
     /// Every card's board key as shown: the replica's, with pending moves and drafts.

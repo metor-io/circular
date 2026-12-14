@@ -28,6 +28,7 @@ pub mod project;
 pub mod pull;
 pub mod query;
 pub mod reserved;
+pub mod review;
 pub mod schedule;
 pub mod slug;
 pub mod text;
@@ -56,6 +57,7 @@ pub use pull::{
 };
 pub use chart::{Chart, CreateChart, UpdateChart};
 pub use reserved::View;
+pub use review::{PullPatch, PullWriteResult};
 pub use slug::{Slug, SlugError};
 pub use write::{
     BodyEdit, BulkPatch, CommentBody, CreateFields, CreateIssue, IssuePatch, JobFailure, JobKind,

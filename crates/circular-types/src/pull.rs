@@ -554,9 +554,21 @@ pub struct PullViewer {
     pub permission: RepoPermission,
     /// The head the viewed marks were read at.
     pub head: String,
+    /// When GitHub was last read for it.
     pub read_at: DateTime<Utc>,
+    /// When its owner last opened the pull request in Circular or wrote to it. The 15-minute
+    /// poll covers open pull requests opened in the last 7 days (plan 16 §8).
+    pub opened_at: DateTime<Utc>,
 }
 spec!(PullViewer, PullViewer, ViewerId, unscoped);
+
+impl PullViewer {
+    /// How many of the files GitHub lists are marked viewed, and how many it lists.
+    pub fn viewed_count(&self) -> (usize, usize) {
+        let viewed = self.viewed.values().filter(|s| **s == ViewedState::Viewed).count();
+        (viewed, self.viewed.len())
+    }
+}
 
 /// Whether a user marked a file viewed.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

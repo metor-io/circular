@@ -498,3 +498,149 @@ fn set_edit_applies() {
         vec![node::<UserId>("U_z")]
     );
 }
+
+#[test]
+fn review_wire() {
+    use circular_types::pull::{LineRef, Side, ThreadSubject};
+    use circular_types::review::*;
+
+    golden(
+        MarkViewed {
+            paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+            viewed: true,
+        },
+        json!({"paths": ["src/a.rs", "src/b.rs"], "viewed": true}),
+    );
+    golden(
+        NewThread {
+            path: "src/a.rs".into(),
+            subject: ThreadSubject::Line {
+                side: Side::Right,
+                line: 12,
+                start: Some(LineRef {
+                    side: Side::Right,
+                    line: 10,
+                }),
+            },
+            body: "Why?".into(),
+        },
+        json!({"path": "src/a.rs",
+               "subject": {"on": "line", "side": "right", "line": 12,
+                           "start": {"side": "right", "line": 10}},
+               "body": "Why?"}),
+    );
+    golden(
+        NewReply {
+            body: "Done".into(),
+            pending: true,
+        },
+        json!({"body": "Done", "pending": true}),
+    );
+    golden(
+        NewReply {
+            body: "Done".into(),
+            pending: false,
+        },
+        json!({"body": "Done"}),
+    );
+    golden(
+        SubmitReview {
+            event: ReviewEvent::RequestChanges,
+            body: "See inline".into(),
+        },
+        json!({"event": "request_changes", "body": "See inline"}),
+    );
+    golden(
+        ReviewersEdit {
+            add: ReviewerSet {
+                users: vec![node("U_ann")],
+                teams: Vec::new(),
+            },
+            remove: ReviewerSet {
+                users: Vec::new(),
+                teams: vec![node("T_core")],
+            },
+        },
+        json!({"add": {"users": ["U_ann"]}, "remove": {"teams": ["T_core"]}}),
+    );
+    golden(
+        PullPatch {
+            title: Some("Fix".into()),
+            body: Some(BodyEdit {
+                base: "old".into(),
+                prose: "new".into(),
+            }),
+            milestone: Some(None),
+            draft: Some(false),
+            state: Some(PullStateChange::Closed),
+            ..PullPatch::default()
+        },
+        json!({"title": "Fix", "body": {"base": "old", "prose": "new"}, "milestone": null,
+               "draft": false, "state": "closed"}),
+    );
+    golden(PullPatch::default(), json!({}));
+}
+
+#[test]
+fn pull_patch_apply_then_inverse_restores() {
+    use circular_types::pull::PullHead;
+    use circular_types::review::{PullStateChange, ReviewerSet, ReviewersEdit};
+
+    let before: PullHead = serde_json::from_value(json!({
+        "repo": "R_core", "number": 9, "title": "Fix", "state": "open", "draft": true,
+        "base": {"name": "main", "oid": "b"}, "head": {"name": "fix", "oid": "h"},
+        "assignees": ["U_ann"], "labels": ["LA_1"],
+        "requests": [{"reviewer": {"user": "U_bob"}}],
+        "changed_files": 1, "additions": 1, "deletions": 0, "mergeable": "mergeable",
+        "comment_count": 0,
+        "github_created_at": "2026-12-01T00:00:00Z", "github_updated_at": "2026-12-10T00:00:00Z",
+    }))
+    .unwrap();
+    let patch = PullPatch {
+        title: Some("Better fix".into()),
+        body: Some(BodyEdit {
+            base: "old".into(),
+            prose: "new".into(),
+        }),
+        assignees: Some(SetEdit::Change {
+            add: vec![node("U_cat")],
+            remove: vec![node("U_ann")],
+        }),
+        labels: Some(SetEdit::Set(Vec::new())),
+        milestone: Some(Some(node("MI_1"))),
+        draft: Some(false),
+        state: Some(PullStateChange::Closed),
+    };
+    let inverse = patch.inverse(&before);
+    let (mut head, mut body) = (before.clone(), Some("old".to_owned()));
+    patch.apply(&mut head, &mut body);
+    assert_eq!(head.title, "Better fix");
+    assert_eq!(head.assignees, [node::<UserId>("U_cat")]);
+    assert!(!head.draft && !head.is_open());
+    assert_eq!(body.as_deref(), Some("new"));
+    inverse.apply(&mut head, &mut body);
+    assert_eq!(head, before);
+    assert_eq!(body.as_deref(), Some("old"));
+    assert_eq!(inverse.body.unwrap().base, "new");
+
+    let edit = ReviewersEdit {
+        add: ReviewerSet {
+            users: vec![node("U_cat"), node("U_bob")],
+            teams: Vec::new(),
+        },
+        remove: ReviewerSet {
+            users: vec![node("U_bob")],
+            teams: Vec::new(),
+        },
+    };
+    let undo = edit.inverse(&before);
+    let mut head = before.clone();
+    edit.apply(&mut head);
+    undo.apply(&mut head);
+    let asked = |h: &PullHead| -> Vec<String> {
+        let mut v: Vec<String> = h.requests.iter().map(|r| format!("{:?}", r.reviewer)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(asked(&head), asked(&before));
+}

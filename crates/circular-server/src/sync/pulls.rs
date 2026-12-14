@@ -208,14 +208,28 @@ impl SyncEngine {
 
     /// Reads a pull request's body if the stored one is older than its head (gap-fill 9).
     pub(crate) async fn refresh_pull_body(&self, installation: u64, id: &PullId) -> Result<()> {
+        self.read_pull_body(installation, id, &Provenance::new(FieldSource::Reconcile), false)
+            .await
+    }
+
+    /// Reads a pull request's body and writes it with `p`; unless `force`, only when the
+    /// stored one is older than its head.
+    pub(super) async fn read_pull_body(
+        &self,
+        installation: u64,
+        id: &PullId,
+        p: &Provenance,
+        force: bool,
+    ) -> Result<()> {
         let stored = store::find::<PullRequest>(&mut *self.pool().acquire().await?, id).await?;
         let Some(stored) = stored else {
             return Ok(());
         };
-        if stored
-            .spec
-            .body_at
-            .is_some_and(|at| at >= stored.spec.fields.github_updated_at)
+        if !force
+            && stored
+                .spec
+                .body_at
+                .is_some_and(|at| at >= stored.spec.fields.github_updated_at)
         {
             return Ok(());
         }
@@ -226,10 +240,8 @@ impl SyncEngine {
         let Some(GhPullBody { body, updated_at }) = data.into_node("PullRequest")? else {
             return Ok(());
         };
-        let p = Provenance::new(FieldSource::Reconcile);
         with_retry(self.pool(), |mut tx| {
             let body = body.clone();
-            let p = &p;
             async move {
                 if let Some(old) = store::lock::<PullRequest>(&mut tx, id, LockMode::NoKeyUpdate).await? {
                     let mut spec = old.spec.clone();
@@ -608,6 +620,7 @@ pub(super) async fn delete_pull(tx: &mut Tx, id: &PullId, p: &Provenance) -> Res
     for c in comments_of(tx.conn(), id.as_str()).await? {
         store::remove::<Comment>(tx, &c, p).await?;
     }
+    super::viewer::remove_of_pull(tx, id, p).await?;
     store::remove::<PullRequest>(tx, id, p).await?;
     Ok(())
 }
@@ -935,7 +948,7 @@ fn map_review(pull: &PullId, r: &GhReview) -> Option<PullReview> {
     })
 }
 
-fn subject(file: bool, side: Option<&str>, line: Option<u32>, start_side: Option<&str>, start: Option<u32>) -> ThreadSubject {
+pub(super) fn subject(file: bool, side: Option<&str>, line: Option<u32>, start_side: Option<&str>, start: Option<u32>) -> ThreadSubject {
     let side_of = |s: Option<&str>| s.and_then(enum_of::<Side>).unwrap_or(Side::Right);
     match line {
         Some(line) if !file => ThreadSubject::Line {

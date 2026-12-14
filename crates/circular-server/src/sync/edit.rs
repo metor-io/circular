@@ -119,7 +119,7 @@ pub(crate) fn batch_error(
 }
 
 /// A short label for a mutation, for errors.
-fn label(m: &Mutation) -> String {
+pub(crate) fn label(m: &Mutation) -> String {
     let s = format!("{m:?}");
     s.split([' ', '{', '(']).next().unwrap_or_default().to_owned()
 }
@@ -747,7 +747,7 @@ impl SyncEngine {
     }
 
     /// Refetches the issue or pull request a comment is on, for its count.
-    async fn refetch_subject(&self, installation: u64, subject: &CommentSubject, p: &Provenance) -> Result<()> {
+    pub(super) async fn refetch_subject(&self, installation: u64, subject: &CommentSubject, p: &Provenance) -> Result<()> {
         match subject {
             CommentSubject::Issue(i) => self.refetch_issue(installation, i.as_str(), None, p).await,
             CommentSubject::Pull(pr) => self.refetch_pull(installation, pr.as_str(), p).await,

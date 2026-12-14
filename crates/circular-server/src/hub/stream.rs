@@ -78,6 +78,7 @@ pub(super) async fn start(
     let issues = items.values().cloned().collect();
     let doc_repos = replica::doc_repos(&mut *inner.pool.acquire().await?, &ws).await?;
     let pulls = replica::pulls(&mut *inner.pool.acquire().await?, &ws).await?;
+    let viewers = replica::viewers(&mut *inner.pool.acquire().await?, &ws, &caller.user).await?;
     let workspace =
         crate::sync::store::find::<Workspace>(&mut *inner.pool.acquire().await?, &ws).await?;
     let (reviews, installation) = workspace
@@ -104,6 +105,7 @@ pub(super) async fn start(
         pulls,
         open_pulls: HashSet::new(),
         open_pull_parts: HashMap::new(),
+        viewers,
     };
     tokio::spawn(w.run(rx, ctl, backfill_to, heartbeat));
     Ok(Stream { out, control })
@@ -183,6 +185,9 @@ struct Watcher {
     /// Reviews, threads and review comments of open pull requests, id to pull request, so
     /// deletes can be routed.
     open_pull_parts: HashMap<String, String>,
+    /// The caller's own viewers of pull requests in the replica (plan 16 §8), so deletes,
+    /// which carry no payload, can be routed.
+    viewers: HashSet<String>,
 }
 
 impl Watcher {
@@ -375,6 +380,13 @@ impl Watcher {
                 );
                 let mut conn = self.inner.pool.acquire().await?;
                 crate::sync::store::enqueue(&mut conn, &t, Duration::ZERO).await?;
+                // The caller's own state, if not read in the last few seconds (plan 16 §8).
+                let viewer = crate::sync::viewer::find(&mut conn, &self.caller.user, &pull).await?;
+                let stale = viewer.is_none_or(|v| chrono::Utc::now() - v.spec.read_at > crate::sync::viewer::FRESH);
+                if stale {
+                    let t = crate::sync::viewer::target(&self.caller.user, &pull, true);
+                    crate::sync::store::enqueue(&mut conn, &t, Duration::ZERO).await?;
+                }
             }
             ClientFrame::ClosePull { pull } => {
                 let id = pull.as_str();
@@ -592,6 +604,20 @@ impl Watcher {
                     ObjectType::ReviewComment => AnyEvent::ReviewComment(typed::<ReviewComment>(row)?),
                     _ => AnyEvent::PullRevision(typed::<PullRevision>(row)?),
                 }
+            }
+            ObjectType::PullViewer => {
+                if deleted {
+                    if !self.viewers.remove(id) {
+                        return Ok(false);
+                    }
+                } else {
+                    let mine = str_at("owner").as_deref() == Some(self.caller.user.as_str());
+                    if !mine || !str_at("pull").is_some_and(|p| self.pulls.contains(&p)) {
+                        return Ok(false);
+                    }
+                    self.viewers.insert(id.to_owned());
+                }
+                AnyEvent::PullViewer(typed::<circular_types::pull::PullViewer>(row)?)
             }
             ObjectType::Repo | ObjectType::User | ObjectType::Label | ObjectType::Milestone
                 if self.known.contains(id) =>

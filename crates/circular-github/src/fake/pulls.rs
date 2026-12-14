@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use super::{FakeGitHub, INSTALLATION, State};
 
+mod reviews;
+pub(super) use reviews::ReviewersRest;
+
 /// Every review pull request and what hangs off them.
 #[derive(Default)]
 pub(super) struct Prs {
@@ -24,6 +27,9 @@ pub(super) struct Prs {
     pub(super) force_pushes: Vec<(String, String, String, DateTime<Utc>)>,
     /// Repos whose checks, statuses and merge queue the App may not read (D161).
     denied: HashSet<String>,
+    /// Each user's viewed marks, by pull request and user, then path: `VIEWED`, `UNVIEWED` or
+    /// `DISMISSED`. Unlisted paths are unviewed.
+    viewed: BTreeMap<(String, String), BTreeMap<String, String>>,
 }
 
 /// A pull request, as a test sets it up. Change it with [`FakeGitHub::with_pr`].
@@ -149,6 +155,12 @@ struct FakeThread {
     pull: String,
     path: String,
     line: u32,
+    /// `LEFT` or `RIGHT`.
+    side: String,
+    /// A range's first line, on `side`.
+    start: Option<u32>,
+    /// A comment on the whole file; `line` is then 0.
+    file: bool,
     outdated: bool,
     resolved: bool,
     resolved_by: Option<String>,
@@ -158,6 +170,8 @@ struct FakeThread {
 struct FakeReviewComment {
     thread: String,
     review: Option<String>,
+    /// The thread's first comment, for a reply.
+    reply_to: Option<String>,
     author: Option<String>,
     body: String,
     commit: String,
@@ -336,6 +350,9 @@ impl FakeGitHub {
                 pull: pull.into(),
                 path: path.into(),
                 line,
+                side: "RIGHT".into(),
+                start: None,
+                file: false,
                 outdated: false,
                 resolved: false,
                 resolved_by: None,
@@ -347,6 +364,7 @@ impl FakeGitHub {
             FakeReviewComment {
                 thread: thread.clone(),
                 review: review.map(str::to_owned),
+                reply_to: None,
                 author: Some(author.into()),
                 body: body.into(),
                 commit,
@@ -363,6 +381,7 @@ impl FakeGitHub {
         let comment = s.next_id("PRRC");
         let now = s.tick();
         let t = s.pr.threads.get_mut(thread).expect("thread");
+        let first = t.comments.first().cloned();
         t.comments.push(comment.clone());
         let pull = t.pull.clone();
         let p = s.pr.pulls.get_mut(&pull).expect("pull request");
@@ -373,6 +392,7 @@ impl FakeGitHub {
             FakeReviewComment {
                 thread: thread.into(),
                 review: None,
+                reply_to: first,
                 author: Some(author.into()),
                 body: body.into(),
                 commit,
@@ -531,7 +551,7 @@ impl State {
     /// Each author's latest review, or latest opinionated one, by GitHub's rules.
     fn latest_reviews(&self, pull: &str, opinionated: bool) -> Vec<Value> {
         let mut latest: BTreeMap<&str, (&String, &FakeReview)> = BTreeMap::new();
-        for (id, r) in self.pr.reviews.iter().filter(|(_, r)| r.pull == pull) {
+        for (id, r) in self.pr.reviews.iter().filter(|(_, r)| r.pull == pull && !r.pending()) {
             if opinionated && r.state == "COMMENTED" {
                 continue;
             }
@@ -658,12 +678,22 @@ impl State {
 
     fn thread_json(&self, id: &str, after: Option<&str>) -> Value {
         let t = &self.pr.threads[id];
-        let comments: Vec<Value> = t.comments.iter().map(|c| self.review_comment_json(c)).collect();
-        let side = if t.outdated { Value::Null } else { json!("RIGHT") };
+        let comments: Vec<Value> = t
+            .comments
+            .iter()
+            .filter(|c| !self.pr.pending_comment(c))
+            .map(|c| self.review_comment_json(c))
+            .collect();
+        let on_line = !t.outdated && !t.file;
+        let side = if on_line { json!(t.side) } else { Value::Null };
+        let start = t.start.filter(|_| on_line);
         json!({"id": id, "path": t.path,
-            "line": if t.outdated { Value::Null } else { json!(t.line) },
-            "startLine": null, "diffSide": side, "startDiffSide": null,
-            "originalLine": t.line, "originalStartLine": null, "subjectType": "LINE",
+            "line": if on_line { json!(t.line) } else { Value::Null },
+            "startLine": start, "diffSide": side,
+            "startDiffSide": if start.is_some() { side.clone() } else { Value::Null },
+            "originalLine": if t.file { Value::Null } else { json!(t.line) },
+            "originalStartLine": t.start,
+            "subjectType": if t.file { "FILE" } else { "LINE" },
             "isOutdated": t.outdated, "isResolved": t.resolved,
             "resolvedBy": self.actor(t.resolved_by.as_ref()),
             "comments": self.page(comments, after)})
@@ -710,14 +740,14 @@ impl State {
                     .pr
                     .reviews
                     .iter()
-                    .filter(|(_, r)| r.pull == id)
+                    .filter(|(_, r)| r.pull == id && !r.pending())
                     .map(|(rid, _)| self.review_stamp(rid))
                     .collect();
                 let threads: Vec<Value> = self
                     .pr
                     .threads
                     .iter()
-                    .filter(|(_, t)| t.pull == id)
+                    .filter(|(_, t)| t.pull == id && self.pr.visible_thread(t))
                     .map(|(tid, _)| self.thread_json(tid, None))
                     .collect();
                 typed(Some(json!({"__typename": "PullRequest",
@@ -811,7 +841,7 @@ impl State {
                             "beforeCommit": dated(before), "afterCommit": dated(after)}))
                     })
                     .collect();
-                items.extend(self.pr.reviews.values().filter(|r| r.pull == id).map(|r| {
+                items.extend(self.pr.reviews.values().filter(|r| r.pull == id && !r.pending()).map(|r| {
                     (r.submitted_at, json!({"__typename": "PullRequestReview", "state": r.state,
                         "commit": dated(&r.commit)}))
                 }));

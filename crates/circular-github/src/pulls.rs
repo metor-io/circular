@@ -692,6 +692,89 @@ struct RawBlob {
     content: String,
 }
 
+
+// --- The viewer's own state --------------------------------------------------------------------
+
+/// Variables of [`PullViewerQuery`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ViewerPage {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+}
+
+/// What one user's token sees of a pull request and nobody else's does (plan 16 §8): viewed
+/// marks by file, 100 a page, the pending review with its comments, and `viewerCan*`. Run with
+/// the user's token, never the installation's.
+pub struct PullViewerQuery;
+impl Query for PullViewerQuery {
+    const NAME: &'static str = "PullViewer";
+    const TEXT: &'static str = "query PullViewer($id: ID!, $files: String) {
+  node(id: $id) { __typename ... on PullRequest {
+    headRefOid viewerCanUpdate viewerCanMergeAsAdmin viewerCanEnableAutoMerge viewerCanApplySuggestion
+    repository { viewerPermission }
+    files(first: 100, after: $files) { pageInfo { hasNextPage endCursor } nodes { path viewerViewedState } }
+    reviews(states: PENDING, first: 1) { nodes { id body commit { oid }
+      comments(first: 100) { nodes { id body path line startLine diffSide startDiffSide subjectType
+        replyTo { id } } } } }
+  } } }";
+    type Vars = ViewerPage;
+    type Data = NodeData<GhPullViewer>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPullViewer {
+    pub head_ref_oid: String,
+    pub viewer_can_update: bool,
+    pub viewer_can_merge_as_admin: bool,
+    pub viewer_can_enable_auto_merge: bool,
+    #[serde(default)]
+    pub viewer_can_apply_suggestion: bool,
+    pub repository: GhViewerRepo,
+    pub files: Option<Connection<GhViewedFile>>,
+    pub reviews: Option<Connection<GhPendingReview>>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhViewerRepo {
+    /// `ADMIN`, `MAINTAIN`, `WRITE`, `TRIAGE` or `READ`; null without access.
+    pub viewer_permission: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhViewedFile {
+    pub path: String,
+    /// `VIEWED`, `UNVIEWED` or `DISMISSED`.
+    pub viewer_viewed_state: String,
+}
+
+/// The viewer's pending review.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GhPendingReview {
+    pub id: String,
+    pub body: String,
+    pub commit: Option<Oid>,
+    pub comments: Connection<GhPendingComment>,
+}
+
+/// A comment of a pending review: a new thread's first comment, or a reply to `reply_to`.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPendingComment {
+    pub id: String,
+    pub body: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub start_line: Option<u32>,
+    pub diff_side: Option<String>,
+    pub start_diff_side: Option<String>,
+    /// `LINE` or `FILE`.
+    pub subject_type: Option<String>,
+    pub reply_to: Option<Node>,
+}
 /// Whether a REST read failed because the commit or blob isn't there.
 fn missing(e: &crate::GitHubError) -> bool {
     matches!(e, crate::GitHubError::Http { status: 404 | 422, .. })
@@ -825,6 +908,24 @@ impl crate::GitHub {
         Ok(out)
     }
 
+
+    /// `DELETE /repos/{repo}/pulls/{number}/requested_reviewers` with a user's token: stops
+    /// asking the users `logins` and the teams `slugs` for a review. GraphQL has no removal.
+    pub async fn remove_reviewers(
+        &self,
+        token: &crate::Secret,
+        repo: &str,
+        number: u64,
+        logins: &[String],
+        slugs: &[String],
+    ) -> Result<(), crate::GitHubError> {
+        let path = format!("repos/{repo}/pulls/{number}/requested_reviewers");
+        let body = serde_json::json!({"reviewers": logins, "team_reviewers": slugs});
+        let _: serde_json::Value = self
+            .rest_as_user(token, reqwest::Method::DELETE, &path, Some(&body))
+            .await?;
+        Ok(())
+    }
     /// Blobs per `BlobsAt` call (plan 16 §4.5).
     pub const BLOBS_PER_CALL: usize = 50;
 }

@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use circular_types::api::{IssueHead, SnapshotLine};
-use circular_types::pull::PullHead;
+use circular_types::pull::{PullHead, PullViewer};
 use circular_types::{
-    Chart, Label, Member, Milestone, Object, ObjectType, ProjectItem, Repo, Spec, User, Workspace,
+    Chart, Label, Member, Milestone, Object, ObjectType, ProjectItem, Repo, Spec, User, UserId, Workspace,
     WorkspaceId, WriteJob,
 };
 use sqlx::PgConnection;
@@ -35,16 +35,19 @@ const ISSUES: &str = "SELECT o.id, o.type::text AS type, o.workspace, o.version,
 /// workspace as `$1`.
 macro_rules! pulls_in {
     () => {
-        "type = 'pull_request' AND (
+        pulls_in!("$1")
+    };
+    ($ws:literal) => {
+        concat!("type = 'pull_request' AND (
            (payload->>'repo' IN (
               SELECT jsonb_array_elements_text(payload->'reviews'->'repos') FROM objects
-              WHERE type = 'workspace' AND id = $1 AND (payload->'reviews'->>'enabled')::boolean)
+              WHERE type = 'workspace' AND id = ", $ws, " AND (payload->'reviews'->>'enabled')::boolean)
             AND (payload->>'state' = 'open'
               OR COALESCE(payload->>'merged_at', payload->>'closed_at')::timestamptz > now() - make_interval(
                    days => (SELECT COALESCE((payload->'reviews'->>'closed_days')::int, 14)
-                            FROM objects WHERE type = 'workspace' AND id = $1))))
+                            FROM objects WHERE type = 'workspace' AND id = ", $ws, "))))
            OR COALESCE(payload->'closes', '[]'::jsonb) ?| ARRAY(
-              SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = $1))"
+              SELECT payload->>'issue' FROM objects WHERE type = 'project_item' AND workspace = ", $ws, "))")
     };
 }
 
@@ -53,6 +56,13 @@ const PULLS: &str = select_objects!(concat!("WHERE ", pulls_in!(), " ORDER BY id
 
 /// The ids of the workspace's pull requests.
 const PULL_IDS: &str = concat!("SELECT id FROM objects WHERE ", pulls_in!());
+
+/// One user's viewers (plan 16 §8) of the workspace's pull requests. Binds the workspace as
+/// `$1` and the owner as `$2`.
+const VIEWERS: &str = select_objects!(concat!(
+    "WHERE type = 'pull_viewer' AND payload->>'owner' = $2 AND payload->>'pull' IN (
+       SELECT id FROM objects WHERE ", pulls_in!(), ") ORDER BY id"
+));
 
 /// The repos whose documents the workspace's Docs section covers (plan 14).
 macro_rules! doc_repos {
@@ -146,11 +156,13 @@ fn typed<T: Spec>(rows: Vec<ObjectRow>) -> Result<Vec<Object<T>>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Reads the replica of `ws` kind by kind, in snapshot order, sending each object to `out`.
-/// Returns `false` if the workspace doesn't exist. Fails with `unavailable` if `out` closes.
+/// Reads the replica of `ws` kind by kind, in snapshot order, sending each object to `out`,
+/// with `owner`'s own viewers of its pull requests when given (plan 16 §8). Returns `false` if
+/// the workspace doesn't exist. Fails with `unavailable` if `out` closes.
 pub async fn read(
     conn: &mut PgConnection,
     ws: &WorkspaceId,
+    owner: Option<&UserId>,
     out: &tokio::sync::mpsc::Sender<SnapshotLine>,
 ) -> Result<bool> {
     let emit = async |lines: Vec<SnapshotLine>| -> Result<()> {
@@ -184,6 +196,16 @@ pub async fn read(
     emit(issues.into_iter().map(SnapshotLine::Issue).collect()).await?;
     let pulls = typed::<PullHead>(rows(conn, PULLS, ws, None).await?)?;
     emit(pulls.into_iter().map(SnapshotLine::PullRequest).collect()).await?;
+    if let Some(owner) = owner {
+        let viewers: Vec<Object<PullViewer>> = typed(
+            sqlx::query_as::<_, ObjectRow>(VIEWERS)
+                .bind(ws.as_str())
+                .bind(owner.as_str())
+                .fetch_all(&mut *conn)
+                .await?,
+        )?;
+        emit(viewers.into_iter().map(SnapshotLine::PullViewer).collect()).await?;
+    }
     let docs = typed::<circular_types::live::Doc>(rows(conn, DOCS, ws, None).await?)?;
     emit(docs.into_iter().map(SnapshotLine::Doc).collect()).await?;
     let documents = typed::<circular_types::Document>(rows(conn, DOCUMENTS, ws, None).await?)?;
@@ -229,6 +251,32 @@ pub async fn pulls(conn: &mut PgConnection, ws: &WorkspaceId) -> Result<HashSet<
     Ok(ids.into_iter().collect())
 }
 
+/// The ids of `owner`'s viewers of the pull requests in the replica of `ws`, as the hub routes
+/// their deletes by.
+pub async fn viewers(conn: &mut PgConnection, ws: &WorkspaceId, owner: &UserId) -> Result<HashSet<String>> {
+    const SQL: &str = concat!(
+        "SELECT id FROM objects WHERE type = 'pull_viewer' AND payload->>'owner' = $2
+           AND payload->>'pull' IN (SELECT id FROM objects WHERE ", pulls_in!(), ")"
+    );
+    let ids: Vec<String> = sqlx::query_scalar(SQL).bind(ws.as_str()).bind(owner.as_str()).fetch_all(conn).await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether any workspace's replica holds `pull`, or with `member`, any workspace they belong
+/// to, so their viewers of it stay (plan 16 §8).
+pub async fn pull_in_any(conn: &mut PgConnection, pull: &str, member: Option<&UserId>) -> Result<bool> {
+    const SQL: &str = concat!(
+        "SELECT EXISTS (SELECT 1 FROM objects w WHERE w.type = 'workspace'
+           AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM objects m WHERE m.type = 'member'
+             AND m.workspace = w.id AND m.payload->>'user' = $2))
+           AND EXISTS (
+           SELECT 1 FROM objects WHERE id = $1 AND ",
+        pulls_in!("w.id"),
+        "))"
+    );
+    Ok(sqlx::query_scalar(SQL).bind(pull).bind(member.map(UserId::as_str)).fetch_one(conn).await?)
+}
+
 /// Whether `pull` is in the replica of `ws`, as routes check before answering (plan 16 §6.3).
 pub async fn has_pull(conn: &mut PgConnection, ws: &WorkspaceId, pull: &str) -> Result<bool> {
     const SQL: &str = concat!("SELECT EXISTS (SELECT 1 FROM objects WHERE id = $2 AND ", pulls_in!(), ")");
@@ -262,6 +310,7 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         ObjectType::PullReview => SnapshotLine::PullReview(Object::try_from(row)?),
         ObjectType::ReviewThread => SnapshotLine::ReviewThread(Object::try_from(row)?),
         ObjectType::ReviewComment => SnapshotLine::ReviewComment(Object::try_from(row)?),
+        ObjectType::PullViewer => SnapshotLine::PullViewer(Object::try_from(row)?),
         _ => return Ok(None),
     }))
 }

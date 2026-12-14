@@ -17,7 +17,7 @@ use crate::issue::{IssueRef, IssueState};
 use crate::object::{Object, Spec};
 use crate::live::CheckState;
 use crate::project::{Priority, ProjectItem};
-use crate::pull::{PullHead, PullState, QueueState, ReviewDecision};
+use crate::pull::{PullHead, PullState, PullViewer, QueueState, ReviewDecision};
 use crate::workspace::{StatusCategory, Workspace};
 use crate::{Label, Milestone, Repo, User};
 
@@ -59,10 +59,12 @@ pub enum Key {
     Checks,
     Queue,
     Stack,
+    /// How many of a pull request's files the caller marked viewed (plan 16 §6.4).
+    Viewed,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 24] = [
+    const ALL: [(&'static str, Key); 25] = [
         ("status", Self::Status),
         ("is", Self::Is),
         ("assignee", Self::Assignee),
@@ -87,6 +89,7 @@ impl Key {
         ("checks", Self::Checks),
         ("queue", Self::Queue),
         ("stack", Self::Stack),
+        ("viewed", Self::Viewed),
     ];
 
     fn parse(s: &str) -> Option<Self> {
@@ -415,6 +418,8 @@ enum Pred {
     Queued(bool),
     QueueState(QueueState),
     Stacked(bool),
+    /// `viewed:`, on the caller's own [`PullViewer`].
+    Viewed(Viewed),
 }
 
 /// What a query result is.
@@ -447,7 +452,8 @@ impl Pred {
             | Self::Checks(_)
             | Self::Queued(_)
             | Self::QueueState(_)
-            | Self::Stacked(_) => s == Subject::Pull,
+            | Self::Stacked(_)
+            | Self::Viewed(_) => s == Subject::Pull,
             _ => s == Subject::Issue,
         }
     }
@@ -475,8 +481,33 @@ pub struct Resolved {
     blocking: BTreeSet<IssueId>,
 }
 
+/// How much of a pull request the caller marked viewed, as `viewed:` asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Viewed {
+    /// Every file GitHub lists is viewed.
+    All,
+    /// Some, not all.
+    Some,
+    /// None, or no state read yet.
+    None,
+}
+
+impl Viewed {
+    fn of(viewer: Option<&PullViewer>) -> Self {
+        let (viewed, total) = viewer.map_or((0, 0), PullViewer::viewed_count);
+        if viewed == 0 {
+            Self::None
+        } else if viewed == total {
+            Self::All
+        } else {
+            Self::Some
+        }
+    }
+}
+
 /// Whether `pull` satisfies one predicate that applies to pull requests.
-fn test_pull(p: &Pred, pull: &PullHead) -> bool {
+/// `viewer` is the caller's own state on it, for `viewed:`.
+fn test_pull(p: &Pred, pull: &PullHead, viewer: Option<&PullViewer>) -> bool {
     match p {
         Pred::Subject(s) => *s == Subject::Pull,
         Pred::Open(open) => pull.is_open() == *open,
@@ -499,6 +530,7 @@ fn test_pull(p: &Pred, pull: &PullHead) -> bool {
         Pred::Queued(q) => pull.queue.is_some() == *q,
         Pred::QueueState(s) => pull.queue.as_ref().is_some_and(|q| q.state == *s),
         Pred::Stacked(s) => pull.stack.is_some() == *s,
+        Pred::Viewed(want) => *want == Viewed::of(viewer),
         _ => false,
     }
 }
@@ -534,10 +566,17 @@ impl Resolved {
     /// Whether a pull request passes every filter (plan 16 §6.4). Filters only issues have,
     /// such as `status:` or `priority:`, exclude pull requests, negated or not; `repo:`,
     /// `label:`, `assignee:` and the like work as for issues.
+    /// `viewed:` sees no viewed files here; [`Self::matches_pull_with`] takes the caller's state.
     pub fn matches_pull(&self, pull: &PullHead) -> bool {
+        self.matches_pull_with(pull, None)
+    }
+
+    /// As [`Self::matches_pull`], with `viewer`, the caller's own state on the pull request,
+    /// for `viewed:` (plan 16 §6.4).
+    pub fn matches_pull_with(&self, pull: &PullHead, viewer: Option<&PullViewer>) -> bool {
         self.filters.iter().all(|(negated, any_of)| {
             any_of.iter().all(|p| p.applies(Subject::Pull))
-                && any_of.iter().any(|p| test_pull(p, pull)) != *negated
+                && any_of.iter().any(|p| test_pull(p, pull, viewer)) != *negated
         })
     }
 
@@ -629,7 +668,8 @@ impl Resolved {
             | Pred::Checks(_)
             | Pred::Queued(_)
             | Pred::QueueState(_)
-            | Pred::Stacked(_) => false,
+            | Pred::Stacked(_)
+            | Pred::Viewed(_) => false,
             Pred::Type(t) => i
                 .issue_type
                 .as_deref()
@@ -848,6 +888,12 @@ impl Context<'_> {
                 ),
             },
             Key::Stack => Pred::Stacked(yes_no(t).ok_or_else(|| bad("true or false"))?),
+            Key::Viewed => Pred::Viewed(match t.to_ascii_lowercase().as_str() {
+                "all" => Viewed::All,
+                "some" => Viewed::Some,
+                "none" => Viewed::None,
+                _ => return Err(bad("all, some or none")),
+            }),
         })
     }
 

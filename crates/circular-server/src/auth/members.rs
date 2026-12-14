@@ -120,6 +120,7 @@ pub(crate) async fn set_sources(
         (Some(old), None) => {
             let old = tx.lock::<Member>(&old.id, LockMode::Update, None).await?;
             tx.delete(&old, p).await?;
+            crate::sync::viewer::prune_of_member(tx, user, p).await?;
         }
         (Some(old), Some(m)) if old.spec != *m => {
             let old = tx
@@ -183,6 +184,7 @@ pub(crate) async fn revoke_user(tx: &mut Tx, user: &UserId, p: &Provenance) -> R
             tx.delete(&s, p).await?;
         }
     }
+    crate::sync::viewer::remove_of_user(tx, user, p).await?;
     Ok(())
 }
 

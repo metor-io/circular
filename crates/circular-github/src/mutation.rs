@@ -123,6 +123,97 @@ pub enum Mutation {
         body: String,
         draft: bool,
     },
+    // Pull-request review (plan 16 §9). Node ids throughout; lines are GitHub's.
+    /// Marks `path` of a pull request viewed, or with `viewed` false, not viewed.
+    MarkFileViewed {
+        pull: String,
+        path: String,
+        viewed: bool,
+    },
+    /// Starts the viewer's pending review on `commit`, with `threads`, or submits a review
+    /// at once when `event` is set. Creates the review.
+    AddReview {
+        pull: String,
+        commit: Option<String>,
+        /// GitHub's `PullRequestReviewEvent`, such as `APPROVE`.
+        event: Option<&'static str>,
+        body: Option<String>,
+        threads: Vec<DraftThread>,
+    },
+    /// Adds a thread to the pending review `review`. Creates the thread.
+    AddReviewThread { review: String, thread: DraftThread },
+    /// Replies in `thread`, into the pending review `review` if given, else at once. Creates
+    /// the comment.
+    ReplyToThread {
+        thread: String,
+        review: Option<String>,
+        body: String,
+    },
+    UpdateReviewComment { id: String, body: String },
+    DeleteReviewComment { id: String },
+    /// Submits the pending review `review` with `event`.
+    SubmitReview {
+        review: String,
+        event: &'static str,
+        body: String,
+    },
+    /// Deletes the pending review `review`, with its comments.
+    DeleteReview { review: String },
+    /// Resolves a review thread, or with `resolved` false, unresolves it.
+    ResolveThread { thread: String, resolved: bool },
+    /// Asks users and teams for a review, keeping those already asked.
+    RequestReviews {
+        pull: String,
+        users: Vec<String>,
+        teams: Vec<String>,
+    },
+    UpdatePullRequest {
+        id: String,
+        title: Option<String>,
+        body: Option<String>,
+        assignees: Option<Vec<String>>,
+        labels: Option<Vec<String>>,
+        /// `Some(None)` clears the milestone.
+        milestone: Option<Option<String>>,
+    },
+    /// Converts a pull request to a draft, or with `draft` false, marks it ready for review.
+    SetDraft { id: String, draft: bool },
+    /// Closes a pull request, or with `open`, reopens it.
+    SetPullOpen { id: String, open: bool },
+}
+
+/// A new review thread: a line, a range of lines, or with `line` `None`, the whole file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftThread {
+    pub path: String,
+    pub body: String,
+    /// The last line and its side, `LEFT` or `RIGHT`.
+    pub line: Option<(u32, &'static str)>,
+    /// A range's first line and its side.
+    pub start: Option<(u32, &'static str)>,
+}
+
+impl DraftThread {
+    fn input(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("path".into(), json!(self.path));
+        m.insert("body".into(), json!(self.body));
+        match self.line {
+            Some((line, side)) => {
+                m.insert("line".into(), json!(line));
+                m.insert("side".into(), json!(side));
+                m.insert("subjectType".into(), json!("LINE"));
+            }
+            None => {
+                m.insert("subjectType".into(), json!("FILE"));
+            }
+        }
+        if let Some((line, side)) = self.start {
+            m.insert("startLine".into(), json!(line));
+            m.insert("startSide".into(), json!(side));
+        }
+        m
+    }
 }
 
 /// Why one mutation in a batch failed.
@@ -224,6 +315,75 @@ impl Mutation {
                 "CreatePullRequestInput",
                 "pullRequest { id }",
             ),
+            Self::MarkFileViewed { viewed: true, .. } => {
+                ("markFileAsViewed", "MarkFileAsViewedInput", "clientMutationId")
+            }
+            Self::MarkFileViewed { .. } => {
+                ("unmarkFileAsViewed", "UnmarkFileAsViewedInput", "clientMutationId")
+            }
+            Self::AddReview { .. } => (
+                "addPullRequestReview",
+                "AddPullRequestReviewInput",
+                "pullRequestReview { id }",
+            ),
+            Self::AddReviewThread { .. } => (
+                "addPullRequestReviewThread",
+                "AddPullRequestReviewThreadInput",
+                "thread { id }",
+            ),
+            Self::ReplyToThread { .. } => (
+                "addPullRequestReviewThreadReply",
+                "AddPullRequestReviewThreadReplyInput",
+                "comment { id }",
+            ),
+            Self::UpdateReviewComment { .. } => (
+                "updatePullRequestReviewComment",
+                "UpdatePullRequestReviewCommentInput",
+                "pullRequestReviewComment { id }",
+            ),
+            Self::DeleteReviewComment { .. } => (
+                "deletePullRequestReviewComment",
+                "DeletePullRequestReviewCommentInput",
+                "clientMutationId",
+            ),
+            Self::SubmitReview { .. } => (
+                "submitPullRequestReview",
+                "SubmitPullRequestReviewInput",
+                "pullRequestReview { id }",
+            ),
+            Self::DeleteReview { .. } => (
+                "deletePullRequestReview",
+                "DeletePullRequestReviewInput",
+                "clientMutationId",
+            ),
+            Self::ResolveThread { resolved: true, .. } => {
+                ("resolveReviewThread", "ResolveReviewThreadInput", "thread { id }")
+            }
+            Self::ResolveThread { .. } => {
+                ("unresolveReviewThread", "UnresolveReviewThreadInput", "thread { id }")
+            }
+            Self::RequestReviews { .. } => {
+                ("requestReviews", "RequestReviewsInput", "pullRequest { id }")
+            }
+            Self::UpdatePullRequest { .. } => {
+                ("updatePullRequest", "UpdatePullRequestInput", "pullRequest { id }")
+            }
+            Self::SetDraft { draft: true, .. } => (
+                "convertPullRequestToDraft",
+                "ConvertPullRequestToDraftInput",
+                "pullRequest { id }",
+            ),
+            Self::SetDraft { .. } => (
+                "markPullRequestReadyForReview",
+                "MarkPullRequestReadyForReviewInput",
+                "pullRequest { id }",
+            ),
+            Self::SetPullOpen { open: true, .. } => {
+                ("reopenPullRequest", "ReopenPullRequestInput", "pullRequest { id }")
+            }
+            Self::SetPullOpen { .. } => {
+                ("closePullRequest", "ClosePullRequestInput", "pullRequest { id }")
+            }
         }
     }
 
@@ -440,6 +600,107 @@ impl Mutation {
                 put("body", json!(body));
                 put("draft", json!(draft));
             }
+            Self::MarkFileViewed { pull, path, .. } => {
+                put("pullRequestId", json!(pull));
+                put("path", json!(path));
+            }
+            Self::AddReview {
+                pull,
+                commit,
+                event,
+                body,
+                threads,
+            } => {
+                put("pullRequestId", json!(pull));
+                if let Some(c) = commit {
+                    put("commitOID", json!(c));
+                }
+                if let Some(e) = event {
+                    put("event", json!(e));
+                }
+                if let Some(b) = body {
+                    put("body", json!(b));
+                }
+                if !threads.is_empty() {
+                    // `DraftPullRequestReviewThread` takes no subject type: lines only.
+                    let threads: Vec<Value> = threads
+                        .iter()
+                        .map(|t| {
+                            let mut m = t.input();
+                            m.remove("subjectType");
+                            Value::Object(m)
+                        })
+                        .collect();
+                    put("threads", json!(threads));
+                }
+            }
+            Self::AddReviewThread { review, thread } => {
+                for (k, v) in thread.input() {
+                    put(&k, v);
+                }
+                put("pullRequestReviewId", json!(review));
+            }
+            Self::ReplyToThread {
+                thread,
+                review,
+                body,
+            } => {
+                put("pullRequestReviewThreadId", json!(thread));
+                if let Some(r) = review {
+                    put("pullRequestReviewId", json!(r));
+                }
+                put("body", json!(body));
+            }
+            Self::UpdateReviewComment { id, body } => {
+                put("pullRequestReviewCommentId", json!(id));
+                put("body", json!(body));
+            }
+            Self::DeleteReviewComment { id } => put("id", json!(id)),
+            Self::SubmitReview {
+                review,
+                event,
+                body,
+            } => {
+                put("pullRequestReviewId", json!(review));
+                put("event", json!(event));
+                put("body", json!(body));
+            }
+            Self::DeleteReview { review } => put("pullRequestReviewId", json!(review)),
+            Self::ResolveThread { thread, .. } => put("threadId", json!(thread)),
+            Self::RequestReviews { pull, users, teams } => {
+                put("pullRequestId", json!(pull));
+                put("userIds", json!(users));
+                put("teamIds", json!(teams));
+                put("union", json!(true));
+            }
+            Self::UpdatePullRequest {
+                id,
+                title,
+                body,
+                assignees,
+                labels,
+                milestone,
+            } => {
+                put("pullRequestId", json!(id));
+                if let Some(t) = title {
+                    put("title", json!(t));
+                }
+                if let Some(b) = body {
+                    put("body", json!(b));
+                }
+                if let Some(a) = assignees {
+                    put("assigneeIds", json!(a));
+                }
+                if let Some(l) = labels {
+                    put("labelIds", json!(l));
+                }
+                if let Some(ms) = milestone {
+                    put("milestoneId", json!(ms));
+                }
+            }
+            Self::SetDraft { id, .. } | Self::SetPullOpen { id, .. } => {
+                put("pullRequestId", json!(id));
+            }
         }
         Value::Object(m)
     }
@@ -461,6 +722,11 @@ impl Mutation {
             Self::CreateBranch { .. } => pick(&["ref", "id"]),
             Self::Commit { .. } => pick(&["commit", "oid"]),
             Self::CreatePullRequest { .. } => pick(&["pullRequest", "id"]),
+            Self::AddReview { .. } | Self::SubmitReview { .. } => {
+                pick(&["pullRequestReview", "id"])
+            }
+            Self::AddReviewThread { .. } => pick(&["thread", "id"]),
+            Self::ReplyToThread { .. } => pick(&["comment", "id"]),
             _ => None,
         }
     }
