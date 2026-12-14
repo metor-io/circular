@@ -288,3 +288,39 @@ fn search_results() {
     );
     golden(SnippetSource::Title, json!({"in": "title"}));
 }
+
+#[test]
+fn blobs() {
+    golden(
+        BlobsRequest { oids: vec!["aa".into(), "bb".into()] },
+        json!({"oids": ["aa", "bb"]}),
+    );
+    golden(
+        BlobText {
+            oid: "aa".into(),
+            size: 4,
+            binary: false,
+            text: Some("one\n".into()),
+            missing: false,
+        },
+        json!({"oid": "aa", "size": 4, "binary": false, "text": "one\n"}),
+    );
+    golden(
+        BlobText {
+            oid: "bb".into(),
+            size: 0,
+            binary: false,
+            text: None,
+            missing: true,
+        },
+        json!({"oid": "bb", "size": 0, "binary": false, "missing": true}),
+    );
+    golden(
+        BlobPath { commit: "c1".into(), path: "src/a.rs".into() },
+        json!({"commit": "c1", "path": "src/a.rs"}),
+    );
+    golden(
+        BlobAt { oid: "aa".into(), size: 4, binary: true },
+        json!({"oid": "aa", "size": 4, "binary": true}),
+    );
+}

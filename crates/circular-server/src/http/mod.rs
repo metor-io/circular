@@ -1,5 +1,6 @@
 //! The HTTP API (plan 04 §4): axum routes over `Auth`, `SyncEngine` and the watch hub.
 
+mod blobs;
 mod charts;
 mod docs;
 mod error;
@@ -208,6 +209,9 @@ pub fn router(state: AppState) -> Router {
         .route("/workspaces/{ws}/docs/delete", post(files::delete))
         .route("/workspaces/{ws}/repos/{repo}/tree", get(files::tree))
         .route("/workspaces/{ws}/repos/{repo}/files", get(files::read))
+        .route("/workspaces/{ws}/repos/{repo}/blobs", post(blobs::batch))
+        .route("/workspaces/{ws}/repos/{repo}/blobs/{oid}", get(blobs::blob))
+        .route("/workspaces/{ws}/repos/{repo}/blob", get(blobs::at))
         .route("/workspaces/{ws}/issues/{id}/mentions", get(files::mentions))
         .route("/workspaces/{ws}/issues", post(writes::create).patch(writes::bulk))
         .route(

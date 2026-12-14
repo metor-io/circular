@@ -17,6 +17,9 @@ use crate::ids::{
 use crate::live::CheckState;
 use crate::object::spec;
 
+/// Defined once, in the diff module that reads them (plan 16 §5).
+pub use crate::diff::{FileStatus, Hunk, Side};
+
 /// How long closed and merged pull requests stay in a replica by default (D149).
 pub const CLOSED_DAYS: u32 = 14;
 
@@ -455,14 +458,6 @@ pub struct LineRef {
     pub line: u32,
 }
 
-/// A side of a diff: the merge base (`Left`) or the head (`Right`).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    Left,
-    Right,
-}
-
 /// One comment in a review thread.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ReviewComment {
@@ -541,26 +536,6 @@ pub struct RevisionFile {
     /// GitHub's hunks, the lines it accepts comments on. `None` when GitHub sent no patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hunks: Option<Vec<Hunk>>,
-}
-
-/// How a file changed.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum FileStatus {
-    Added,
-    Modified,
-    Removed,
-    Renamed,
-    Copied,
-}
-
-/// A hunk header, `@@ -old_start,old_lines +new_start,new_lines @@`.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hunk {
-    pub old_start: u32,
-    pub old_lines: u32,
-    pub new_start: u32,
-    pub new_lines: u32,
 }
 
 /// What GitHub holds for one user on one pull request, read with their token (plan 16 §8,

@@ -29,7 +29,11 @@
 | CIR-1021 | `link_self` | 422 | an issue can't be linked to itself |
 | CIR-1022 | `chart_row_unknown` | 422 | a chart's members must be issues in the workspace's Project; the details list those that aren't |
 | CIR-1023 | `chart_name_empty` | 422 | give the chart a name |
-| CIR-1025 | `suggestion_invalid` | 422 | each thread must hold one suggestion on the new side of the file, and no two may change the same lines |
+| CIR-1025 | `suggestion_invalid` | 422 | two of the suggestions change the same lines; apply one, then ask for the other on the new revision |
+| CIR-1026 | `suggestion_missing` | 422 | the comment holds no suggestion block; pick a comment that suggests a change |
+| CIR-1027 | `suggestion_ambiguous` | 422 | the comment holds more than one suggestion block, so which to apply is unclear; apply it on GitHub or split it |
+| CIR-1028 | `suggestion_left_side` | 422 | the thread is on the old side of the diff, which a commit can't change |
+| CIR-1029 | `suggestion_out_of_range` | 422 | the thread's lines aren't in the head's file; the file changed since the suggestion was written |
 
 ## Auth (2000–2999)
 
@@ -77,6 +81,7 @@
 | CIR-3022 | `doc_has_draft` | 409 | the document has unsaved changes; save them before moving or deleting it |
 | CIR-3023 | `doc_not_markdown` | 422 | only Markdown files (.md or .markdown) open as documents |
 | CIR-3025 | `thread_outdated` | 409 | the suggestion's lines changed since it was written; ask for a new suggestion on the current revision |
+| CIR-3026 | `blob_too_large` | 413 | the file is over 10 MiB, which Circular never reads; comment on the file as a whole or view it on GitHub |
 
 ## GitHub and sync (4000–4999)
 

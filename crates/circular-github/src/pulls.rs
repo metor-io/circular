@@ -565,3 +565,266 @@ impl GhReviewer {
         })
     }
 }
+
+// --- Revisions and blobs (plan 16 §4.3, §4.5) ---------------------------------------------------
+
+/// `GET /repos/{o}/{r}/compare/{base}...{head}`, the parts revisions use.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhCompare {
+    /// `ahead`, `behind`, `diverged` or `identical`: how `head` relates to `base`.
+    pub status: String,
+    pub base_commit: GhSha,
+    pub merge_base_commit: GhSha,
+    /// At most [`GhCompare::MAX_FILES`].
+    #[serde(default)]
+    pub files: Vec<GhFileChange>,
+}
+
+impl GhCompare {
+    /// The most files the compare API lists.
+    pub const MAX_FILES: usize = 300;
+}
+
+/// A commit, as REST names it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhSha {
+    pub sha: String,
+}
+
+/// One changed file, from the compare API or `pulls/{n}/files`.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GhFileChange {
+    pub filename: String,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    /// `added`, `removed`, `modified`, `renamed`, `copied`, `changed` or `unchanged`.
+    pub status: String,
+    /// The head side's blob; for a removed file, GitHub's placeholder.
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    /// The unified diff, absent for binary files and large diffs.
+    #[serde(default)]
+    pub patch: Option<String>,
+}
+
+/// The most files `pulls/{n}/files` lists, 100 a page.
+pub const MAX_PULL_FILES: usize = 3000;
+
+/// What [`GitHub::blobs_at`] looks up: a path at a commit, or a blob by oid.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BlobRef {
+    /// `<commit>:<path>`, as `object(expression:)` takes it.
+    Path { commit: String, path: String },
+    Oid(String),
+}
+
+/// A blob as `BlobsAt` reads it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhBlob {
+    pub oid: String,
+    pub byte_size: u64,
+    pub is_binary: Option<bool>,
+    /// Only when asked for; `None` for binary blobs.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// GitHub cut `text` short; the REST blob read has the rest.
+    #[serde(default)]
+    pub is_truncated: Option<bool>,
+}
+
+/// A pull request's force pushes and submitted reviews, for rebuilding the revisions it had
+/// before Circular saw it (plan 16 §4.3).
+pub struct PullHistoryQuery;
+impl Query for PullHistoryQuery {
+    const NAME: &'static str = "PullHistory";
+    const TEXT: &'static str = "query PullHistory($id: ID!, $after: String) {
+  node(id: $id) { __typename ... on PullRequest {
+    timelineItems(first: 100, after: $after, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_REVIEW]) {
+      pageInfo { hasNextPage endCursor }
+      nodes { __typename
+        ... on HeadRefForcePushedEvent { createdAt beforeCommit { oid committedDate } afterCommit { oid committedDate } }
+        ... on PullRequestReview { state commit { oid committedDate } } } } } } }";
+    type Vars = crate::queries::ById;
+    type Data = NodeData<GhPullHistory>;
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhPullHistory {
+    pub timeline_items: Connection<GhHistoryItem>,
+}
+
+/// A force push or a review in a pull request's timeline.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhHistoryItem {
+    #[serde(rename = "__typename")]
+    pub typename: String,
+    #[serde(default)]
+    pub before_commit: Option<GhDatedCommit>,
+    #[serde(default)]
+    pub after_commit: Option<GhDatedCommit>,
+    /// A review's state; `PENDING` ones aren't history.
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub commit: Option<GhDatedCommit>,
+}
+
+/// A commit with its date, for ordering reconstructed revisions (gap-fill 8).
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhDatedCommit {
+    pub oid: String,
+    pub committed_date: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct RawBlob {
+    #[serde(default)]
+    encoding: String,
+    #[serde(default)]
+    content: String,
+}
+
+/// Whether a REST read failed because the commit or blob isn't there.
+fn missing(e: &crate::GitHubError) -> bool {
+    matches!(e, crate::GitHubError::Http { status: 404 | 422, .. })
+}
+
+impl crate::GitHub {
+    /// `GET /repos/{repo}/compare/{base}...{head}`; `repo` is `owner/name`. `None` when GitHub
+    /// no longer serves one of the commits.
+    pub async fn compare(
+        &self,
+        installation: u64,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<GhCompare>, crate::GitHubError> {
+        let path = format!(
+            "repos/{repo}/compare/{}...{}?per_page=100",
+            crate::files::encode_path(base),
+            crate::files::encode_path(head)
+        );
+        match self.rest(installation, reqwest::Method::GET, &path, None).await {
+            Ok(c) => Ok(Some(c)),
+            Err(e) if missing(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The current files of pull request `number`, up to [`MAX_PULL_FILES`].
+    pub async fn pull_files(
+        &self,
+        installation: u64,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<GhFileChange>, crate::GitHubError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PULL_FILES / 100 {
+            let path = format!("repos/{repo}/pulls/{number}/files?per_page=100&page={page}");
+            let files: Vec<GhFileChange> = self
+                .rest(installation, reqwest::Method::GET, &path, None)
+                .await?;
+            let last = files.len() < 100;
+            all.extend(files);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// A blob's bytes by REST, for one too large for GraphQL's `text` or binary. `None` when
+    /// the repo has no such blob.
+    pub async fn git_blob(
+        &self,
+        installation: u64,
+        repo: &str,
+        oid: &str,
+    ) -> Result<Option<Vec<u8>>, crate::GitHubError> {
+        use base64::Engine;
+        let path = format!("repos/{repo}/git/blobs/{oid}");
+        let raw: RawBlob = match self.rest(installation, reqwest::Method::GET, &path, None).await {
+            Ok(r) => r,
+            Err(e) if missing(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if raw.encoding != "base64" {
+            return Ok(Some(raw.content.into_bytes()));
+        }
+        let clean: String = raw.content.split_whitespace().collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(clean)
+            .map(Some)
+            .map_err(|e| crate::GitHubError::Unexpected {
+                what: path,
+                message: e.to_string(),
+            })
+    }
+
+    /// Looks up blobs in the repo with node id `repo`, [`Self::BLOBS_PER_CALL`] per GraphQL
+    /// call, with their text when `text` is set. Answers in the order of `refs`; `None` where
+    /// there is no such blob.
+    pub async fn blobs_at(
+        &self,
+        installation: u64,
+        repo: &str,
+        refs: &[BlobRef],
+        text: bool,
+    ) -> Result<Vec<Option<GhBlob>>, crate::GitHubError> {
+        let fields = if text {
+            "oid byteSize isBinary text isTruncated"
+        } else {
+            "oid byteSize isBinary"
+        };
+        let mut out = Vec::with_capacity(refs.len());
+        for chunk in refs.chunks(Self::BLOBS_PER_CALL) {
+            let mut params = vec!["$repo: ID!".to_owned()];
+            let mut body = String::new();
+            let mut vars = serde_json::Map::new();
+            vars.insert("repo".into(), repo.into());
+            for (i, r) in chunk.iter().enumerate() {
+                let (var, ty, arg, value) = match r {
+                    BlobRef::Path { commit, path } => {
+                        (format!("p{i}"), "String!", "expression", format!("{commit}:{path}"))
+                    }
+                    BlobRef::Oid(oid) => (format!("o{i}"), "GitObjectID!", "oid", oid.clone()),
+                };
+                params.push(format!("${var}: {ty}"));
+                body.push_str(&format!(" b{i}: object({arg}: ${var}) {{ ... on Blob {{ {fields} }} }}"));
+                vars.insert(var, value.into());
+            }
+            let text = format!(
+                "query BlobsAt({}) {{ node(id: $repo) {{ __typename ... on Repository {{{body} }} }} }}",
+                params.join(", ")
+            );
+            let data: serde_json::Value = self
+                .graphql_text(installation, "BlobsAt", &text, &serde_json::Value::Object(vars))
+                .await?;
+            let node = data.get("node").filter(|n| !n.is_null());
+            for i in 0..chunk.len() {
+                let blob = node
+                    .and_then(|n| n.get(format!("b{i}")))
+                    .filter(|b| b.get("oid").is_some())
+                    .map(|b| serde_json::from_value::<GhBlob>(b.clone()))
+                    .transpose()
+                    .map_err(|e| crate::GitHubError::Unexpected {
+                        what: "BlobsAt".into(),
+                        message: e.to_string(),
+                    })?;
+                out.push(blob);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Blobs per `BlobsAt` call (plan 16 §4.5).
+    pub const BLOBS_PER_CALL: usize = 50;
+}

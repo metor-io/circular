@@ -97,6 +97,23 @@ pub enum Signal {
     },
     /// A base branch's merge queue, by repo and branch name.
     MergeQueue { repo: String, branch: String },
+    /// A pull request's head to record as a revision (plan 16 §4.3): after a push, or after
+    /// its base branch changed.
+    Revision {
+        pull: String,
+        repo: String,
+        head: String,
+        cause: RevisionCause,
+    },
+}
+
+/// Why a pull request has a new revision.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RevisionCause {
+    /// `pull_request.synchronize`, with the head before the push.
+    Push { before: String },
+    /// `pull_request.edited` with `changes.base`.
+    BaseChanged,
 }
 
 /// A parsed delivery.
@@ -258,6 +275,26 @@ impl Delivery {
                         if matches!(self.action(), Some("enqueued" | "dequeued")) {
                             v.push(queue(p.pointer("/pull_request/base/ref")));
                         }
+                        let text = |ptr: &str| p.pointer(ptr).and_then(Value::as_str).map(str::to_owned);
+                        let cause = match self.action() {
+                            Some("synchronize") => text("/before").map(|before| RevisionCause::Push { before }),
+                            Some("edited") if p.pointer("/changes/base").is_some() => {
+                                Some(RevisionCause::BaseChanged)
+                            }
+                            _ => None,
+                        };
+                        let head = match self.action() {
+                            Some("synchronize") => text("/after"),
+                            _ => text("/pull_request/head/sha"),
+                        };
+                        v.push((|| {
+                            Some(Signal::Revision {
+                                pull: id("/pull_request")?,
+                                repo: repo.clone()?,
+                                head: head?,
+                                cause: cause?,
+                            })
+                        })());
                     }
                     "pull_request_review" => {
                         v.push(pull(id("/pull_request")));
@@ -375,6 +412,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn revision_signals() {
+        let d = delivery(
+            "pull_request",
+            json!({"action": "synchronize", "before": "b1", "after": "a2",
+            "repository": {"node_id": "R_1"},
+            "pull_request": {"node_id": "PR_1", "head": {"ref": "fix", "sha": "a2"}, "base": {"ref": "main"}}}),
+        );
+        let revision = |head: &str, cause| Signal::Revision {
+            pull: "PR_1".into(),
+            repo: "R_1".into(),
+            head: head.into(),
+            cause,
+        };
+        assert_eq!(
+            d.signals(),
+            [pull("PR_1"), revision("a2", RevisionCause::Push { before: "b1".into() })]
+        );
+        let d = delivery(
+            "pull_request",
+            json!({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}},
+            "repository": {"node_id": "R_1"},
+            "pull_request": {"node_id": "PR_1", "head": {"ref": "fix", "sha": "a2"}, "base": {"ref": "next"}}}),
+        );
+        assert_eq!(d.signals(), [pull("PR_1"), revision("a2", RevisionCause::BaseChanged)]);
+        let d = delivery(
+            "pull_request",
+            json!({"action": "edited", "changes": {"title": {"from": "x"}},
+            "repository": {"node_id": "R_1"},
+            "pull_request": {"node_id": "PR_1", "head": {"ref": "fix", "sha": "a2"}, "base": {"ref": "main"}}}),
+        );
+        assert_eq!(d.signals(), [pull("PR_1")]);
+    }
     #[test]
     fn pull_request_signals() {
         let pr = |event: &str, action: &str| {

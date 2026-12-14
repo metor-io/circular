@@ -770,6 +770,53 @@ pub struct PullChecks {
     pub checks: Vec<Check>,
 }
 
+/// `POST …/repos/{repo}/blobs`: blobs to read at once, for the first paint of a pull request
+/// (plan 16 §6.3).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BlobsRequest {
+    /// Blob oids, at most [`BlobsRequest::MAX`].
+    pub oids: Vec<String>,
+}
+
+impl BlobsRequest {
+    /// The most oids one request may name.
+    pub const MAX: usize = 500;
+}
+
+/// One line of the NDJSON `POST …/repos/{repo}/blobs` answers, in no particular order (gap-fill
+/// 12).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BlobText {
+    pub oid: String,
+    /// The size in bytes; 0 when `missing`.
+    pub size: u64,
+    pub binary: bool,
+    /// The text, decoded as UTF-8 with invalid bytes replaced. `None` when the blob is binary,
+    /// over [`READ_BYTES`](crate::diff::READ_BYTES), or missing; `GET …/blobs/{oid}` serves a
+    /// binary blob's bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The repo holds no such blob.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+/// `GET …/repos/{repo}/blob?commit=&path=`: the query.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BlobPath {
+    pub commit: String,
+    pub path: String,
+}
+
+/// `GET …/repos/{repo}/blob?commit=&path=`: the blob a file had at a commit, for an outdated
+/// thread's original file (plan 16 §6.3).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BlobAt {
+    pub oid: String,
+    pub size: u64,
+    pub binary: bool,
+}
+
 /// One check run or commit status context.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Check {

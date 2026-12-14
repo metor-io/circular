@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use circular_types::api::{
+    BlobAt, BlobText, BlobsRequest,
     CreateWorkspace, Exchange, FindProject, Invite, LoginParams, Me, ProjectCandidate,
     FoundIssue, FoundLabel, FoundMilestone, FoundRepo, FoundUser, SearchResults, SessionInfo,
     ProjectField, SetTeams, SnapshotLine, TokenResponse, UpdateWorkspace,
@@ -81,11 +82,15 @@ impl Client {
     }
 
     fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
-        let req = self.inner.http.request(method, self.url(path)?);
-        Ok(match &self.inner.token {
+        Ok(self.request_url(method, self.url(path)?))
+    }
+
+    fn request_url(&self, method: Method, url: Url) -> RequestBuilder {
+        let req = self.inner.http.request(method, url);
+        match &self.inner.token {
             Some(t) => req.bearer_auth(t),
             None => req,
-        })
+        }
     }
 
     async fn send(req: RequestBuilder) -> Result<Response> {
@@ -425,6 +430,65 @@ impl Client {
     ) -> Result<Vec<Object<Comment>>> {
         self.get(&format!("api/v1/workspaces/{ws}/pulls/{id}/comments"))
             .await
+    }
+
+    // Blobs, for diffs (plan 16 §6.3). Diffs run in the client (D152): a pull request's
+    // revisions name blob ids, and these read them.
+
+    /// One blob's bytes, through `repo`, a repo the workspace covers. Fails with
+    /// `blob_too_large` over 10 MiB and `not_found` for a blob the repo doesn't have.
+    pub async fn blob(&self, ws: &WorkspaceId, repo: &RepoId, oid: &str) -> Result<Vec<u8>> {
+        let path = format!("api/v1/workspaces/{ws}/repos/{repo}/blobs/{oid}");
+        let resp = Self::send(self.request(Method::GET, &path)?).await?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Many blobs' text at once, calling `each` as each arrives, cached ones first, so the
+    /// first files paint before the last are read. At most [`BlobsRequest::MAX`] oids. A blob
+    /// the repo doesn't have comes back `missing`; one GitHub failed to read doesn't come back.
+    pub async fn blobs_each(
+        &self,
+        ws: &WorkspaceId,
+        repo: &RepoId,
+        oids: &[String],
+        mut each: impl FnMut(BlobText),
+    ) -> Result<()> {
+        let body = BlobsRequest { oids: oids.to_vec() };
+        let path = format!("api/v1/workspaces/{ws}/repos/{repo}/blobs");
+        let resp = Self::send(self.request(Method::POST, &path)?.json(&body)).await?;
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut take = |raw: &[u8]| -> Result<()> {
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                return Ok(());
+            }
+            each(serde_json::from_slice(raw).map_err(|e| Error::Decode(e.to_string()))?);
+            Ok(())
+        };
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk?);
+            while let Some(n) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=n).collect();
+                take(&line)?;
+            }
+        }
+        take(&buf)
+    }
+
+    /// Many blobs' text at once, as [`Self::blobs_each`], collected.
+    pub async fn blobs(&self, ws: &WorkspaceId, repo: &RepoId, oids: &[String]) -> Result<Vec<BlobText>> {
+        let mut out = Vec::with_capacity(oids.len());
+        self.blobs_each(ws, repo, oids, |b| out.push(b)).await?;
+        Ok(out)
+    }
+
+    /// The blob `path` had at `commit`, for an outdated thread's original file.
+    pub async fn blob_at(&self, ws: &WorkspaceId, repo: &RepoId, commit: &str, path: &str) -> Result<BlobAt> {
+        let mut url = self.url(&format!("api/v1/workspaces/{ws}/repos/{repo}/blob"))?;
+        url.query_pairs_mut()
+            .append_pair("commit", commit)
+            .append_pair("path", path);
+        Self::json(self.request_url(Method::GET, url)).await
     }
 
     /// Comments on a pull request's conversation (D163).

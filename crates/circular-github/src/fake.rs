@@ -174,7 +174,7 @@ impl FakeGitHub {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path_regex(r"^/repos/[^/]+/[^/]+/(git/ref/heads/.+|git/trees/[^/]+|contents(/.*)?)$"))
+            .and(path_regex(r"^/repos/[^/]+/[^/]+/(git/ref/heads/.+|git/trees/[^/]+|git/blobs/[^/]+|compare/.+|pulls/\d+/files|contents(/.*)?)$"))
             .respond_with(git::GitRest(state.clone()))
             .mount(&server)
             .await;
@@ -1194,6 +1194,10 @@ impl Respond for GraphQl {
                 json!({"__typename": "Repository", "viewerPermission": if write { "WRITE" } else { "READ" }})
             });
             return ResponseTemplate::new(200).set_body_json(json!({"data": {"node": node}}));
+        }
+        if op == "BlobsAt" {
+            let data = self.0.lock().expect("fake lock").answer_blobs(&body["variables"]);
+            return ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
         }
         if let Some((data, errors)) = self.0.lock().expect("fake lock").answer_pulls(op, &body["variables"]) {
             let mut out = json!({"data": data});

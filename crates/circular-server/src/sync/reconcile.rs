@@ -359,6 +359,11 @@ impl SyncEngine {
         }
 
         let doomed_pulls = self.collect_pulls().await?;
+        match self.prune_blobs().await {
+            Ok(n) if n > 0 => tracing::debug!(n, "pruned unread blobs"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "pruning blobs"),
+        }
 
         let mut conn = self.pool().acquire().await?;
         let issues: Vec<Object<Issue>> = all(&mut conn).await?;

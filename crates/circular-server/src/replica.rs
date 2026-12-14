@@ -265,3 +265,16 @@ pub async fn line(conn: &mut PgConnection, ty: ObjectType, id: &str) -> Result<O
         _ => return Ok(None),
     }))
 }
+
+/// Whether the workspace's replica covers `repo`: one of its review repos, or the repo of a
+/// pull request it holds (plan 16 §6.3). Blob reads go through no other repo.
+pub async fn covers_repo(conn: &mut PgConnection, ws: &WorkspaceId, repo: &str) -> Result<bool> {
+    const SQL: &str = concat!(
+        "SELECT EXISTS (SELECT 1 FROM objects WHERE type = 'workspace' AND id = $1
+           AND (payload->'reviews'->>'enabled')::boolean AND payload->'reviews'->'repos' ? $2)
+         OR EXISTS (SELECT 1 FROM objects WHERE payload->>'repo' = $2 AND ",
+        pulls_in!(),
+        ")"
+    );
+    Ok(sqlx::query_scalar(SQL).bind(ws.as_str()).bind(repo).fetch_one(conn).await?)
+}

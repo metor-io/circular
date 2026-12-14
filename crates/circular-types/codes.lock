@@ -23,6 +23,10 @@
 1022 chart_row_unknown
 1023 chart_name_empty
 1025 suggestion_invalid
+1026 suggestion_missing
+1027 suggestion_ambiguous
+1028 suggestion_left_side
+1029 suggestion_out_of_range
 2001 unauthenticated
 2002 token_expired
 2003 forbidden
@@ -60,6 +64,7 @@
 3022 doc_has_draft
 3023 doc_not_markdown
 3025 thread_outdated
+3026 blob_too_large
 4001 github_http
 4002 github_graphql
 4003 github_rate_limited

@@ -5,11 +5,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wiremock::{Request, Respond, ResponseTemplate};
 
 use super::{FakeGitHub, Refusal, State, bad_credentials, bearer};
+
+mod revisions;
 
 /// Every repo's contents.
 #[derive(Default)]
@@ -23,6 +26,12 @@ pub(super) struct Git {
     next: u64,
     /// Repos the App may not read or write the contents of.
     pub(super) denied: HashSet<String>,
+    /// Commits GitHub no longer serves, as after garbage collection of a force push.
+    gone: HashSet<String>,
+    /// The most files a compare lists; GitHub's 300 unless a test lowers it.
+    compare_limit: Option<usize>,
+    /// The longest blob text GraphQL returns before `isTruncated`.
+    text_limit: Option<usize>,
 }
 
 struct Commit {
@@ -30,7 +39,12 @@ struct Commit {
     tree: BTreeMap<String, String>,
     message: String,
     author: String,
+    parents: Vec<String>,
+    date: DateTime<Utc>,
 }
+
+/// GraphQL's blob text limit in the fake, low enough for a test to pass it.
+const TEXT_LIMIT: usize = 100_000;
 
 /// A pull request, as a test sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,19 +81,30 @@ impl Git {
             return;
         }
         self.defaults.insert(repo.to_owned(), "main".to_owned());
-        let root = self.new_commit(BTreeMap::new(), "Initial commit", "installation");
+        let root = self.new_commit(BTreeMap::new(), "Initial commit", "installation", Vec::new());
         self.branches.insert((repo.to_owned(), "main".to_owned()), root);
     }
 
-    fn new_commit(&mut self, tree: BTreeMap<String, String>, message: &str, author: &str) -> String {
+    fn new_commit(
+        &mut self,
+        tree: BTreeMap<String, String>,
+        message: &str,
+        author: &str,
+        parents: Vec<String>,
+    ) -> String {
         self.next += 1;
         let id = oid(format!("commit {} {message}", self.next).as_bytes());
+        // Commits are a minute apart, from a fixed start, so their order is their dates'.
+        let date = DateTime::from_timestamp(1_780_000_000 + 60 * i64::try_from(self.next).unwrap_or(0), 0)
+            .unwrap_or_default();
         self.commits.insert(
             id.clone(),
             Commit {
                 tree,
                 message: message.to_owned(),
                 author: author.to_owned(),
+                parents,
+                date,
             },
         );
         id
@@ -140,7 +165,7 @@ impl Git {
             let blob = self.blob(bytes);
             tree.insert(path.clone(), blob);
         }
-        let commit = self.new_commit(tree, message, author);
+        let commit = self.new_commit(tree, message, author, vec![head]);
         self.branches
             .insert((repo.to_owned(), branch.to_owned()), commit.clone());
         Ok(commit)
@@ -241,7 +266,7 @@ impl FakeGitHub {
             }
         }
         let title = git.pulls[id].view.title.clone();
-        let commit = git.new_commit(tree, &title, "someone");
+        let commit = git.new_commit(tree, &title, "someone", vec![base_head]);
         git.branches.insert((repo, base), commit);
         git.pulls.get_mut(id).expect("pull").view.state = "MERGED".into();
     }
@@ -465,7 +490,17 @@ impl Respond for GitRest {
             return ResponseTemplate::new(403)
                 .set_body_json(json!({"message": "Resource not accessible by integration"}));
         }
-        *s.calls.entry(format!("rest:{}", rest.split('/').take(2).collect::<Vec<_>>().join("/"))).or_default() += 1;
+        let call = match rest.split('/').next() {
+            Some(first @ ("compare" | "pulls")) => first.to_owned(),
+            _ => rest.split('/').take(2).collect::<Vec<_>>().join("/"),
+        };
+        *s.calls.entry(format!("rest:{call}")).or_default() += 1;
+        if let Some(found) = s.rest_revisions(&repo, rest, &query) {
+            return match found {
+                Some(v) => ResponseTemplate::new(200).set_body_json(v),
+                None => not_found(),
+            };
+        }
         if let Some(branch) = rest.strip_prefix("git/ref/heads/") {
             return match s.git.head(&repo, &decode(branch)) {
                 Some(sha) => ResponseTemplate::new(200)

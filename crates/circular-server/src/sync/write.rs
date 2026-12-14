@@ -64,6 +64,10 @@ impl SyncEngine {
             Kind::PullThreads => self.refetch_pull_threads(t.installation, id, p).await,
             Kind::MergeQueue => self.refetch_merge_queue(t.installation, id, p).await,
             Kind::PullList => self.refetch_pull_list(t.installation, id, p).await,
+            Kind::PullRevision => {
+                self.refetch_revision(t.installation, id, t.previous.as_deref(), p)
+                    .await
+            }
         }
     }
 

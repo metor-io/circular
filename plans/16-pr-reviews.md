@@ -1194,3 +1194,74 @@ Small choices made while building read-only sync. Flag any that should change.
 - **Not built yet:** revisions, blobs and diffs (phase 2), `PullViewer` sync and routing
   (phase 3; the kind and index exist), `ReviewerKind` (phase 4). `SyncEngine::drain_inbox`
   exists for tests that look at what a burst queues.
+
+## Implementation notes (phase 2)
+
+Small choices made while building revisions and blobs. Flag any that should change.
+
+- **One definition each.** `pull::{Side, FileStatus, Hunk}` are the diff module's, re-exported.
+  `FileStatus` so gains GitHub's `changed` and `unchanged`; the JSON of the old variants is the
+  same, so no wire golden changed.
+- **The `pull_revision` target** is keyed `pull:head`. Its `previous` column says why: the
+  `before` oid of a `synchronize`, `base` for `edited` with `changes.base`, or nothing for a
+  head a `pull` refetch or the hourly pass saw. `Signal::Revision { pull, repo, head, cause }`
+  carries the first two. The `pull` writer queues one whenever the head changes or no revision
+  is recorded, and no longer overwrites `revision`, `revisions` or `merge_base`: it copies them
+  from the locked row, since the revision writer may have run since its read.
+- **Push or force push** is the compare of `before...head` (or, with no delivery, of the
+  current revision's head): `ahead` or `identical` is a push, anything else, a commit GitHub no
+  longer serves included, a force push. `pushed_by` is the delivery's sender, so reconciled
+  pushes have none.
+- **First sight** is a pull request with no revisions. Reconstruction reads `PullHistory`
+  (`HEAD_REF_FORCE_PUSHED_EVENT` and `PULL_REQUEST_REVIEW`; the base-ref event types aren't
+  needed), takes each force push's `beforeCommit` and each submitted review's commit, numbers
+  them by commit date from 1, and gives the current head the next ordinal as `Opened`. A
+  reconstructed revision's `observed_at` is its commit date. A commit the compare API refuses
+  is skipped and logged. Everything is written in one `Tx`, under a lock on the pull request,
+  which serializes revision writers and their ordinals.
+- **A base change keeps the head,** and revisions are unique on `(pull, head)`, so the
+  revision of that head is rewritten in place: new merge base, base tip and files, kind
+  `BaseChanged`, same ordinal. A base change that arrives with a new head is a new revision.
+  A force push back to an old head points the pull request at that old revision again.
+- **The current revision** is the one whose head is the pull request's stored head, else the
+  last one written. A `synchronize` can be processed before the `pull` refetch moves the head;
+  the refetch then queues the same head, which finds the revision and points at it.
+- **File lists.** The current head reads `pulls/{n}/files` when the compare's list reaches
+  300 or is shorter than the pull request's `changed_files`; `truncated` then means 3,000. An
+  older head past 300 is `truncated`. `size` is the larger side's `byteSize` and `binary` is
+  GitHub's `isBinary` on either side, both from `BlobsAt`. The root `.gitattributes` is one more
+  `BlobsAt` call, with text, per revision.
+- **Prefetch runs inline** after the revision's `Tx`, in the same worker, rather than as a
+  queued job, so `drain` covers it; a failure is logged and doesn't fail the target. Text comes
+  from `BlobsAt`; a truncated or binary blob comes from REST `git/blobs`. GraphQL text is
+  stored as its UTF-8 bytes, which differ from the blob's only if the file isn't UTF-8.
+- **Pruning** runs with the daily garbage collection. "Current or previous-but-one" is read as
+  the latest three revisions of each open pull request: their blobs are kept whatever their
+  `read_at`.
+- **Blob routes' scope** is a review repo of the workspace or the repo of a pull request its
+  replica holds (`replica::covers_repo`). The single blob answers `Cache-Control: private,
+  max-age=31536000, immutable` (private: it needs a session) and a quoted `ETag`, and 304 to a
+  matching `If-None-Match`. The batch takes at most 500 oids (`bad_request` past that),
+  answers cached ones first, then reads the rest 50 at a time; an unknown oid is a line with
+  `missing: true`, a binary blob's line has no text (the single route serves bytes), and a
+  GitHub failure ends the stream early, so the client sees fewer lines than it asked for.
+  `blob?commit=&path=` answers `{oid, size, binary}`.
+- **Codes.** `blob_too_large` is CIR-3026. `SuggestionError`'s variants each got a code:
+  `Overlap` keeps CIR-1025 `suggestion_invalid` (its help now speaks of overlaps), `Missing`
+  is CIR-1026 `suggestion_missing`, `Multiple` CIR-1027 `suggestion_ambiguous`, `LeftSide`
+  CIR-1028 `suggestion_left_side`, `OutOfRange` CIR-1029 `suggestion_out_of_range`, and
+  `Outdated` stays `thread_outdated`. CIR-1024 stays free for `line_not_commentable`.
+- **GitHub client.** `GitHub::graphql_text` runs a document built at run time; `blobs_at`
+  builds `BlobsAt` with one alias and one variable per blob (`$p{i}` for `commit:path`,
+  `$o{i}` for an oid), so paths need no escaping. `compare`, `pull_files` and `git_blob` are
+  the REST reads.
+- **The fake.** Review pull requests now sit on plan 14's git model, whose commits gained
+  parents and dates: `add_pr` branches `head` from `base` with one commit adding
+  `pr-{number}.txt`. Tests change them with `push_pr`, `force_push_pr`, `rebase_pr`,
+  `retarget_pr` and `forget_commit`, and deliver `synchronize_payload` and
+  `base_changed_payload`. It answers compare and `pulls/{n}/files` with patches rendered by the
+  diff module, `git/blobs`, `BlobsAt` (text cut at 100,000 bytes) and `PullHistory`;
+  `set_compare_limit` lowers the compare's 300.
+- **Client.** `Client::blob` (bytes), `blobs` and `blobs_each` (the NDJSON batch, streamed on
+  native and wasm as the snapshot is) and `blob_at`. Revisions arrive in `pull_detail` and, for
+  an open pull request, as `AnyEvent::PullRevision` into `Replica::revisions`.
