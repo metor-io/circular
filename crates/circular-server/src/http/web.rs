@@ -2,8 +2,10 @@
 //!
 //! Every path outside `/api`, `/auth`, `/github` and `/healthz` lands here. Files are looked up in the
 //! bundle that `just web` builds into `dist/`: embedded into the binary with the `web` feature,
-//! or read from a directory in tests. A path with no file and no extension serves `index.html`,
-//! so the GUI can route by path; a missing path with an extension is a 404.
+//! or read from a directory in tests. A path with no file serves `index.html`, so the GUI can
+//! route by path, unless it is a top-level name with an extension: the bundle is flat, so only
+//! such a name can be a missing bundle file, and that is a 404. Nested routes may end in an
+//! extension, as a document's path does (`/{ws}/docs/{owner}/{repo}/guide.md`).
 
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
@@ -93,9 +95,8 @@ impl WebAssets {
         if let Some(r) = file(assets, rel, accept).await {
             return r;
         }
-        // Path routing: an extensionless path is a GUI route, served by index.html.
-        let last = rel.rsplit('/').next().unwrap_or(rel);
-        if !last.contains('.')
+        // Path routing: anything but a top-level file name is a GUI route, served by index.html.
+        if (rel.contains('/') || !rel.contains('.'))
             && let Some(r) = file(assets, INDEX, accept).await
         {
             return r;
@@ -269,7 +270,7 @@ mod tests {
             assert_eq!(headers[CACHE_CONTROL], IMMUTABLE);
         }
         // GUI routes serve index.html, uncached; reserved paths and missing files don't.
-        for path in ["/", "/metor/issues", "/metor/issue/o/r/1"] {
+        for path in ["/", "/metor/issues", "/metor/issue/o/r/1", "/metor/docs/o/r/docs/guide.md"] {
             let (status, headers, body) = get(&assets, path, "").await;
             assert_eq!((status, body.as_str()), (StatusCode::OK, "<!doctype html>index"), "{path}");
             assert_eq!(headers[CACHE_CONTROL], NO_CACHE);
