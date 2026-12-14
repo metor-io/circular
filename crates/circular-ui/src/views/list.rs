@@ -840,7 +840,9 @@ impl IssueList {
                 cx.listener(move |list, event: &MouseDownEvent, _, cx| list.menu_at(ix, event.position, cx)),
             )
             .child(
+                // The id keeps the card's hover state, so moving onto it redraws at once.
                 div()
+                    .id(("issue-card", ix))
                     .size_full()
                     .flex()
                     .flex_row()
@@ -1021,7 +1023,6 @@ impl Render for IssueList {
         let loading = w.status == Status::Loading;
         let field = self.bar.clone();
         let note = self.bar.read(cx).note(cx);
-        let documents = self.bar.read(cx).documents(cx);
         let empty_query = self.bar.read(cx).text().is_empty();
         let count = self.rows.len();
         let body = if loading {
@@ -1069,7 +1070,6 @@ impl Render for IssueList {
             .when_some(note, |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))
             })
-            .children(documents)
             .when(marked > 0, |page| {
                 page.child(
                     div()

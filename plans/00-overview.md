@@ -269,6 +269,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D180 | PR documents | **Documents from any open PR show in the Docs section.** Markdown files an open PR adds under a pinned folder, from Circular or not, list in the pinned tree with an `In #12` pill; published documents an open PR changes get the same pill. A docs repo's PRs sync whether or not it is a review repo (plan 18). |
 | D181 | Published and PR text | **A document opens as published, with a switcher** listing its open PRs (`2 open PRs ▾`, an Inspector). Picking one shows that PR's text, editable live on its branch when the user can push. A document only PRs have opens on the first of them. The route holds the PR as `?pr=12` (plan 18). |
 | D182 | Merging documents | **A document's PR state links to Circular's PR page** (`/{slug}/pull/{owner}/{repo}/{n}`); the document page has no merge button. Amends D137's "merging only on GitHub" to "merging from the PR page" (D159, plan 18). |
+| D183 | Issue search | **The issue list's search finds issues only.** Its words search with `is:issue`, and the document hits under the bar (plan 14's GUI notes) are gone: documents are found in the docs view and the palette. Snippets show on one line. |
 
 ## Plan index and ordering (D51)
 

@@ -183,7 +183,9 @@ pub fn card(w: &WorkspaceState, id: &IssueId, display: &Display, state: CardStat
             })
     });
 
+    // The id keeps the card's hover state, so moving onto it redraws at once.
     div()
+        .id(gpui::SharedString::from(format!("card-{id}")))
         .debug_selector(|| format!("card {id}"))
         .ml(px(NEST_INDENT * f32::from(state.depth)))
         .h(px(card_height(display)))

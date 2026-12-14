@@ -821,8 +821,8 @@ CI runner that can afford them.
 - **Pinning** is in the page's actions menu, a browsed folder's right-click menu and the
   unpinned note's "Pin folder". All three follow the settings permission (gap-fill 5).
   Settings has the on/off switch and the choice of docs repos.
-- **Search in the GUI.** The list's search shows up to five document hits under the bar,
-  each opening at its section. The palette lists pinned documents by title.
+- **Search in the GUI.** The palette lists pinned documents by title. The list's search once
+  showed up to five document hits under the bar; D183 took them out.
 
 **Not done.**
 - **Issue references in the editor** (`#123`) aren't links yet. The highlighter doesn't mark

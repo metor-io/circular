@@ -313,7 +313,9 @@ impl PullList {
             .cursor_pointer()
             .on_click(cx.listener(move |list, _, _, cx| list.click(id.clone(), cx)))
             .child(
+                // The id keeps the card's hover state, so moving onto it redraws at once.
                 div()
+                    .id(("pull-card", ix))
                     .size_full()
                     .flex()
                     .flex_row()
