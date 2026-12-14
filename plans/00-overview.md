@@ -250,6 +250,21 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D161 | App permissions | **Checks, Commit statuses and Merge queues: read,** with the review events. Review stays off for an installation until approved (plan 16). |
 | D162 | PR search | **PRs are indexed beside issues** (title, body, conversation), with `is:pr` (plan 16). |
 | D163 | PR conversation comments | **`Comment.issue` becomes `Comment.subject`,** an issue or a PR, so conversation comments reuse the comment kind and routes; payloads are migrated once and the wire golden changes (plan 16). |
+| D164 | Where PRs live | **A general Pull requests view** at `/{slug}/pulls`, `G P`: every open PR with the list's filters, quick filters for the ones to review, and a For me tab; a count of open requests for you beside the sidebar item; PR pages at `/{slug}/pull/{owner}/{repo}/{n}[/changes]` (plan 17). |
+| D165 | Review queue | **For me, a sectioned inbox of fixed queries** (requested, changes requested on yours, approved, waiting, reviewed by you, drafts, merged), **a tab of the Pull requests view** beside Open and Merged. No attention set (D157) (plan 17). |
+| D166 | PR page | **Overview and Changes views of one page,** sharing the header and the issue page's properties column (reviewers, checks, closing issues), which folds by default on Changes (plan 17). |
+| D167 | Diff layout | **Unified by default,** split with `S`, remembered per user (plan 17). |
+| D168 | File navigation | **A file tree with compressed folders and viewed marks,** plus "go to file" (`T`) (plan 17). |
+| D169 | Comments in the diff | **Inline cards** across the diff's width; outdated threads gather under their file header with their original code (plan 17). |
+| D170 | New comments | **Drafts by default in Changes:** leaving a composer adds it to the pending review; "Comment now" is `⇧⌘Enter`. Overview's conversation comments post at once (plan 17). |
+| D171 | Submitting | **A pending-review pill** opening a submit card: verdict selector, Markdown summary, drafts list (plan 17). |
+| D172 | Review keys | **Single keys over a line cursor:** `J`/`K` changes, `N`/`P` files, `⇧N`/`⇧P` threads, `Enter` comment, `V` viewed, `X` resolve, `⇧R` submit (plan 17). |
+| D173 | PRs in issue lists | **Not as rows.** Issue rows, cards and pages show the PRs that close them (plan 17). |
+| D174 | Revision picker | **A revision strip** (`base · v1 … vN`) with a range, defaulting to since your last review; `⇧V` for a menu (plan 17). |
+| D175 | PR body editing | **The description's editor, single-user,** saved through `PullPatch` with a base; conflicts as D103's (plan 17). |
+| D176 | AI comments | **Folded to one line per thread,** unfolded when a human replied or by a display toggle (plan 17). |
+| D177 | Merge control | **A split merge button in the header** on both views, plus a merge-status card on Overview (plan 17). |
+| D178 | Review widgets | **`DiffView`, `PathTree`, `SplitButton`, `FindBar`, `RangeStrip`, diff theme slots and review icons go into metor-gpui** on `sphw/circular-widgets` (plan 17). |
 
 ## Plan index and ordering (D51)
 
@@ -271,6 +286,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 14 | [Documents: Markdown files in repos, edited live](14-documents.md) | 02, 06, 07, 13 |
 | 15 | [Rich blocks: syntax highlighting, tables and Mermaid](15-rich-blocks.md) | 13, 14 |
 | 16 | [Pull-request review (backend)](16-pr-reviews.md) | 02, 03, 04, 05, 06, 14 |
+| 17 | [Pull-request review (GUI)](17-pr-review-ui.md) | 07, 13, 14, 15, 16 |
 
 ## Open questions
 
