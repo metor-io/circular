@@ -507,6 +507,55 @@ async fn db_api_write_fields(pool: PgPool) -> R {
     Ok(())
 }
 
+/// Mapping another field as Status closes nothing: the items didn't move, the mapping did.
+#[sqlx::test(migrations = false)]
+async fn db_api_write_status_remap(pool: PgPool) -> R {
+    let mut env = Env::new(pool).await;
+    let (i1, item1) = env.i1.clone();
+    let (i2, item2) = env.i2.clone();
+    let stage = env.gh.add_select_field(&env.project, "Stage", &["Todo", "Done"]);
+    let done = env.gh.option(&env.project, "Stage", "Done");
+    env.gh.set_select(&item1, &stage, &done);
+    env.item_event("edited", &item1).await;
+
+    let mut mapping = env.replica(&env.root).await.workspace.expect("workspace").spec.mapping;
+    mapping.status = Some(id(&stage));
+    let update = UpdateWorkspace {
+        mapping: Some(mapping),
+        ..UpdateWorkspace::default()
+    };
+    env.root.update_workspace(&env.ws, &update).await?;
+    env.sync.sweep_workspace(&env.ws).await?;
+    env.sync.drain().await?;
+    run_jobs(&env).await;
+    assert_eq!(stored_status(&env, &i1).await, Some(id(&done)));
+    assert_eq!(env.gh.issue_json(&i1)["state"], "OPEN");
+    assert!(!env.gh.writes().iter().any(|(m, _)| m == "closeIssue"));
+
+    // A move in the new field still closes.
+    env.gh.set_select(&item2, &stage, &done);
+    env.item_event("edited", &item2).await;
+    run_jobs(&env).await;
+    assert_eq!(env.gh.issue_json(&i2)["state"], "CLOSED");
+    Ok(())
+}
+
+/// A bulk edit naming more issues than `max_bulk_issues` is refused before anything is queued.
+#[sqlx::test(migrations = false)]
+async fn db_api_write_bulk_cap(pool: PgPool) -> R {
+    let env = Env::new(pool).await;
+    let bulk = |n: usize| BulkPatch {
+        issues: (0..n).map(|i| id(&format!("I_{i}"))).collect(),
+        patch: set_status(status(&env, "In Progress")),
+    };
+    let err = env.alice.bulk_edit(&env.ws, &bulk(201)).await.unwrap_err();
+    assert_eq!(err.code(), Code::BulkTooLarge);
+    assert_eq!(env.count("write_job").await, 0);
+    let job = env.alice.bulk_edit(&env.ws, &bulk(200)).await?;
+    assert_eq!(job.spec.total, 200);
+    Ok(())
+}
+
 #[sqlx::test(migrations = false)]
 async fn db_api_write_status_sync_shared(pool: PgPool) -> R {
     let mut env = Env::new(pool).await;
