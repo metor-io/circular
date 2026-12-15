@@ -201,3 +201,14 @@ track it, and a row's mouse-down doesn't focus it, so the host's field keeps the
 - The local matcher reads titles, keys and paths only; issue bodies the replica holds for open
   views aren't matched locally, so body words wait for the server.
 - Completion of `parent:` (an issue key) and dates beyond `today`.
+
+**After the first browser pass.**
+
+- The suggestions open just below the bar, their rows' text in line with the start of the term
+  they complete (metor-gpui's `TextField::position_for_offset`), not at the caret.
+- Words holding `:` are half-typed filters: the replica still matches them, but they don't go to
+  the server, which refuses them. A failed search shows in the muted line under the bar, never as
+  a toast, and the query's own error there is muted; the field marks its range in red.
+- `circular serve` falls back to `CIRCULAR_MODEL_DIR` when the config names no `model_dir`, as
+  `database_url` falls back to `DATABASE_URL`. The dev shell sets it, so `just dev` searches by
+  meaning. Tests build `Search` directly and keep the hash embedder (D95).
