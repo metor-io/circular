@@ -76,8 +76,13 @@ pub struct SyncConfig {
     /// refuses every delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret_path: Option<PathBuf>,
+    /// GHES's REST root is `https://{host}/api/v3`; its GraphQL URL follows from it.
     #[serde(default = "default_api_url")]
     pub api_url: Url,
+    /// The schema features GitHub has, all of them unless set. GHES 3.20 has neither, so it
+    /// takes `features = []`.
+    #[serde(default = "default_features")]
+    pub features: Vec<circular_github::Feature>,
     /// Webhooks with the App, polling in token mode, unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SyncMode>,
@@ -94,6 +99,9 @@ pub struct SyncConfig {
     pub workers: usize,
 }
 
+fn default_features() -> Vec<circular_github::Feature> {
+    circular_github::Feature::ALL.to_vec()
+}
 fn default_api_url() -> Url {
     Url::parse("https://api.github.com").expect("valid URL")
 }
@@ -135,6 +143,7 @@ impl SyncConfig {
             token_path,
             webhook_secret_path,
             api_url: default_api_url(),
+            features: default_features(),
             mode: None,
             poll_interval_secs: default_poll(),
             reconcile_interval_mins: default_reconcile(),
@@ -305,7 +314,8 @@ impl SyncEngine {
     /// private key, or in token mode the server token (D112).
     pub fn from_config(pool: PgPool, config: SyncConfig) -> Result<Self> {
         let secret = config.webhook_secret()?;
-        let github = GitHub::new(config.api_url.clone(), config.credentials()?)?;
+        let github = GitHub::new(config.api_url.clone(), config.credentials()?)?
+            .with_features(config.features.iter().copied().collect());
         if github.is_token_mode() {
             tracing::info!(
                 mode = ?config.mode(),

@@ -19,7 +19,7 @@ use circular_github::queries::{Connection, GhActor};
 use circular_types::live::CheckState;
 use circular_types::pull::{
     AutoMerge, BranchTip, CheckSummary, HeadRef, LineRef, MergeMethod, Mergeable, PullHead,
-    PullState, QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Side, StackPlace, ThreadSubject,
+    PullState, QueueEntry, ReviewRequest, ReviewSummary, Reviewer, Said, Side, StackPlace, ThreadSubject,
     ThreadSummary,
 };
 use circular_types::api::{Check, CheckKind, PullChecks, PullDetail};
@@ -174,6 +174,10 @@ impl SyncEngine {
                     spec.fields.revisions = held.spec.fields.revisions;
                     spec.fields.merge_base = held.spec.fields.merge_base;
                     spec.fields.docs = held.spec.fields.docs;
+                    spec.fields.said = held.spec.fields.said;
+                    if held.spec.fields.head.oid == spec.fields.head.oid {
+                        spec.fields.pushed_at = spec.fields.pushed_at.max(held.spec.fields.pushed_at);
+                    }
                 }
                 let (put, _) = store::put(&mut tx, pull_id, &spec, p).await?;
                 tx.commit().await?;
@@ -746,9 +750,39 @@ async fn write_threads(
         let mut spec = old.spec.clone();
         spec.fields.threads = ThreadSummary::of(&specs);
         spec.fields.latest_reviews = ReviewSummary::latest(summaries);
+        spec.fields.said = said_on(tx.conn(), pull).await?;
         if spec != old.spec {
             tx.update(&old, &spec, p).await?;
         }
+    }
+    Ok(())
+}
+
+/// When each person last wrote on `pull`, from its stored conversation comments, reviews and
+/// review comments (D190).
+async fn said_on(conn: &mut PgConnection, pull: &PullId) -> Result<Vec<Said>> {
+    const SQL: &str = "SELECT author, max(at) FROM (
+           SELECT payload->>'author' AS author, (payload->>'github_created_at')::timestamptz AS at
+             FROM objects WHERE type = 'comment' AND payload->'subject'->>'pull' = $1
+           UNION ALL SELECT payload->>'author', (payload->>'github_created_at')::timestamptz
+             FROM objects WHERE type = 'review_comment' AND payload->>'pull' = $1
+           UNION ALL SELECT payload->>'author', (payload->>'submitted_at')::timestamptz
+             FROM objects WHERE type = 'pull_review' AND payload->>'pull' = $1) s
+         WHERE author IS NOT NULL GROUP BY author ORDER BY author";
+    let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(SQL).bind(pull.as_str()).fetch_all(conn).await?;
+    Ok(rows.into_iter().map(|(user, at)| Said { user: UserId::from(user), at }).collect())
+}
+
+/// Recounts the stored pull request's `said` after its conversation changed.
+pub(super) async fn update_said(tx: &mut Tx, pull: &PullId, p: &Provenance) -> Result<()> {
+    let Some(old) = store::lock::<PullRequest>(tx, pull, LockMode::NoKeyUpdate).await? else {
+        return Ok(());
+    };
+    let said = said_on(tx.conn(), pull).await?;
+    if said != old.spec.fields.said {
+        let mut spec = old.spec.clone();
+        spec.fields.said = said;
+        tx.update(&old, &spec, p).await?;
     }
     Ok(())
 }
@@ -860,11 +894,8 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
             .filter(|r| r.state != "PENDING")
             .filter_map(summary),
     );
-    let rollup = gh
-        .commits
-        .items()
-        .last()
-        .and_then(|c| c.commit.status_check_rollup.as_ref());
+    let rollup_commit = gh.commits.items().last().map(|c| &c.commit);
+    let rollup = rollup_commit.and_then(|c| c.status_check_rollup.as_ref());
     let state = match gh.state.as_str() {
         "MERGED" => PullState::Merged,
         "CLOSED" => PullState::Closed,
@@ -901,6 +932,9 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
         merge_base: stored.and_then(|s| s.merge_base.clone()),
         revision: stored.and_then(|s| s.revision.clone()),
         revisions: stored.map_or(0, |s| s.revisions),
+        pushed_at: rollup_commit
+            .and_then(|c| c.committed_date)
+            .max(stored.filter(|s| s.head.oid == gh.head_ref_oid).and_then(|s| s.pushed_at)),
         docs: stored.map(|s| s.docs.clone()).unwrap_or_default(),
         changed_files: gh.changed_files,
         additions: gh.additions,
@@ -911,6 +945,7 @@ pub(super) fn map_pull(gh: &GhPull, stored: Option<&PullHead>) -> PullHead {
         requests,
         latest_reviews: latest,
         threads: stored.map(|s| s.threads).unwrap_or_default(),
+        said: stored.map(|s| s.said.clone()).unwrap_or_default(),
         checks: rollup.map(checks),
         queue: gh.merge_queue_entry.as_ref().and_then(|q| {
             Some(QueueEntry {

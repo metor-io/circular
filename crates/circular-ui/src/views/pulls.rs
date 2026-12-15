@@ -1,5 +1,6 @@
-//! The Pull requests view (plan 17 §3, D164, D165): every open pull request with the query bar
-//! and quick filters, the For me inbox of fixed sections, and what merged, by day.
+//! The Pull requests view (plan 17 §3, D164; plan 20, D189, D190): the For me inbox of whose
+//! turn it is, every open pull request with the query bar and quick filters, and what merged,
+//! by day.
 //!
 //! Rows come from [`review::rows`], recomputed when the replica, the query, the tab or the
 //! display change, and are drawn with `uniform_list`, as the issue list's.
@@ -146,7 +147,7 @@ impl PullList {
 
     fn items(&self) -> impl Iterator<Item = (usize, &PullId)> {
         self.rows.iter().enumerate().filter_map(|(ix, r)| match r {
-            PullRow::Item { pull } => Some((ix, pull)),
+            PullRow::Item { pull, .. } => Some((ix, pull)),
             PullRow::Header { .. } => None,
         })
     }
@@ -265,7 +266,7 @@ impl PullList {
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         match self.rows.get(ix) {
-            Some(PullRow::Header { key, label, count, folded, query }) => {
+            Some(PullRow::Header { key, label, count, folded, hint }) => {
                 let key = key.clone();
                 div()
                     .id(("pull-group", ix))
@@ -285,15 +286,15 @@ impl PullList {
                     .child(label.clone())
                     .child(div().text_color(theme.text_tertiary).child(count.to_string()))
                     .child(div().flex_1())
-                    .children(query.map(|q| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(q)))
+                    .children(hint.map(|h| div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(h)))
                     .into_any_element()
             }
-            Some(PullRow::Item { pull }) => self.render_item(ix, pull, cx),
+            Some(PullRow::Item { pull, why }) => self.render_item(ix, pull, why.as_deref(), cx),
             None => div().h(px(ROW_HEIGHT)).into_any_element(),
         }
     }
 
-    fn render_item(&self, ix: usize, id: &PullId, cx: &mut Context<Self>) -> AnyElement {
+    fn render_item(&self, ix: usize, id: &PullId, why: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let display = &Settings::get(cx).pull_display;
         let w = self.workspace.read(cx);
@@ -301,7 +302,7 @@ impl PullList {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
         let lit = self.keyboard && self.focused.as_ref() == Some(id);
-        let cells = row_cells(&w.replica, pull, display, self.key_chars, cx);
+        let cells = row_cells(&w.replica, pull, why, display, self.key_chars, cx);
         let tint = theme.border_primary;
         let id = id.clone();
         div()
@@ -355,7 +356,14 @@ impl PullList {
 }
 
 /// The cells of a pull request's row, by the display's columns (plan 17 §3.1).
-fn row_cells(replica: &circular_client::Replica, pull: &Object<PullHead>, display: &PullDisplay, key_chars: usize, cx: &App) -> Vec<AnyElement> {
+fn row_cells(
+    replica: &circular_client::Replica,
+    pull: &Object<PullHead>,
+    why: Option<&str>,
+    display: &PullDisplay,
+    key_chars: usize,
+    cx: &App,
+) -> Vec<AnyElement> {
     let theme = theme(cx);
     let p = &pull.spec;
     let shows = |c: PullProp| display.shows(c);
@@ -374,15 +382,24 @@ fn row_cells(replica: &circular_client::Replica, pull: &Object<PullHead>, displa
                 .into_any_element(),
         );
     }
+    // The title, then why For me shows it (D190), which the title's ellipsis gives way to.
+    let title = div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_color(if p.draft { theme.text_secondary } else { theme.text_primary })
+        .child(p.title.clone());
     cells.push(
         div()
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_color(if p.draft { theme.text_secondary } else { theme.text_primary })
-            .child(p.title.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(title)
+            .children(why.map(|w| muted(w.to_owned()).whitespace_nowrap()))
             .into_any_element(),
     );
     if shows(PullProp::Stack)

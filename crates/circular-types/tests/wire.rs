@@ -811,6 +811,7 @@ fn pull_requests() {
         merge_base: None,
         revision: None,
         revisions: 0,
+        pushed_at: Some(t("2026-12-01T12:00:00Z")),
         docs: vec![DocChange { path: "docs/fast.md".into(), status: FileStatus::Added }],
         changed_files: 3,
         additions: 10,
@@ -840,6 +841,7 @@ fn pull_requests() {
             commit: Some("h0".into()),
             submitted_at: t("2026-12-02T00:00:00Z"),
         }],
+        said: vec![Said { user: node("U_kgDOthem"), at: t("2026-12-02T00:00:00Z") }],
         threads: ThreadSummary {
             total: 2,
             unresolved: 1,
@@ -882,7 +884,7 @@ fn pull_requests() {
         "draft": false, "author": "U_kgDOme", "assignees": ["U_kgDOme"], "labels": ["LA_kwDOx"],
         "base": {"name": "main", "oid": "b1"},
         "head": {"name": "fast", "repo": "R_kgDOrepo", "owner": "metor-io", "oid": "h1"},
-        "revisions": 0, "docs": [{"path": "docs/fast.md", "status": "added"}],
+        "revisions": 0, "pushed_at": "2026-12-01T12:00:00Z", "docs": [{"path": "docs/fast.md", "status": "added"}],
         "changed_files": 3, "additions": 10, "deletions": 2,
         "mergeable": "mergeable", "merge_state": "blocked", "review_decision": "review_required",
         "requests": [
@@ -893,6 +895,7 @@ fn pull_requests() {
         "latest_reviews": [{"review": "PRR_1", "author": "U_kgDOthem", "state": "commented",
                             "commit": "h0", "submitted_at": "2026-12-02T00:00:00Z"}],
         "threads": {"total": 2, "unresolved": 1},
+        "said": [{"user": "U_kgDOthem", "at": "2026-12-02T00:00:00Z"}],
         "checks": {"state": "failing", "total": 4, "failing": 1, "pending": 1,
                    "required_failing": 1},
         "queue": {"position": 2, "state": "awaiting_checks",

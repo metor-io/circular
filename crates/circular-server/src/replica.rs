@@ -127,6 +127,7 @@ const SHARED: &str = concat!("WITH pulls AS (SELECT payload FROM objects WHERE "
        UNION SELECT r->'reviewer'->>'user' FROM pulls, jsonb_array_elements(payload->'requests') r
        UNION SELECT r->>'by' FROM pulls, jsonb_array_elements(payload->'requests') r
        UNION SELECT r->>'author' FROM pulls, jsonb_array_elements(payload->'latest_reviews') r
+       UNION SELECT s->>'user' FROM pulls, jsonb_array_elements(payload->'said') s
        UNION SELECT payload->'auto_merge'->>'enabled_by' FROM pulls
        UNION SELECT jsonb_array_elements_text(payload->'reviews'->'repos') FROM objects
          WHERE type = 'workspace' AND id = $1 AND (payload->'reviews'->>'enabled')::boolean

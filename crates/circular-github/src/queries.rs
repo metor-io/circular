@@ -52,12 +52,12 @@ fragment ItemFull on ProjectV2Item {
     ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { id } } }
     ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2FieldCommon { id } } }
     ... on ProjectV2ItemFieldIterationValue { iterationId field { ... on ProjectV2FieldCommon { id } } }
-    ... on ProjectV2ItemIssueFieldValue { field { ... on ProjectV2FieldCommon { id } }
-      issueFieldValue { __typename
-        ... on IssueFieldTextValue { text: value }
-        ... on IssueFieldNumberValue { number: value }
-        ... on IssueFieldDateValue { date: value }
-        ... on IssueFieldSingleSelectValue { optionId } } }
+    ... on ProjectV2ItemIssueFieldValue { field { ... on ProjectV2FieldCommon { id } } # issue-fields
+      issueFieldValue { __typename # issue-fields
+        ... on IssueFieldTextValue { text: value } # issue-fields
+        ... on IssueFieldNumberValue { number: value } # issue-fields
+        ... on IssueFieldDateValue { date: value } # issue-fields
+        ... on IssueFieldSingleSelectValue { optionId } } } # issue-fields
   } }
 }"
         )
@@ -754,9 +754,12 @@ impl Query for ProjectDefinitionQuery {
         "query ProjectDefinition($id: ID!) { node(id: $id) { __typename ... on ProjectV2 {
   id title number owner { ... on Organization { login } }
   fields(first: 50) { nodes { __typename
-    ... on ProjectV2Field { id name dataType issueField { ... on Node { id } } }
+    ... on ProjectV2Field { id name dataType
+      issueField { ... on Node { id } } # issue-fields
+    }
     ... on ProjectV2SingleSelectField { id name options { id name color }
-      issueField { ... on Node { id } ... on IssueFieldSingleSelect { options { id name } } } }
+      issueField { ... on Node { id } ... on IssueFieldSingleSelect { options { id name } } } # issue-fields
+    }
     ... on ProjectV2IterationField { id name configuration {
       iterations { id title startDate duration }
       completedIterations { id title startDate duration } } }
@@ -1064,9 +1067,11 @@ mod tests {
                 "{}",
                 Q::NAME
             );
-            let open = Q::TEXT.matches('{').count();
-            let close = Q::TEXT.matches('}').count();
-            assert_eq!(open, close, "{}", Q::NAME);
+            for text in [Q::TEXT.into(), crate::Features::from_iter([]).strip(Q::TEXT)] {
+                let open = text.matches('{').count();
+                let close = text.matches('}').count();
+                assert_eq!(open, close, "{}: {text}", Q::NAME);
+            }
         }
         check::<IssueQuery>();
         check::<IssuesQuery>();
@@ -1090,6 +1095,7 @@ mod tests {
         check::<TeamQuery>();
         check::<TeamBySlugQuery>();
         check::<ProjectByNumberQuery>();
+        check::<crate::pulls::PullHeadQuery>();
     }
 
     #[test]

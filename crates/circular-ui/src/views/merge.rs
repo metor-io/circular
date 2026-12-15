@@ -140,7 +140,7 @@ impl MergeBar {
             }
             MergeAction::OpenGithub => {
                 if let Some(p) = review::pull_path(&self.workspace.read(cx).replica, &self.pull) {
-                    platform::open_tab(&format!("https://github.com/{}/{}/pull/{}", p.owner, p.repo, p.number));
+                    platform::open_tab(&format!("{}/{}/{}/pull/{}", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
                 }
             }
             MergeAction::Merge(m) | MergeAction::Bypass(m) if m != MergeMethod::Rebase => self.open_message(action, &head, window, cx),

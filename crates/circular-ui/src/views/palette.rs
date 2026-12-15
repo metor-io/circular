@@ -109,7 +109,7 @@ fn commands(c: &Context, cx: &App) -> Vec<Entry> {
         };
         add("Navigate", Command::Go(mine), "Go to my issues".into());
         if c.workspace.is_some_and(|w| w.read(cx).reviews().is_some()) {
-            let pulls = Route::Pulls { ws: slug.clone(), tab: PullsTab::Open, q: String::new() };
+            let pulls = Route::Pulls { ws: slug.clone(), tab: PullsTab::default(), q: String::new() };
             add("Navigate", Command::Go(pulls), "Go to pull requests".into());
         }
         if docs_on {
@@ -190,13 +190,14 @@ impl Section {
     fn jump_row(&self, query: &str, cx: &App) -> Option<CommandRow> {
         let (workspace, slug) = self.jump.as_ref()?;
         let run = &self.run;
+        let github = crate::session::Session::github_url(cx).to_owned();
         let replica = &workspace.read(cx).replica;
-        if let Some(link) = GithubLink::parse(query) {
+        if let Some(link) = GithubLink::parse(query, &github) {
             // A pasted link opens in Circular when the replica holds it (plan 17 §2.3).
             let key = format!("{}/{}#{}", link.path.owner, link.path.repo, link.path.number);
             return Some(match link.route(slug, replica) {
                 Some(route) => command(format!("Open {key}"), Command::Go(route), run),
-                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url()), run),
+                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url(&github)), run),
             });
         }
         if let Some((id, title)) = jump(query, replica) {

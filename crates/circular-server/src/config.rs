@@ -37,6 +37,10 @@ pub struct ServerConfig {
     /// Mutations per request in a bulk job.
     #[serde(default = "default_write_batch")]
     pub write_batch: usize,
+    /// The most issues one bulk edit may name. A select-all on a large view is refused
+    /// rather than written.
+    #[serde(default = "default_max_bulk")]
+    pub max_bulk_issues: usize,
     /// `[server.search]` (plan 06 §6).
     #[serde(default)]
     pub search: SearchConfig,
@@ -62,12 +66,16 @@ const fn default_write_workers() -> usize {
 const fn default_write_batch() -> usize {
     20
 }
+const fn default_max_bulk() -> usize {
+    200
+}
 
 /// The limits `[server]` sets, which handlers and the pruner read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_body_bytes: usize,
     pub event_retention_days: u32,
+    pub max_bulk_issues: usize,
     pub jobs: JobConfig,
 }
 
@@ -76,6 +84,7 @@ impl Default for Limits {
         Self {
             max_body_bytes: default_body(),
             event_retention_days: default_retention(),
+            max_bulk_issues: default_max_bulk(),
             jobs: JobConfig::default(),
         }
     }
@@ -87,6 +96,7 @@ impl ServerConfig {
         Limits {
             max_body_bytes: self.max_body_bytes,
             event_retention_days: self.event_retention_days,
+            max_bulk_issues: self.max_bulk_issues,
             jobs: JobConfig {
                 workers: self.write_workers,
                 batch: self.write_batch,
@@ -104,6 +114,7 @@ impl ServerConfig {
             max_body_bytes: default_body(),
             write_workers: default_write_workers(),
             write_batch: default_write_batch(),
+            max_bulk_issues: default_max_bulk(),
             search: SearchConfig::default(),
             live: crate::live::LiveConfig::default(),
             github,

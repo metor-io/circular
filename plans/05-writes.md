@@ -335,6 +335,13 @@ It reads the Project definition again, writes the new field ids into the workspa
    (`write_workers`, `write_batch`).
 9. **Comment edits are last-write-wins**, unlike issue prose (D89 covers issue bodies only).
 10. **Finished jobs are pruned after 7 days**, alongside events (D86).
+11. **A bulk edit names at most `max_bulk_issues` issues** (`[server]`, 200 by default, the
+    user's choice on 2026-12-14). A larger one is refused with `bulk_too_large` before a job
+    is queued, so a select-all on a large view writes nothing.
+12. **A status remap queues no status sync** (the user's choice on 2026-12-14). §6.3's item
+    rules compare the item's old and new value of the field mapped as Status now, read from
+    `ProjectItem.fields`. Mapping another field moves no item, so it closes and reopens
+    nothing; a later move in the new field syncs as usual.
 
 ## Implementation notes
 

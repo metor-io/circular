@@ -446,7 +446,7 @@ impl DocsView {
             }
             Some(EntryKind::File) => {
                 if let Some(r) = self.workspace.read(cx).replica.repos.get(repo) {
-                    platform::open_tab(&tree_url(&r.spec.owner, &r.spec.name, path));
+                    platform::open_tab(&tree_url(crate::session::Session::github_url(cx), &r.spec.owner, &r.spec.name, path));
                 }
             }
             None => {}

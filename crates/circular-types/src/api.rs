@@ -374,6 +374,16 @@ pub struct Me {
     pub login: String,
     pub server_admin: bool,
     pub workspaces: Vec<MeWorkspace>,
+    /// GitHub's web origin, such as `https://github.com`, without a trailing slash: where
+    /// links to issues and pull requests point.
+    #[serde(default = "Me::default_github_url")]
+    pub github_url: String,
+}
+
+impl Me {
+    fn default_github_url() -> String {
+        "https://github.com".to_owned()
+    }
 }
 
 /// A workspace the caller can open, with their role. Server admins see every workspace, with

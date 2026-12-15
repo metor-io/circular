@@ -87,6 +87,11 @@ impl AuthConfig {
         u.to_string()
     }
 
+    /// GitHub's web origin, `oauth_url` without a trailing slash.
+    pub fn github_url(&self) -> String {
+        self.oauth_url.as_str().trim_end_matches('/').to_owned()
+    }
+
     fn is_admin(&self, login: &str) -> bool {
         self.admins.iter().any(|a| a.eq_ignore_ascii_case(login))
     }

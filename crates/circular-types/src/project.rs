@@ -42,6 +42,16 @@ pub struct ProjectItem {
 }
 spec!(ProjectItem, ProjectItem, ProjectItemId, scoped);
 
+impl ProjectItem {
+    /// The option the item holds for the single-select `field`, mapped or not.
+    pub fn option(&self, field: &FieldId) -> Option<&OptionId> {
+        match self.fields.get(field)? {
+            FieldValue::SingleSelect { option } => Some(option),
+            _ => None,
+        }
+    }
+}
+
 /// Linear's priority levels (D36). An absent priority is "No priority".
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]

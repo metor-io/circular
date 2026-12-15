@@ -110,7 +110,8 @@ pub(crate) fn issue_rule(
 
 impl SyncEngine {
     /// After sync stores an item: reassert a status a workflow overwrote, else queue a status
-    /// sync if the status moved against the issue's state.
+    /// sync if the status moved against the issue's state. Mapping another field as Status
+    /// moves nothing, so it queues nothing.
     pub(super) async fn after_item(
         &self,
         ws: &Object<Workspace>,
@@ -123,7 +124,11 @@ impl SyncEngine {
         let Some(old) = old else {
             return Ok(());
         };
-        if old.status == new.status {
+        // The old status is read from the field mapped now. After a remap the stored status
+        // is another field's, and comparing it would read every item as moved and close
+        // issues in bulk.
+        let before = ws.spec.mapping.status.as_ref().and_then(|f| old.option(f));
+        if before == new.status.as_ref() {
             return Ok(());
         }
         if p.source != FieldSource::Circular
@@ -145,7 +150,7 @@ impl SyncEngine {
         };
         if let Some(change) = item_rule(
             &ws.spec,
-            old.status.as_ref(),
+            before,
             new.status.as_ref(),
             issue.spec.state,
         ) {

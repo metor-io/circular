@@ -104,17 +104,17 @@ impl SettingsTab {
 /// The tabs of `/{slug}/pulls` (plan 17 §3.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PullsTab {
-    /// Every open pull request, with the query bar and quick filters.
+    /// The inbox, by whose turn it is (D189, D190).
     #[default]
-    Open,
-    /// The sectioned inbox of fixed queries (D165).
     ForMe,
+    /// Every open pull request, with the query bar and quick filters.
+    Open,
     /// Merged pull requests, by day.
     Merged,
 }
 
 impl PullsTab {
-    pub const ALL: [Self; 3] = [Self::Open, Self::ForMe, Self::Merged];
+    pub const ALL: [Self; 3] = [Self::ForMe, Self::Open, Self::Merged];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -791,7 +791,8 @@ mod tests {
     #[test]
     fn parses_pull_paths() {
         assert_eq!(Route::from("/metor/pulls?tab=nope").to_string(), "/metor/pulls");
-        assert_eq!(Route::from("/metor/pulls?tab=for-me").to_string(), "/metor/pulls?tab=for-me");
+        assert_eq!(Route::from("/metor/pulls?tab=for-me").to_string(), "/metor/pulls");
+        assert_eq!(Route::from("/metor/pulls?tab=open").to_string(), "/metor/pulls?tab=open");
         // Bad range ends and lines are dropped rather than failing the page.
         assert_eq!(
             Route::from("/metor/pull/o/r/7/changes?from=0&to=x&line=Q3").to_string(),

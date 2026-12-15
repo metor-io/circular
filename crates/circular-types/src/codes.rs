@@ -103,6 +103,7 @@ codes! {
     SuggestionAmbiguous = 1027, "suggestion_ambiguous", 422, "the comment holds more than one suggestion block, so which to apply is unclear; apply it on GitHub or split it";
     SuggestionLeftSide = 1028, "suggestion_left_side", 422, "the thread is on the old side of the diff, which a commit can't change";
     SuggestionOutOfRange = 1029, "suggestion_out_of_range", 422, "the thread's lines aren't in the head's file; the file changed since the suggestion was written";
+    BulkTooLarge = 1030, "bulk_too_large", 422, "the bulk edit names more issues than the server's `max_bulk_issues` allows; edit fewer at once";
     // 2000–2999: auth (plan 03)
     Unauthenticated = 2001, "unauthenticated", 401, "send a valid session token as `Authorization: Bearer …`; sign in again if it was lost";
     TokenExpired = 2002, "token_expired", 401, "the token is past its expiry; sign in again";
