@@ -8,6 +8,12 @@
 postgres = { max-threads = 4 }
 api = { max-threads = 1 }
 
+# Holds a transaction open on purpose, which stalls every hub on the cluster: it runs alone.
+[[profile.default.overrides]]
+filter = "test(=db_api_horizon)"
+test-group = "api"
+threads-required = "num-test-threads"
+
 # GUI tests serve the API too, and drive the app on a blocking thread.
 [[profile.default.overrides]]
 filter = "test(/^db_ui_/)"
@@ -15,6 +21,11 @@ test-group = "api"
 
 [[profile.default.overrides]]
 filter = "test(/^db_api_/)"
+test-group = "api"
+
+# Pull request sync tests watch the hub too.
+[[profile.default.overrides]]
+filter = "test(/^db_pulls?_/)"
 test-group = "api"
 
 [[profile.default.overrides]]

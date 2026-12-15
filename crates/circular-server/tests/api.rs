@@ -243,6 +243,7 @@ async fn db_api_snapshot(pool: PgPool) -> R {
 
 impl Env {
     async fn replica_of(&self, c: &Client, ws: &WorkspaceId) -> Replica {
+        self.settled().await;
         Replica::load(c.snapshot(ws).await.unwrap()).unwrap()
     }
 }

@@ -36,6 +36,7 @@ pub struct Env {
     pub search: Search,
     /// Live documents, whose workers tests run by hand with `tick`.
     pub live: circular_server::live::Live,
+    pub hub: Hub,
     pub pool: PgPool,
     pub base: Url,
     pub project: String,
@@ -185,6 +186,7 @@ impl Env {
             auth,
             search,
             live: hub.live().clone(),
+            hub,
             pool,
             base,
             project,
@@ -219,7 +221,22 @@ impl Env {
         let mallory = env.root.invite(&env.ws, &invite).await.unwrap();
         env.mallory = sign_in(&env.gh, &env.base, &mallory_id).await;
         env.root.uninvite(&env.ws, &mallory).await.unwrap();
+        env.settled().await;
         env
+    }
+
+    /// Waits until the hub's head covers every committed event. The horizon is cluster-wide,
+    /// so another test's database (a transaction it holds, or one being dropped) can stall it
+    /// for a moment; a snapshot or watch taken meanwhile starts behind what the test wrote.
+    pub async fn settled(&self) {
+        self.wait_for(async |e| {
+            let last: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM events")
+                .fetch_one(&e.pool)
+                .await
+                .unwrap();
+            e.hub.head() >= last
+        })
+        .await;
     }
 
     pub async fn wait_for(&self, f: impl AsyncFn(&Self) -> bool) {
@@ -245,6 +262,7 @@ impl Env {
             done
         })
         .await;
+        self.settled().await;
     }
 
     pub async fn count(&self, ty: &str) -> i64 {
@@ -286,7 +304,10 @@ impl Env {
         .await;
     }
 
+    /// `c`'s replica, once the hub holds everything written so far: a watch from its version
+    /// then starts after the test's own writes.
     pub async fn replica(&self, c: &Client) -> Replica {
+        self.settled().await;
         Replica::load(c.snapshot(&self.ws).await.unwrap()).unwrap()
     }
 }
