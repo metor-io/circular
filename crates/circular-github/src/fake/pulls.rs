@@ -708,7 +708,8 @@ impl State {
             "stack": p.stack.as_ref().map(|(sid, _, size)| json!({"id": sid, "size": size})),
             "stackEntry": p.stack.as_ref().map(|(_, pos, _)| json!({"position": pos})),
             "closingIssuesReferences": {"nodes": p.closes.iter().map(|i| json!({"id": i})).collect::<Vec<_>>()},
-            "commits": {"nodes": [{"commit": {"oid": p.head_oid, "statusCheckRollup": self.rollup(id)}}]},
+            "commits": {"nodes": [{"commit": {"oid": p.head_oid, "committedDate": self.git.commit_date(&p.head_oid),
+                "statusCheckRollup": self.rollup(id)}}]},
             "timelineItems": {"nodes": timeline},
         });
         if let (Some(o), Value::Object(rest)) = (out.as_object_mut(), rest) {

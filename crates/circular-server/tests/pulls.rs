@@ -350,7 +350,13 @@ async fn db_api_pulls_snapshot_watch_and_open(pool: PgPool) -> R {
         matches!(f, WatchFrame::Event { event: AnyEvent::Comment(e) } if e.id() == &comment.id)
     })
     .await;
-    assert_eq!(stored(&env, &pr).await.unwrap().comment_count, 1);
+    let head = stored(&env, &pr).await.unwrap();
+    assert_eq!(head.comment_count, 1);
+    // Who last wrote, and when the head arrived, for For me's turns (D190).
+    let said: Vec<&str> = head.said.iter().map(|s| s.user.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.contains(&carol.as_str()) && said.contains(&env.alice_id.as_str()), "{said:?}");
+    assert!(head.pushed_at.is_some());
     Ok(())
 }
 

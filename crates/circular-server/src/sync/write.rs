@@ -265,17 +265,24 @@ impl SyncEngine {
             let gh = gh.clone();
             let comment_id = comment_id.clone();
             async move {
-                match gh {
+                let subject = match gh {
                     Some(gh) => {
                         // Comments of issues and pull requests outside every workspace aren't
                         // mirrored.
-                        if subject_stored(tx.conn(), &map::comment(&gh).1.subject).await? {
+                        let subject = map::comment(&gh).1.subject;
+                        if subject_stored(tx.conn(), &subject).await? {
                             write_comment(&mut tx, &gh, p).await?;
                         }
+                        Some(subject)
                     }
                     None => {
+                        let held = store::find::<Comment>(tx.conn(), &comment_id).await?;
                         store::remove::<Comment>(&mut tx, &comment_id, p).await?;
+                        held.map(|c| c.spec.subject)
                     }
+                };
+                if let Some(CommentSubject::Pull(pull)) = subject {
+                    super::pulls::update_said(&mut tx, &pull, p).await?;
                 }
                 tx.commit().await
             }
@@ -333,6 +340,9 @@ impl SyncEngine {
                     if !keep.contains(stale.as_str()) {
                         store::remove::<Comment>(&mut tx, &stale, p).await?;
                     }
+                }
+                if let CommentSubject::Pull(pull) = &subject {
+                    super::pulls::update_said(&mut tx, pull, p).await?;
                 }
                 tx.commit().await
             }

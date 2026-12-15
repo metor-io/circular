@@ -43,7 +43,7 @@ fragment PullFields on PullRequest {
   stack { id size } # stacks
   stackEntry { position } # stacks
   closingIssuesReferences(first: 25) { nodes { id } }
-  commits(last: 1) { nodes { commit { oid statusCheckRollup { state
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state
     contexts(first: 100) { totalCount nodes { __typename
       ... on CheckRun { status conclusion isRequired(pullRequestId: $id) }
       ... on StatusContext { state isRequired(pullRequestId: $id) } } } } } } }
@@ -217,6 +217,9 @@ pub struct GhPullCommit {
 #[serde(rename_all = "camelCase")]
 pub struct GhRollupCommit {
     pub oid: String,
+    /// The committer date, the nearest GitHub comes to a push time (D190).
+    #[serde(default)]
+    pub committed_date: Option<DateTime<Utc>>,
     pub status_check_rollup: Option<GhRollup>,
 }
 

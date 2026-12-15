@@ -20,6 +20,8 @@ use crate::object::spec;
 /// Defined once, in the diff module that reads them (plan 16 §5).
 pub use crate::diff::{FileStatus, Hunk, Side};
 
+pub mod attention;
+
 /// How long closed and merged pull requests stay in a replica by default (D149).
 pub const CLOSED_DAYS: u32 = 14;
 
@@ -52,6 +54,10 @@ pub struct PullHead {
     /// How many revisions exist, for "v3".
     #[serde(default)]
     pub revisions: u32,
+    /// When the current head arrived, as near as GitHub says: the later of the head commit's
+    /// committer date and when Circular saw it pushed (D190). `None` until read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<DateTime<Utc>>,
     /// The Markdown files the current revision changes (plan 18), so the Docs section lists
     /// what open pull requests add and change without reading their files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +79,10 @@ pub struct PullHead {
     pub latest_reviews: Vec<ReviewSummary>,
     #[serde(default)]
     pub threads: ThreadSummary,
+    /// When each person last wrote on it, by user: a conversation comment, a review or a
+    /// review comment. For me reads whose turn it is from it (D190).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<Said>,
     /// The head commit's checks and statuses, rolled up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<CheckSummary>,
@@ -171,6 +181,7 @@ impl PullHead {
                 user.into_iter().chain(&r.by)
             }))
             .chain(self.latest_reviews.iter().map(|r| &r.author))
+            .chain(self.said.iter().map(|s| &s.user))
             .chain(&self.merged_by)
             .chain(self.auto_merge.iter().filter_map(|a| a.enabled_by.as_ref()))
     }
@@ -348,6 +359,13 @@ impl ReviewSummary {
         }
         by_author.into_values().collect()
     }
+}
+
+/// When one person last wrote on a pull request (D190).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub user: UserId,
+    pub at: DateTime<Utc>,
 }
 
 /// A submitted review's verdict.

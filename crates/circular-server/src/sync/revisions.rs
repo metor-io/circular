@@ -432,6 +432,12 @@ async fn write_revisions(
         spec.fields.revision = Some(c.id.clone());
         spec.fields.merge_base = Some(c.spec.merge_base.clone());
         spec.fields.docs = circular_types::pull::DocChange::of(&c.spec.files);
+        // A push seen as it happened dates the head better than its commit date, which a
+        // push of older commits predates (D190).
+        let pushed = matches!(c.spec.kind, RevisionKind::Push | RevisionKind::ForcePush);
+        if pushed && c.spec.head == old.spec.fields.head.oid {
+            spec.fields.pushed_at = spec.fields.pushed_at.max(Some(c.spec.observed_at));
+        }
     }
     if spec != old.spec {
         tx.update(&old, &spec, p).await?;
