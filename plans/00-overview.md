@@ -225,7 +225,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D136 | Which files | **A file browser plus pinned folders.** The Docs section browses each workspace repo's tree, read on demand, and any Markdown file in it opens in the live editor. Folders pinned in workspace settings form a curated Docs tree; only pinned files are mirrored and searched (plan 14 decision 2). |
 | D137 | Document saves | **Always through a PR, one per document.** The first save of a document, or creating it, opens a branch `circular/docs/<path>` and a draft PR as the actor. Every later save and autosave of that document commits to the same branch until the PR merges or closes. **Merging happens only on GitHub;** Circular shows the PR and its state. Amends plan 13 §11's checkpoint sketch: saves stay D129's Save, not squashed checkpoints (plan 14 decision 3). Amended by D179 (Edit opens the PR first) and D182 (merging from the PR page). |
 | D138 | Document editor scope | **The description's editor, plus a headings outline and relative links that open documents in Circular.** Tables stay monospace and images show as alt text (plan 14 decision 4). |
-| D139 | Document names | **Pinned folders show documents by their first heading,** with the path on hover. **The repo browser shows file names** (plan 14 decision 5). |
+| D139 | Document names | **Pinned folders show documents by their first heading,** with the path on hover. **The repo browser shows file names** (plan 14 decision 5). *Amended by D187 and D188: the path shows on the row, and the browser is the Docs home's column browser.* |
 | D140 | Document structure changes | **Create, rename, move and delete go through the document's PR,** as commits by the actor. Creating opens the document's branch and PR with the new file (plan 14 decision 6). |
 | D141 | Documents and issues | **Linked through the text only:** Markdown links and issue references. A document lists the issues it links to, and an issue lists the documents that mention it, from the search index (plan 14 decision 7). |
 | D142 | Documents' app permissions | **Added to the main GitHub App:** Contents and Pull requests read and write, and the `push` and `pull_request` events. Documents stay off for an installation until an org owner approves the upgrade (plan 14 decision 8). |
@@ -270,6 +270,11 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D181 | Published and PR text | **A document opens as published, with a switcher** listing its open PRs (`2 open PRs ▾`, an Inspector). Picking one shows that PR's text, editable live on its branch when the user can push. A document only PRs have opens on the first of them. The route holds the PR as `?pr=12` (plan 18). |
 | D182 | Merging documents | **A document's PR state links to Circular's PR page** (`/{slug}/pull/{owner}/{repo}/{n}`); the document page has no merge button. Amends D137's "merging only on GitHub" to "merging from the PR page" (D159, plan 18). |
 | D183 | Issue search | **The issue list's search finds issues only.** Its words search with `is:issue`, and the document hits under the bar (plan 14's GUI notes) are gone: documents are found in the docs view and the palette. Snippets show on one line. |
+| D184 | Instant search | **Local first, server merged, no debounce.** Every keystroke matches the words against the replica at once: titles, keys (`ci#12`) and document paths. The same words go to the server's search with no delay; a request for words the field no longer holds is cancelled and its answer dropped. The server's hits slot in after the local ones, which keep their places, so arriving results only add rows below what the user is looking at (plan 19). Replaces plan 06 §5's debounce (`SEARCH_AFTER`) and the issue list's wait for the server. |
+| D185 | One search | **One bar on Issues, Pull requests and Docs,** with the same filter language (`circular_types::query`), completion and instant behavior; each page's words search only its kind (`is:issue`, `is:pr`, `is:doc`). The ⌘K palette searches all three together with the same primitives (plan 19). |
+| D186 | Filter completion | **Keys, then values from the replica.** Typing a key the page's kind has suggests it; after `key:` the bar suggests that key's words and the replica's names (labels, logins, repos, statuses, milestones, cycles, types). The suggestions are metor's Inspector under the caret, opened without moving anything; arrows move, Tab or Enter takes, Escape closes (plan 19). |
+| D187 | Docs home | **`/{slug}/docs` is a home like Issues and Pull requests:** the shared bar on top, then a section per pinned folder listing its documents flat by title, the path below the folder muted on the row. Documents only open PRs have keep their `In #N` pill. Clicking opens the document (plan 19). Amends plan 14 §6.1's left column. |
+| D188 | Docs browser | **A Browse tab beside Pinned: Finder's columns,** repo › folder › … › file, each level a column, scrolling sideways for deep trees, walked with the arrows; choosing a file opens it. **The tree sidebar is gone from the document page:** its header's path links back to the browser at each folder, and Docs to the home (plan 19). Amends D139's repo browser and plan 14 §6.1. |
 
 ## Plan index and ordering (D51)
 
@@ -293,6 +298,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 16 | [Pull-request review (backend)](16-pr-reviews.md) | 02, 03, 04, 05, 06, 14 |
 | 17 | [Pull-request review (GUI)](17-pr-review-ui.md) | 07, 13, 14, 15, 16 |
 | 18 | [Documents and pull requests](18-docs-and-prs.md) | 13, 14, 16, 17 |
+| 19 | [Instant search and the Docs home](19-search-and-docs-home.md) | 06, 07, 14, 17, 18 |
 
 ## Open questions
 

@@ -206,7 +206,7 @@ tells the GUI whether meaning-based results were possible, so it can say so when
   over items in board order, for instant local filtering.
 - The GUI pattern (plan 07): filter locally on every keystroke; when the query has text, debounce
   and ask the server, then show the server's order with the local filters still applied, so a
-  change that arrives on the stream in between drops out at once.
+  change that arrives on the stream in between drops out at once. *Amended by D184 (plan 19): no debounce; local title matches show at once and the server's hits slot in below them.*
 
 ## 6. Configuration and deployment
 
