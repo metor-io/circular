@@ -320,7 +320,8 @@ impl Live {
             let n = p.spec.number;
             return Err(needs_pull(&format!("#{n} has ended; press Edit to open a new pull request")));
         }
-        let trailers: Vec<String> = users.iter().map(User::co_author).collect();
+        let noreply = github.noreply_domain();
+        let trailers: Vec<String> = users.iter().map(|u| u.co_author(&noreply)).collect();
         let current = read_at(github, &head, branch, path).await?;
         let known = session
             .saving
@@ -748,13 +749,19 @@ mod tests {
             bot: false,
             reviewer: circular_types::pull::ReviewerKind::Human,
         };
-        assert_eq!(user.co_author(), "Co-authored-by: Ana <4242+ana@users.noreply.github.com>");
+        assert_eq!(
+            user.co_author("users.noreply.github.com"),
+            "Co-authored-by: Ana <4242+ana@users.noreply.github.com>"
+        );
         let fake = User {
             avatar_url: "https://avatars.example/ana".into(),
             name: None,
             ..user
         };
-        assert_eq!(fake.co_author(), "Co-authored-by: ana <ana@users.noreply.github.com>");
+        assert_eq!(
+            fake.co_author("users.noreply.ghe.example"),
+            "Co-authored-by: ana <ana@users.noreply.ghe.example>"
+        );
     }
 
     #[test]

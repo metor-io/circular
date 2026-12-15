@@ -1106,7 +1106,7 @@ impl Render for IssueView {
         let path = issue_path(&w.replica, &self.issue);
         let github = path
             .as_ref()
-            .map(|p| format!("https://github.com/{}/{}/issues/{}", p.owner, p.repo, p.number));
+            .map(|p| format!("{}/{}/{}/issues/{}", crate::session::Session::github_url(cx), p.owner, p.repo, p.number));
         let link = issue_route(&self.slug, &w.replica, &self.issue).map(|r| format!("{}{r}", platform::origin()));
         let invalid_meta = matches!(view.issue.meta, circular_types::MetaState::Invalid { .. });
         let closed = view.issue.state != IssueState::Open;

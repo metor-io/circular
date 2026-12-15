@@ -51,6 +51,7 @@ listen = "127.0.0.1:8080"
 database_url = "postgres://…"            # or DATABASE_URL
 event_retention_days = 7                 # D86
 max_body_bytes = 1048576
+max_bulk_issues = 200                    # the most issues one bulk edit may name
 
 [server.github]   # plan 02 §2
 [server.auth]     # plan 03 §2

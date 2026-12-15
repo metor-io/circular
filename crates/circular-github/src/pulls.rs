@@ -40,8 +40,8 @@ fragment PullFields on PullRequest {
   latestReviews(first: 50) { nodes { ...ReviewStamp } }
   mergeQueueEntry { position state enqueuedAt estimatedTimeToMerge }
   autoMergeRequest { mergeMethod enabledAt enabledBy { ...Actor } }
-  stack { id size }
-  stackEntry { position }
+  stack { id size } # stacks
+  stackEntry { position } # stacks
   closingIssuesReferences(first: 25) { nodes { id } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state
     contexts(first: 100) { totalCount nodes { __typename

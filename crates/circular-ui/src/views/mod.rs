@@ -185,7 +185,7 @@ pub fn page(
             if w.status == Status::Loading {
                 return message("Loading…", cx);
             }
-            let url = format!("https://github.com/{}/{}/pull/{}", path.owner, path.repo, path.number);
+            let url = format!("{}/{}/{}/pull/{}", crate::session::Session::github_url(cx), path.owner, path.repo, path.number);
             centered(cx)
                 .child(format!(
                     "{}/{}#{} isn't in this workspace's review repos.",

@@ -62,6 +62,13 @@ pub(super) async fn bulk(
     let mut issues = b.issues;
     let mut seen = std::collections::BTreeSet::new();
     issues.retain(|i| seen.insert(i.clone()));
+    let max = s.limits.max_bulk_issues;
+    if issues.len() > max {
+        return Err(ServerError::api(
+            circular_types::codes::Code::BulkTooLarge,
+            format!("a bulk edit can change at most {max} issues at once, and this one names {}", issues.len()),
+        ));
+    }
     let kind = JobKind::Patch {
         issues,
         patch: Box::new(b.patch),

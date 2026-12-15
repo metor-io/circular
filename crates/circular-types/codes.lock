@@ -28,6 +28,7 @@
 1027 suggestion_ambiguous
 1028 suggestion_left_side
 1029 suggestion_out_of_range
+1030 bulk_too_large
 2001 unauthenticated
 2002 token_expired
 2003 forbidden

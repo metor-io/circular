@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::auth::{Credentials, InstallationToken, TokenCache};
 use crate::error::GitHubError;
+use crate::features::Features;
 use crate::secret::Secret;
 
 /// Retries after the first attempt, for rate limits and server errors.
@@ -50,6 +51,9 @@ pub trait Query {
 pub struct GitHub {
     http: reqwest::Client,
     api: Url,
+    /// `{api}graphql` on github.com; GHES serves REST at `/api/v3/` and GraphQL at `/api/graphql`.
+    graphql: Url,
+    features: Features,
     creds: Credentials,
     tokens: Arc<TokenCache>,
     budget: Arc<RateBudget>,
@@ -120,9 +124,19 @@ impl GitHub {
         if !api.path().ends_with('/') {
             api.set_path(&format!("{}/", api.path()));
         }
+        let graphql = match api.path().strip_suffix("/api/v3/") {
+            Some(base) => {
+                let mut u = api.clone();
+                u.set_path(&format!("{base}/api/graphql"));
+                u
+            }
+            None => api.join("graphql").expect("a relative URL"),
+        };
         Ok(Self {
             http,
             api,
+            graphql,
+            features: Features::default(),
             creds: creds.into(),
             tokens: Arc::default(),
             budget: Arc::default(),
@@ -137,6 +151,27 @@ impl GitHub {
     pub fn with_max_wait(mut self, max: Duration) -> Self {
         self.max_wait = max;
         self
+    }
+
+    /// Sends only the selections `features` allows.
+    #[must_use]
+    pub fn with_features(mut self, features: Features) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// The schema features the client's queries select.
+    pub fn features(&self) -> Features {
+        self.features
+    }
+
+    /// The domain of GitHub's noreply commit addresses: `users.noreply.github.com` for
+    /// `api.github.com`, else `users.noreply.{host}` as GHES uses.
+    pub fn noreply_domain(&self) -> String {
+        match self.api.host_str() {
+            None | Some("api.github.com") => "users.noreply.github.com".to_owned(),
+            Some(host) => format!("users.noreply.{host}"),
+        }
     }
 
     /// The App's id, or `None` in token mode.
@@ -161,8 +196,8 @@ impl GitHub {
         installation: u64,
         vars: &Q::Vars,
     ) -> Result<Q::Data, GitHubError> {
-        let url = self.url("graphql");
-        let body = json!({ "query": Q::TEXT, "variables": vars, "operationName": Q::NAME });
+        let url = self.graphql.clone();
+        let body = json!({ "query": self.features.strip(Q::TEXT), "variables": vars, "operationName": Q::NAME });
         let resp = self
             .authed(installation, Q::NAME, Resource::GraphQl, |token| {
                 self.http.post(url.clone()).bearer_auth(token).json(&body)
@@ -180,8 +215,8 @@ impl GitHub {
         text: &str,
         vars: &Value,
     ) -> Result<T, GitHubError> {
-        let url = self.url("graphql");
-        let body = json!({ "query": text, "variables": vars, "operationName": name });
+        let url = self.graphql.clone();
+        let body = json!({ "query": self.features.strip(text), "variables": vars, "operationName": name });
         let resp = self
             .authed(installation, name, Resource::GraphQl, |token| {
                 self.http.post(url.clone()).bearer_auth(token).json(&body)
@@ -222,8 +257,8 @@ impl GitHub {
         token: &Secret,
         vars: &Q::Vars,
     ) -> Result<Q::Data, GitHubError> {
-        let url = self.url("graphql");
-        let body = json!({ "query": Q::TEXT, "variables": vars, "operationName": Q::NAME });
+        let url = self.graphql.clone();
+        let body = json!({ "query": self.features.strip(Q::TEXT), "variables": vars, "operationName": Q::NAME });
         let key = (Actor::user(token), Resource::GraphQl);
         let resp = self
             .send(Q::NAME, key, || {
@@ -243,7 +278,7 @@ impl GitHub {
         what: &str,
         body: &Value,
     ) -> Result<Value, GitHubError> {
-        let url = self.url("graphql");
+        let url = self.graphql.clone();
         let resp = match writer {
             crate::mutation::Writer::Installation(installation) => {
                 self.authed(installation, what, Resource::GraphQl, |token| {
@@ -759,6 +794,28 @@ mod tests {
 
     use super::*;
     use crate::auth::AppCredentials;
+
+    #[test]
+    fn graphql_url_follows_the_api_root() {
+        let graphql = |api: &str| {
+            let creds = Credentials::Token(Secret::new("t"));
+            GitHub::new(api.parse().unwrap(), creds).unwrap().graphql.to_string()
+        };
+        assert_eq!(graphql("https://api.github.com"), "https://api.github.com/graphql");
+        assert_eq!(graphql("https://ghe.example/api/v3"), "https://ghe.example/api/graphql");
+        assert_eq!(graphql("https://ghe.example/api/v3/"), "https://ghe.example/api/graphql");
+        assert_eq!(graphql("http://127.0.0.1:9/"), "http://127.0.0.1:9/graphql");
+    }
+
+    #[test]
+    fn noreply_domain_follows_the_host() {
+        let noreply = |api: &str| {
+            let creds = Credentials::Token(Secret::new("t"));
+            GitHub::new(api.parse().unwrap(), creds).unwrap().noreply_domain()
+        };
+        assert_eq!(noreply("https://api.github.com"), "users.noreply.github.com");
+        assert_eq!(noreply("https://ghe.example/api/v3"), "users.noreply.ghe.example");
+    }
 
     const KEY: &[u8] = include_bytes!("../tests/fixtures/test-app-key.pem");
 

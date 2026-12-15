@@ -410,19 +410,20 @@ impl SectionText {
 
 impl Reference {
     /// Every issue and file `text`, at `path`, points at, without repeats, outside code fences.
-    pub fn all(text: &str, path: &str) -> Vec<Self> {
+    /// Issue links count when they are on `github_host`, such as `github.com`.
+    pub fn all(text: &str, path: &str, github_host: &str) -> Vec<Self> {
         let mut out = std::collections::BTreeSet::new();
         for (_, line, fenced) in lines(text) {
             if fenced {
                 continue;
             }
-            Self::issues(line, &mut out);
+            Self::issues(line, github_host, &mut out);
             Self::links(line, path, &mut out);
         }
         out.into_iter().collect()
     }
 
-    fn issues(line: &str, out: &mut std::collections::BTreeSet<Self>) {
+    fn issues(line: &str, github_host: &str, out: &mut std::collections::BTreeSet<Self>) {
         let bytes = line.as_bytes();
         for (i, _) in line.match_indices('#') {
             let digits: String = line[i + 1..].chars().take_while(char::is_ascii_digit).collect();
@@ -445,8 +446,9 @@ impl Reference {
                 out.insert(Self::Issue { repo: Some((r.owner, r.repo)), number });
             }
         }
-        for (i, _) in line.match_indices("github.com/") {
-            let rest = &line[i + "github.com/".len()..];
+        let prefix = format!("{github_host}/");
+        for (i, _) in line.match_indices(&prefix) {
+            let rest = &line[i + prefix.len()..];
             let mut parts = rest.splitn(5, '/');
             let (Some(owner), Some(repo), Some(kind), Some(n)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
                 continue;
@@ -537,7 +539,7 @@ mod tests {
         let text = "See #12 and acme/web#3, not a#4 or #0x.\n\
             Also https://github.com/acme/api/issues/9 and [spec](../spec/sync.md#retries).\n\
             [ext](https://x.example/a.md) [img](pic.png)\n```\n#99\n```\n";
-        let refs = Reference::all(text, "docs/design/a.md");
+        let refs = Reference::all(text, "docs/design/a.md", "github.com");
         assert_eq!(
             refs,
             vec![
@@ -547,6 +549,8 @@ mod tests {
                 Reference::File("docs/spec/sync.md".into()),
             ]
         );
+        let ghe = Reference::all("https://ghe.example/acme/api/pull/5 https://github.com/acme/api/issues/9", "a.md", "ghe.example");
+        assert_eq!(ghe, vec![Reference::Issue { repo: Some(("acme".into(), "api".into())), number: 5 }]);
         assert_eq!(Reference::resolve("a.md", "../b.md"), None);
         assert_eq!(Reference::resolve("docs/a.md", "/README.md").as_deref(), Some("README.md"));
     }
