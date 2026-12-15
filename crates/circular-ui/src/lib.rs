@@ -10,11 +10,13 @@
 
 pub mod app;
 pub mod board;
+pub mod complete;
 pub mod keys;
 pub mod layout;
 pub mod platform;
 pub mod review;
 pub mod route;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod timeline;

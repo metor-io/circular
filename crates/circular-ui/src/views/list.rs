@@ -215,6 +215,11 @@ impl IssueList {
         self.sel.focused.as_ref()
     }
 
+    /// The search bar over the list.
+    pub fn bar(&self) -> &Entity<QueryBar> {
+        &self.bar
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }

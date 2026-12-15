@@ -600,6 +600,67 @@ async fn db_ui_keys_palette_chord_and_sheet(pool: PgPool) {
     .await;
 }
 
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_search_is_instant_and_completes_filters(pool: PgPool) {
+    Ui::run(pool, "/metor/issues?view=all", alice, |ui| {
+        let (i1, i2) = (ui.env.i1.0.clone(), ui.env.i2.0.clone());
+        let bug = ui.env.gh.add_label(&ui.env.repo, "bug", "d73a4a");
+        ui.env.gh.set_people_and_labels(&i1, None, &[], &[&bug], None);
+        let rt = ui.runtime.clone();
+        rt.block_on(ui.env.edit_issue(&i1));
+        ui.block(async {
+            ui.env.sync.drain().await.unwrap();
+            ui.env.search.index_now().await.unwrap();
+        });
+        let w = ui.open();
+        ui.live(w);
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+        let bar = w.read_with(&ui.cx, |root, cx| root.list().unwrap().read(cx).bar().clone()).unwrap();
+
+        // Words match titles in the replica as they are typed, before the server answers (D184).
+        bar.update(&mut ui.cx, |bar, cx| {
+            bar.set_text("Seco", cx);
+            assert_eq!(bar.results, Some(vec![IssueId::from(i2.clone())]), "the local hit is there at once");
+            assert!(!bar.search().read(cx).answered(), "with the server's answer still to come");
+        });
+        ui.wait_rows(w, &["# Results 1", &i2]);
+
+        // A word only the bodies have finds nothing locally; the server's hits slot in.
+        bar.update(&mut ui.cx, |bar, cx| {
+            bar.set_text("body", cx);
+            assert_eq!(bar.results, Some(Vec::new()));
+        });
+        ui.wait("the server's hits", |cx| bar.read_with(cx, |b, _| b.results.as_ref().is_some_and(|r| r.len() == 2)));
+        bar.update(&mut ui.cx, |bar, cx| bar.set_text("", cx));
+        ui.wait_rows(w, &["# No status 2", &i1, &i2]);
+
+        // `/`, then a key: the bar suggests the label filter, then the replica's labels.
+        ui.keys(w, "/");
+        ui.cx.simulate_input(w.into(), "lab");
+        ui.wait("the key suggestion", |cx| bar.read_with(cx, |b, _| b.suggestions() == ["label:"]));
+        ui.keys(w, "tab");
+        ui.wait("the label suggestions", |cx| bar.read_with(cx, |b, _| b.text() == "label:" && b.suggestions() == ["none", "bug"]));
+        ui.cx.simulate_input(w.into(), "b");
+        ui.wait("bug alone", |cx| bar.read_with(cx, |b, _| b.suggestions() == ["bug"]));
+        // Enter takes a value; the list filters by it and the route follows.
+        ui.keys(w, "enter");
+        ui.wait("the label taken", |cx| bar.read_with(cx, |b, _| b.text() == "label:bug " && b.suggestions().is_empty()));
+        ui.wait_rows(w, &["# No status 1", &i1]);
+        assert_eq!(ui.route(w).to_string(), "/metor/issues?view=all&q=label%3Abug+");
+        // Escape closes nothing now, and hands the keys back to the page.
+        ui.keys(w, "escape");
+        assert!(w.read_with(&ui.cx, |root, cx| root.list().unwrap().read(cx).bar().read(cx).suggestions().is_empty()).unwrap());
+
+        // The palette searches every kind with the same words.
+        ui.primary(w, "k");
+        ui.cx.simulate_input(w.into(), "Firs");
+        ui.keys(w, "enter");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/issue/metor-io/ci/1");
+    })
+    .await;
+}
 fn root(env: &Env) -> Option<Client> {
     Some(env.root.clone())
 }
@@ -1438,6 +1499,7 @@ async fn db_ui_docs_pull_request_documents_in_the_tree(pool: PgPool) {
         let at = |path: &str, pr: Option<u64>| Route::Docs {
             ws: "metor".parse().unwrap(),
             at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into(), pr }),
+            q: String::new(),
         };
         ui.cx.update(|cx| navigate(at("docs/a.md", Some(13)), cx));
         ui.wait_doc(w, "docs/a.md", |t| t == "# Alpha\n\nFixed.");
@@ -1451,6 +1513,95 @@ async fn db_ui_docs_pull_request_documents_in_the_tree(pool: PgPool) {
     .await;
 }
 
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_docs_home_lists_pinned_documents_and_browses(pool: PgPool) {
+    use circular_types::DocsConfig;
+
+    Ui::run(pool, "/metor/docs", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        ui.env.gh.push_file(&repo, "main", "docs/a.md", "# Alpha\n");
+        ui.env.gh.push_file(&repo, "main", "docs/design/sync.md", "# Sync design\n\nWebhooks first.\n");
+        let u = UpdateWorkspace {
+            docs: Some(DocsConfig { enabled: true, repos: Default::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+            ui.env.search.index_now().await.unwrap();
+        });
+        let w = ui.open();
+        ui.live(w);
+        let docs = |ui: &mut Ui| w.read_with(&ui.cx, |root, _| root.docs().unwrap().clone()).unwrap();
+        let rows = |ui: &mut Ui| w.read_with(&ui.cx, |root, cx| root.docs().map(|d| d.read(cx).home_rows(cx)).unwrap_or_default()).unwrap();
+        let row = |title: &str, place: &str| (title.to_owned(), place.to_owned());
+
+        // Pinned lists the pinned folder's documents by title, each with its path below it
+        // (D187).
+        ui.wait("the pinned documents", |cx| {
+            w.read_with(cx, |root, cx| root.docs().is_some_and(|d| d.read(cx).home_rows(cx).len() == 2)).unwrap()
+        });
+        assert_eq!(rows(ui), [row("Alpha", "a.md"), row("Sync design", "design/sync.md")]);
+        let sections = docs(ui).read_with(&ui.cx, |d, cx| d.sections(cx).into_iter().map(|s| s.label).collect::<Vec<_>>());
+        assert_eq!(sections, ["docs/"]);
+
+        // The bar finds documents by title at once, by text when the server answers.
+        let bar = docs(ui).read_with(&ui.cx, |d, _| d.bar().clone());
+        bar.update(&mut ui.cx, |bar, cx| bar.set_text("sync", cx));
+        assert_eq!(rows(ui), [row("Sync design", "docs/design/sync.md")]);
+        bar.update(&mut ui.cx, |bar, cx| bar.set_text("webhooks", cx));
+        ui.wait("the text hit", |cx| {
+            w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).home_rows(cx).len() == 1).unwrap()
+        });
+        bar.update(&mut ui.cx, |bar, cx| bar.set_text("", cx));
+
+        // Browse is Finder's columns; the arrows walk into a nested folder and Enter opens the
+        // file (D188).
+        ui.keys(w, "2");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/docs/metor-io/ci");
+        let columns = |ui: &mut Ui| docs(ui).read_with(&ui.cx, |d, cx| d.browser(cx));
+        let names = |c: &[(String, bool)]| c.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        ui.wait("the repo's root", |cx| {
+            w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).browser(cx).get(1).is_some_and(|c| !c.is_empty())).unwrap()
+        });
+        assert_eq!(columns(ui)[0], [("metor-io/ci".to_owned(), true)]);
+        assert!(names(&columns(ui)[1]).contains(&"docs".to_owned()));
+        // Right goes into the repo, Down to docs/, whose column opens.
+        let first_docs = names(&columns(ui)[1]).iter().position(|n| n == "docs").unwrap();
+        ui.keys(w, "right");
+        for _ in 0..first_docs {
+            ui.keys(w, "down");
+        }
+        ui.wait("docs/ open", |cx| {
+            w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).browser(cx).get(2).is_some_and(|c| !c.is_empty())).unwrap()
+        });
+        // Folders list first.
+        assert_eq!(names(&columns(ui)[2]), ["design", "a.md"]);
+        ui.keys(w, "right");
+        ui.wait("design/ open", |cx| {
+            w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).browser(cx).get(3).is_some_and(|c| !c.is_empty())).unwrap()
+        });
+        assert_eq!(ui.route(w).to_string(), "/metor/docs/metor-io/ci/docs/design");
+        assert_eq!(columns(ui)[3], [("sync.md".to_owned(), false)]);
+        ui.keys(w, "right");
+        assert_eq!(columns(ui)[3], [("sync.md".to_owned(), true)]);
+        ui.keys(w, "enter");
+        ui.wait_doc(w, "docs/design/sync.md", |t| t.starts_with("# Sync design"));
+
+        // The document's path links back to the browser at its folder; Docs goes home.
+        ui.cx.update(|cx| navigate(Route::from("/metor/docs/metor-io/ci/docs/design"), cx));
+        ui.wait("the browser again", |cx| {
+            w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).file().is_none()).unwrap()
+        });
+        assert_eq!(docs(ui).read_with(&ui.cx, |d, _| d.tab()), circular_ui::views::docs::Tab::Browse);
+        ui.keys(w, "1");
+        ui.cx.run_until_parked();
+        assert_eq!(ui.route(w).to_string(), "/metor/docs");
+    })
+    .await;
+}
 #[sqlx::test(migrations = false)]
 async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
     use circular_types::DocsConfig;
@@ -1488,6 +1639,7 @@ async fn db_ui_docs_spelling_fixes_and_learns_words(pool: PgPool) {
         let in_pull = Route::Docs {
             ws: "metor".parse().unwrap(),
             at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: "docs/notes.md".into(), pr: Some(pull.number) }),
+            q: String::new(),
         };
         ui.cx.update(|cx| navigate(in_pull, cx));
         ui.wait("the pull request's text", |cx| w.read_with(cx, |root, cx| root.docs().unwrap().read(cx).pr() == Some(pull.number)).unwrap());
@@ -1557,6 +1709,7 @@ async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
         let at = |path: &str| Route::Docs {
             ws: "metor".parse().unwrap(),
             at: Some(circular_ui::route::DocPath { owner: ORG.into(), repo: "ci".into(), path: path.into(), pr: None }),
+            q: String::new(),
         };
         ui.cx.update(|cx| navigate(at("docs/a.md"), cx));
         ui.wait_doc(w, "docs/a.md", |t| t == A.trim_end());

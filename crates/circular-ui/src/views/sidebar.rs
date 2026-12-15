@@ -173,7 +173,7 @@ pub fn sidebar(
                 "Docs",
                 Icon::Folder,
                 section == Section::Docs,
-                ws_route(|ws| Route::Docs { ws, at: None }),
+                ws_route(Route::docs),
             ))
         })
         // Later plans' views, shown so the shape of the app is clear.

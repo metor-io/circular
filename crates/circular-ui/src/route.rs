@@ -296,10 +296,12 @@ pub enum Route {
         ws: Slug,
         tab: SettingsTab,
     },
-    /// The Docs section (plan 14): the pinned tree, and the file or folder `at` names.
+    /// The Docs section (plan 14, D187, D188): the home's Pinned tab with no `at`, its
+    /// browser at a folder, or a file. `q` is the home's search.
     Docs {
         ws: Slug,
         at: Option<DocPath>,
+        q: String,
     },
     /// Nothing is at this path.
     NotFound(String),
@@ -327,6 +329,11 @@ impl Route {
             view: IssuesView::default(),
             q: String::new(),
         }
+    }
+
+    /// The Docs home in `ws`, on its Pinned tab.
+    pub fn docs(ws: Slug) -> Self {
+        Self::Docs { ws, at: None, q: String::new() }
     }
 
     /// The workspace slug the route is in, if it's a workspace page.
@@ -491,9 +498,10 @@ impl Route {
                     _ => not_found(),
                 }
             }
-            ["docs"] => Self::Docs { ws, at: None },
+            ["docs"] => Self::Docs { ws, at: None, q: param("q").unwrap_or_default().to_string() },
             ["docs", owner, repo, rest @ ..] => Self::Docs {
                 ws,
+                q: param("q").unwrap_or_default().to_string(),
                 at: Some(DocPath {
                     owner: (*owner).to_string(),
                     repo: (*repo).to_string(),
@@ -603,17 +611,28 @@ impl fmt::Display for Route {
                 "" => write!(f, "/{ws}/settings"),
                 s => write!(f, "/{ws}/settings/{s}"),
             },
-            Self::Docs { ws, at: None } => write!(f, "/{ws}/docs"),
-            Self::Docs { ws, at: Some(at) } => {
+            Self::Docs { ws, at: None, q } => {
+                write!(f, "/{ws}/docs")?;
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                if !q.is_empty() {
+                    query.append_pair("q", q);
+                }
+                write_query(f, &query.finish())
+            }
+            Self::Docs { ws, at: Some(at), q } => {
                 write!(f, "/{ws}/docs/{}/{}", at.owner, at.repo)?;
                 for part in at.path.split('/').filter(|p| !p.is_empty()) {
                     let enc: String = form_urlencoded::byte_serialize(part.as_bytes()).collect();
                     write!(f, "/{}", enc.replace('+', "%20"))?;
                 }
-                match at.pr {
-                    Some(n) => write!(f, "?pr={n}"),
-                    None => Ok(()),
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                if let Some(n) = at.pr {
+                    query.append_pair("pr", &n.to_string());
                 }
+                if !q.is_empty() {
+                    query.append_pair("q", q);
+                }
+                write_query(f, &query.finish())
             }
             Self::NotFound(path) => f.write_str(path),
         }
@@ -711,18 +730,27 @@ mod tests {
                 pull: pull(),
                 view: PullView::Changes(ChangesAt { from: Some(Rev::Base), ..ChangesAt::default() }),
             },
-            Route::Docs { ws: ws.clone(), at: None },
+            Route::Docs { ws: ws.clone(), at: None, q: String::new() },
+            Route::Docs { ws: ws.clone(), at: None, q: "sync label:x & y".into() },
             Route::Docs {
                 ws: ws.clone(),
                 at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: String::new(), pr: None }),
+                q: String::new(),
+            },
+            Route::Docs {
+                ws: ws.clone(),
+                at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/design".into(), pr: None }),
+                q: "web".into(),
             },
             Route::Docs {
                 ws,
                 at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/design notes/sync.md".into(), pr: None }),
+                q: String::new(),
             },
             Route::Docs {
                 ws: "metor".parse().unwrap(),
                 at: Some(DocPath { owner: "metor-io".into(), repo: "ci".into(), path: "docs/sync.md".into(), pr: Some(12) }),
+                q: String::new(),
             },
         ];
         for route in routes {

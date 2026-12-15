@@ -26,10 +26,12 @@ pub enum Scope {
     Pull,
     /// A pull request's Changes: the diff and its file tree (plan 17 §9.1).
     Changes,
+    /// The Docs home: its lists and its browser (D187, D188).
+    Docs,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 8] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue, Self::Pulls, Self::Pull, Self::Changes];
+    pub const ALL: [Scope; 9] = [Self::Global, Self::List, Self::Board, Self::Timeline, Self::Issue, Self::Pulls, Self::Pull, Self::Changes, Self::Docs];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -41,6 +43,7 @@ impl Scope {
             Self::Pulls => "Pull requests",
             Self::Pull => "Pull request",
             Self::Changes => "Changes",
+            Self::Docs => "Docs",
         }
     }
 }
@@ -195,7 +198,7 @@ impl Binding {
 
 use Action as A;
 use Mod::{Alt as O, None as N, Primary as P, Shift as S};
-use Scope::{Board as B, Changes as D, Global as G, Issue as I, List as L, Pull as R, Pulls as Q, Timeline as T};
+use Scope::{Board as B, Changes as D, Docs as H, Global as G, Issue as I, List as L, Pull as R, Pulls as Q, Timeline as T};
 
 /// Every binding, in the order the sheet lists them.
 pub const BINDINGS: &[Binding] = &[
@@ -319,6 +322,14 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(&["v"], N, D, "Viewed, then the next unviewed file", A::Viewed),
     Binding::new(&["x"], N, D, "Resolve or unresolve the thread", A::Resolve),
     Binding::new(&["escape"], N, D, "Clear the range, or close find", A::Close),
+    Binding::new(&["/"], N, H, "Search documents", A::FocusQuery),
+    Binding::new(&["j", "down"], N, H, "Next document", A::Next),
+    Binding::new(&["k", "up"], N, H, "Previous document", A::Previous),
+    Binding::new(&["left"], N, H, "Out to the folder", A::Left),
+    Binding::new(&["right"], N, H, "Into the folder", A::Right),
+    Binding::new(&["enter"], N, H, "Open", A::Open),
+    Binding::new(&["1"], N, H, "Pinned", A::Tab(0)),
+    Binding::new(&["2"], N, H, "Browse", A::Tab(1)),
 ];
 
 /// The action `ks` presses in `scope`.

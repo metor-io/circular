@@ -1,5 +1,6 @@
-//! The Docs section (plan 14 §6, plan 18): the pinned tree and the browser on the left, and
-//! the open document, with its outline and linked issues on the right.
+//! The Docs section (plan 14 §6, plan 18, D187, D188): the home, with its search, pinned
+//! documents and column browser, and the open document, with its outline and linked issues on
+//! the right.
 //!
 //! A document is a Markdown file in one of the workspace's docs repos. Only those under a
 //! pinned folder are mirrored, listed by title and searched (D139); any other opens from the
@@ -16,10 +17,9 @@ use circular_types::api::{EntryKind, FileRead, TreeEntry};
 use circular_types::document::{Heading, REVIEW_PREFIX, Reference};
 use circular_types::live::{CheckState, Target};
 use circular_types::pull::{Mergeable, PullHead, PullState, ReviewDecision};
-use circular_types::{DocsConfig, Document, DocumentId, IssueId, RepoId, Role, Slug};
+use circular_types::{Document, DocumentId, IssueId, RepoId, Role, Slug};
 use gpui::{
-    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
@@ -32,12 +32,18 @@ use crate::app::{History, navigate, navigate_with};
 use crate::platform;
 use crate::route::{DocPath, IssuePath, PullView, Route};
 use crate::session::Session;
-use crate::settings::{DOCS_TREE_WIDTH, Settings};
-use crate::views::common::{Ease, SMALL, TEXT, draft_mark, icon_action, page_bar, release_outside};
+use crate::settings::Settings;
+use crate::views::common::{Ease, SMALL, TEXT, icon_action, page_bar, release_outside};
 use crate::views::list::{issue_path, issue_route};
 use crate::views::live_text::{KeyOutcome, LiveText};
+use crate::search::Scope;
 use crate::views::menu::{self, Choice, Kind, Pick};
+use crate::views::query::{QueryBar, QueryEvent};
 use crate::workspace::WorkspaceState;
+
+mod home;
+
+pub use home::{HomeRow, HomeSection, RowKind, Tab};
 
 /// The width of the outline column.
 const OUTLINE_WIDTH: f32 = 240.0;
@@ -101,8 +107,17 @@ pub struct DocsView {
     /// first snapshot, so the route is followed again when the workspace changes.
     unresolved: bool,
     listings: HashMap<(RepoId, String), Listing>,
-    /// Folders open in the browser, a repo's root as the empty path.
-    open: HashSet<(RepoId, String)>,
+    /// The home's search bar (D187): documents only.
+    bar: Entity<QueryBar>,
+    /// The home's row the keys last moved to, on Pinned or the search's results.
+    cursor: Option<usize>,
+    /// The browser's selection (D188): a file or folder of a repo, the repo itself as the
+    /// empty path.
+    selected: Option<(RepoId, String)>,
+    /// The browser's columns, which scroll sideways for deep trees.
+    columns: ScrollHandle,
+    /// Where the browser last was, which the Browse tab returns to.
+    last_browse: Option<DocPath>,
     page: Option<Page>,
     pending: Vec<Pending>,
     /// Files deleted in a pull request, listed struck through until it merges.
@@ -115,17 +130,21 @@ pub struct DocsView {
     opening: Option<(RepoId, String)>,
     /// The outline column sliding open or shut, with the issue's properties column.
     outline: Ease,
-    /// The pinned tree sliding open or shut.
-    tree_open: Ease,
-    /// While the tree's edge is dragged: its width and the pointer's x when the drag began,
-    /// and its width now.
-    tree_drag: Option<(f32, f32, f32)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl DocsView {
-    pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, at: Option<DocPath>, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, at: Option<DocPath>, q: &str, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let placeholder = "Search documents by title or text, or filter: repo:name…";
+        let bar = cx.new(|cx| QueryBar::with_scope(workspace.clone(), q, placeholder, Scope::Docs, home.clone(), cx));
         let subscriptions = vec![
+            cx.subscribe(&bar, |view, _, event: &QueryEvent, cx| match event {
+                QueryEvent::Changed => cx.notify(),
+                QueryEvent::Edited => {
+                    view.cursor = None;
+                    view.follow_text(cx);
+                }
+            }),
             cx.observe(&workspace, |view, _, cx| view.workspace_changed(cx)),
             cx.on_release(|view: &mut Self, cx| {
                 if let Some(page) = &mut view.page {
@@ -140,7 +159,11 @@ impl DocsView {
             at: None,
             unresolved: false,
             listings: HashMap::new(),
-            open: HashSet::new(),
+            bar,
+            cursor: None,
+            selected: None,
+            columns: ScrollHandle::new(),
+            last_browse: None,
             page: None,
             pending: Vec::new(),
             deleted: HashSet::new(),
@@ -148,8 +171,6 @@ impl DocsView {
             edit_next: None,
             opening: None,
             outline: Ease::default(),
-            tree_open: Ease::default(),
-            tree_drag: None,
             _subscriptions: subscriptions,
         };
         view.set_at(at, cx);
@@ -217,7 +238,7 @@ impl DocsView {
     }
 
     /// Follows the route to a file or folder.
-    pub fn set_at(&mut self, at: Option<DocPath>, cx: &mut Context<Self>) {
+    fn set_at(&mut self, at: Option<DocPath>, cx: &mut Context<Self>) {
         if self.at == at && (self.page.is_some() || !at.as_ref().is_some_and(DocPath::is_file)) {
             return;
         }
@@ -233,16 +254,19 @@ impl DocsView {
             }
             self.page = file.map(|(repo, path, pr)| self.open_page(repo, path, pr, cx));
         }
-        if let Some((repo, folder)) = self.folder(cx) {
-            self.load(&repo, &folder, cx);
-            self.open.insert((repo.clone(), String::new()));
-            // The browser opens down to the folder shown.
-            let mut walked = String::new();
-            for part in folder.split('/').filter(|p| !p.is_empty()) {
-                walked = join(&walked, part);
-                self.open.insert((repo.clone(), walked.clone()));
-                self.load(&repo, &walked, cx);
+        // The browser opens down to the folder shown.
+        if self.page.is_none()
+            && let Some((repo, folder)) = self.folder(cx)
+        {
+            // A file the keys chose in this folder stays selected.
+            let kept = self.selected.as_ref().is_some_and(|(r, p)| {
+                r == &repo && !p.is_empty() && parent(p) == folder && Document::is_markdown(p)
+            });
+            if !kept {
+                self.selected = Some((repo.clone(), folder.clone()));
             }
+            self.last_browse = self.at.clone();
+            self.open_folders(&repo, &folder, cx);
         }
         cx.notify();
     }
@@ -486,7 +510,7 @@ impl DocsView {
     /// text, edits (D179). Returns whether it was the view's.
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(page) = &mut self.page else {
-            return false;
+            return self.home_key(event, window, cx);
         };
         let ks = &event.keystroke;
         if primary_modifier(&ks.modifiers) && ks.key == "s" && page.text.joined() {
@@ -797,7 +821,7 @@ impl DocsView {
     fn route_to(&self, repo: &RepoId, path: &str, pr: Option<u64>, cx: &App) -> Option<Route> {
         let r = self.workspace.read(cx).replica.repos.get(repo)?;
         let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: path.to_owned(), pr };
-        Some(Route::Docs { ws: self.slug.clone(), at: Some(at) })
+        Some(Route::Docs { ws: self.slug.clone(), at: Some(at), q: String::new() })
     }
 
     /// Opens an Inspector that asks for text: typing offers `action` on what was typed, and
@@ -993,260 +1017,28 @@ impl DocsView {
 
     // Rendering.
 
-    /// The pinned tree, slid open by `open` and as wide as the settings or a drag say, with
-    /// the edge that resizes it.
-    fn render_tree_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let settings = Settings::get(cx);
-        let collapsed = settings.docs_tree_collapsed;
-        let full = self.tree_drag.map_or(settings.docs_tree_width, |(_, _, w)| w);
-        let open = self.tree_open.amount(!collapsed, window, cx);
-        if open == 0.0 {
-            return div().into_any_element();
-        }
-        let tree = self.render_tree(full, cx);
-        div()
-            .relative()
-            .flex_none()
-            .h_full()
-            .w(px(full * open))
-            .child(div().size_full().overflow_hidden().child(tree))
-            .when(!collapsed, |column| {
-                column.child(
-                    div()
-                        .id("docs-tree-edge")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(-3.0))
-                        .w(px(6.0))
-                        .cursor_col_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, e: &MouseDownEvent, _, cx| {
-                                view.tree_drag = Some((full, f32::from(e.position.x), full));
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_tree(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme(cx);
-        let w = self.workspace.read(cx);
-        let replica = &w.replica;
-        let Some(docs) = w.docs().cloned() else {
-            return div().into_any_element();
-        };
-        let open_path = self.page.as_ref().map(|p| (p.repo.clone(), p.path.clone()));
-        let mut col = div()
-            .id("docs-tree")
-            .flex_none()
-            .w(px(width))
-            .h_full()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(theme.border_primary)
-            .bg(theme.bg_secondary)
-            .p(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .child(group_heading("Pinned", cx));
-
-        // Pinned: repos, then pinned folders, then documents by title (D139), then those only
-        // open pull requests have (D180).
-        let proposed = replica.pull_documents(&docs);
-        let mut any = false;
-        for (repo, folders) in &docs.repos {
-            let Some(r) = replica.repos.get(repo) else { continue };
-            let mut documents: Vec<&circular_types::Object<Document>> =
-                replica.documents.values().filter(|d| &d.spec.repo == repo).collect();
-            let proposed: Vec<&circular_client::PullDocument> = proposed.iter().filter(|d| &d.repo == repo).collect();
-            let creating: Vec<&Pending> = self.pending.iter().filter(|p| matches!(p, Pending::Create { repo: r, .. } if r == repo)).collect();
-            if documents.is_empty() && creating.is_empty() && proposed.is_empty() {
-                continue;
-            }
-            any = true;
-            col = col.child(tree_label(format!("{}/{}", r.spec.owner, r.spec.name), 0, cx));
-            let mut folders = folders.clone();
-            folders.sort();
-            documents.sort_by_key(|d| d.spec.title.to_lowercase());
-            for folder in folders {
-                let inside = |path: &str| folder.is_empty() || path.starts_with(&format!("{folder}/"));
-                let docs_here: Vec<_> = documents.iter().filter(|d| inside(&d.spec.path)).collect();
-                let proposed_here: Vec<_> = proposed.iter().filter(|d| inside(&d.path)).collect();
-                let new_here: Vec<_> = creating.iter().filter(|p| matches!(p, Pending::Create { folder: f, .. } if inside(&format!("{f}/x")))).collect();
-                if docs_here.is_empty() && new_here.is_empty() && proposed_here.is_empty() {
-                    continue;
-                }
-                let name = if folder.is_empty() { "/".to_owned() } else { format!("{folder}/") };
-                col = col.child(tree_label(name, 1, cx));
-                for d in docs_here {
-                    let key = (repo.clone(), d.spec.path.clone());
-                    let active = open_path.as_ref() == Some(&key);
-                    let struck = self.deleted.contains(&key) || self.pending.iter().any(|p| matches!(p, Pending::Delete { repo: r, path } if r == repo && path == &d.spec.path));
-                    let mark = draft_of(replica, repo, &d.spec.path).and_then(|doc| draft_mark(replica, doc, &theme));
-                    let pulls: Vec<u64> = replica.doc_pulls(repo, &d.spec.path).iter().map(|p| p.spec.number).collect();
-                    let route = self.route_to(repo, &d.spec.path, None, cx);
-                    let id = SharedString::from(format!("pinned-{}", d.id));
-                    col = col.child(
-                        tree_row(id, 2, Icon::Outline, d.spec.title.clone(), active, cx)
-                            .when(struck, |row| row.line_through().text_color(theme.text_tertiary))
-                            .children(mark)
-                            .children(pr_pill(&pulls, cx))
-                            .on_click(move |_, _, cx| {
-                                if let Some(route) = route.clone() {
-                                    navigate(route, cx);
-                                }
-                            }),
-                    );
-                }
-                for d in proposed_here {
-                    let active = open_path.as_ref().is_some_and(|(r, p)| r == repo && p == &d.path);
-                    let mark = draft_of(replica, repo, &d.path).and_then(|doc| draft_mark(replica, doc, &theme));
-                    let route = self.route_to(repo, &d.path, d.pulls.first().copied(), cx);
-                    let id = SharedString::from(format!("proposed-{repo}-{}", d.path));
-                    col = col.child(
-                        tree_row(id, 2, Icon::Outline, stem(&d.path).to_owned(), active, cx)
-                            .children(mark)
-                            .children(pr_pill(&d.pulls, cx))
-                            .on_click(move |_, _, cx| {
-                                if let Some(route) = route.clone() {
-                                    navigate(route, cx);
-                                }
-                            }),
-                    );
-                }
-                for p in new_here {
-                    if let Pending::Create { title, .. } = p {
-                        let id = SharedString::from(format!("creating-{title}"));
-                        col = col.child(tree_row(id, 2, Icon::Outline, title.clone(), false, cx).text_color(theme.text_tertiary));
-                    }
-                }
-            }
-        }
-        if !any {
-            col = col.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(SMALL))
-                    .text_color(theme.text_tertiary)
-                    .child("Nothing is pinned yet. Pin a folder from Browse."),
-            );
-        }
-
-        // Browse: each docs repo, a folder at a time (D139).
-        col = col.child(div().h(px(12.0))).child(group_heading("Browse", cx));
-        let mut repos: Vec<(&RepoId, String, String)> = docs
-            .repos
-            .keys()
-            .filter_map(|id| replica.repos.get(id).map(|r| (id, r.spec.owner.clone(), r.spec.name.clone())))
-            .collect();
-        repos.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-        for (repo, owner, name) in repos {
-            col = self.browse(col, repo, &format!("{owner}/{name}"), "", 0, &docs, open_path.as_ref(), cx);
-        }
-        col.into_any_element()
-    }
-
-    /// The browser's row for `folder` of `repo` and, while it is open, its entries.
-    #[allow(clippy::too_many_arguments)]
-    fn browse(
-        &self,
-        mut col: gpui::Stateful<gpui::Div>,
-        repo: &RepoId,
-        label: &str,
-        folder: &str,
-        depth: usize,
-        docs: &DocsConfig,
-        open_path: Option<&(RepoId, String)>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let theme = theme(cx);
-        let key = (repo.clone(), folder.to_owned());
-        let open = self.open.contains(&key);
-        let pinned = docs.repos.get(repo).is_some_and(|f| f.iter().any(|f| f == folder));
-        let id = SharedString::from(format!("browse-{repo}-{folder}"));
-        let toggle = key.clone();
-        let actions = key.clone();
-        let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
-        col = col.child(
-            tree_row(id, depth, icon, label.to_owned(), false, cx)
-                .when(pinned, |row| row.child(div().flex_none().text_size(px(SMALL)).text_color(theme.text_tertiary).child("Pinned")))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if !view.open.remove(&toggle) {
-                        view.open.insert(toggle.clone());
-                        view.load(&toggle.0, &toggle.1, cx);
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |view, e: &gpui::MouseDownEvent, window, cx| {
-                        view.open_folder_actions(actions.0.clone(), actions.1.clone(), e.position, window, cx);
-                    }),
-                ),
-        );
-        if !open {
-            return col;
-        }
-        match self.listings.get(&key) {
-            None | Some(Listing::Loading) => col.child(tree_note("Loading…", depth + 1, cx)),
-            Some(Listing::Failed(e)) => col.child(tree_note(e, depth + 1, cx)),
-            Some(Listing::Read(entries)) => {
-                for entry in entries {
-                    col = match entry.kind {
-                        EntryKind::Folder => self.browse(col, repo, &entry.name, &entry.path, depth + 1, docs, open_path, cx),
-                        EntryKind::Markdown => {
-                            let active = open_path.is_some_and(|(r, p)| r == repo && p == &entry.path);
-                            let route = self.route_to(repo, &entry.path, None, cx);
-                            let id = SharedString::from(format!("browse-{repo}-{}", entry.path));
-                            col.child(tree_row(id, depth + 1, Icon::Outline, entry.name.clone(), active, cx).on_click(move |_, _, cx| {
-                                if let Some(route) = route.clone() {
-                                    navigate(route, cx);
-                                }
-                            }))
-                        }
-                        EntryKind::File => {
-                            // Other files open on GitHub.
-                            let r = self.workspace.read(cx).replica.repos.get(repo);
-                            let url = r.map(|r| tree_url(&r.spec.owner, &r.spec.name, &entry.path));
-                            let id = SharedString::from(format!("browse-{repo}-{}", entry.path));
-                            col.child(
-                                tree_row(id, depth + 1, Icon::Entity, entry.name.clone(), false, cx)
-                                    .text_color(theme.text_tertiary)
-                                    .on_click(move |_, _, _| {
-                                        if let Some(url) = &url {
-                                            platform::open_tab(url);
-                                        }
-                                    }),
-                            )
-                        }
-                    };
-                }
-                if entries.is_empty() {
-                    col = col.child(tree_note("Empty", depth + 1, cx));
-                }
-                col
-            }
-        }
-    }
-
+    /// The open document's header: its path as links back to the browser (D188), then its
+    /// participants, pull request, switcher and actions.
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let w = self.workspace.read(cx);
-        let collapsed = Settings::get(cx).docs_tree_collapsed;
-        let toggle = icon_action("toggle-docs-tree", Icon::LeftSideBar, if collapsed { "Show the tree" } else { "Hide the tree" }, cx)
-            .on_click(|_, _, cx| Settings::update(cx, |s| s.docs_tree_collapsed = !s.docs_tree_collapsed));
         let Some(at) = &self.at else {
-            let title = div().flex().flex_row().items_center().gap(px(6.0)).child(toggle).child("Docs");
-            return page_bar(title, Vec::new(), cx).into_any_element();
+            return page_bar("Docs", Vec::new(), cx).into_any_element();
         };
-        // The path, each folder a link to it.
-        let mut crumbs: Vec<AnyElement> = Vec::new();
+        // Docs, then the repo and each folder, each opening the browser there.
+        let home = {
+            let ws = self.slug.clone();
+            div()
+                .id("crumb-docs")
+                .flex_none()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme.text_primary))
+                .on_click(move |_, _, cx| navigate(Route::docs(ws.clone()), cx))
+                .child("Docs")
+                .into_any_element()
+        };
+        let mut crumbs: Vec<AnyElement> = vec![home];
         let mut walked = String::new();
         let parts: Vec<&str> = std::iter::once("").chain(at.path.split('/').filter(|p| !p.is_empty())).collect();
         for (ix, part) in parts.iter().enumerate() {
@@ -1255,9 +1047,7 @@ impl DocsView {
             let label = if part.is_empty() { format!("{}/{}", at.owner, at.repo) } else { (*part).to_owned() };
             let to = DocPath { path: walked.clone(), pr: None, ..at.clone() };
             let ws = self.slug.clone();
-            if ix > 0 {
-                crumbs.push(div().flex_none().text_color(theme.text_tertiary).child("/").into_any_element());
-            }
+            crumbs.push(div().flex_none().text_color(theme.text_tertiary).child("›").into_any_element());
             crumbs.push(
                 div()
                     .id(("crumb", ix))
@@ -1266,13 +1056,13 @@ impl DocsView {
                     .when(!last, |c| {
                         c.cursor_pointer()
                             .hover(|s| s.text_color(theme.text_primary))
-                            .on_click(move |_, _, cx| navigate(Route::Docs { ws: ws.clone(), at: Some(to.clone()) }, cx))
+                            .on_click(move |_, _, cx| navigate(Route::Docs { ws: ws.clone(), at: Some(to.clone()), q: String::new() }, cx))
                     })
                     .child(label)
                     .into_any_element(),
             );
         }
-        let title = div().flex().flex_row().items_center().gap(px(6.0)).min_w_0().text_size(px(TEXT)).child(toggle).children(crumbs);
+        let title = div().flex().flex_row().items_center().gap(px(6.0)).min_w_0().text_size(px(TEXT)).children(crumbs);
         let mut controls: Vec<AnyElement> = Vec::new();
         if let Some(page) = &self.page {
             let participants = page.text.participants(cx);
@@ -1362,64 +1152,8 @@ impl DocsView {
                     .on_click(|_, _, cx| Settings::update(cx, |s| s.properties_collapsed = !s.properties_collapsed))
                     .into_any_element(),
             );
-        } else if let Some((repo, folder)) = self.folder(cx) {
-            controls.push(
-                header_link("new-document", "New document".to_owned(), cx)
-                    .on_click(cx.listener(move |view, e: &gpui::ClickEvent, window, cx| {
-                        view.new_document(Some((repo.clone(), folder.clone())), Some(e.position()), window, cx);
-                    }))
-                    .into_any_element(),
-            );
         }
         page_bar(title, controls, cx).into_any_element()
-    }
-
-    /// A folder's page: its entries, as the browser lists them.
-    fn render_folder(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme(cx);
-        let Some((repo, folder)) = self.folder(cx) else {
-            return crate::views::message("That repository isn't one of this workspace's docs repositories.", cx);
-        };
-        let rows: Vec<AnyElement> = match self.listings.get(&(repo.clone(), folder.clone())) {
-            None | Some(Listing::Loading) => vec![div().text_color(theme.text_tertiary).child("Loading…").into_any_element()],
-            Some(Listing::Failed(e)) => vec![div().text_color(theme.state_color(StateTone::Failure)).child(e.clone()).into_any_element()],
-            Some(Listing::Read(entries)) if entries.is_empty() => {
-                vec![div().text_color(theme.text_tertiary).child("This folder is empty.").into_any_element()]
-            }
-            Some(Listing::Read(entries)) => entries
-                .iter()
-                .map(|entry| {
-                    let id = SharedString::from(format!("entry-{}", entry.path));
-                    let (icon, muted) = match entry.kind {
-                        EntryKind::Folder => (Icon::Folder, false),
-                        EntryKind::Markdown => (Icon::Outline, false),
-                        EntryKind::File => (Icon::Entity, true),
-                    };
-                    let route = self.route_to(&repo, &entry.path, None, cx);
-                    let url = self.workspace.read(cx).replica.repos.get(&repo).map(|r| tree_url(&r.spec.owner, &r.spec.name, &entry.path));
-                    let kind = entry.kind;
-                    tree_row(id, 0, icon, entry.name.clone(), false, cx)
-                        .when(muted, |r| r.text_color(theme.text_tertiary))
-                        .on_click(move |_, _, cx| match (kind, &route, &url) {
-                            (EntryKind::File, _, Some(url)) => platform::open_tab(url),
-                            (_, Some(route), _) => navigate(route.clone(), cx),
-                            _ => {}
-                        })
-                        .into_any_element()
-                })
-                .collect(),
-        };
-        div()
-            .id("docs-folder")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(div().w_full().max_w(px(760.0)).px(px(48.0)).py(px(28.0)).flex().flex_col().gap(px(1.0)).children(rows))
-            .into_any_element()
     }
 
     fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1584,11 +1318,7 @@ impl DocsView {
             let off = "Documents are off for this workspace. Turn them on in the workspace's settings.";
             return crate::views::message(off, cx);
         }
-        match &self.at {
-            None => crate::views::message("Open a document from the pinned tree, or browse a repository.", cx),
-            Some(at) if at.is_file() => self.render_page(window, cx),
-            Some(_) => self.render_folder(cx),
-        }
+        self.render_page(window, cx)
     }
 }
 
@@ -1607,6 +1337,10 @@ impl TextFieldHost for DocsView {
 
 impl Render for DocsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = self.overlay.clone().map(IntoElement::into_any_element);
+        if self.page.is_none() {
+            return div().relative().size_full().child(self.render_home(cx)).children(overlay);
+        }
         // An edit ends when the editor loses focus, keeping what was typed.
         if let Some(page) = &mut self.page
             && page.editing
@@ -1624,7 +1358,6 @@ impl Render for DocsView {
             });
         }
         let header = self.render_header(cx);
-        let tree = self.render_tree_column(window, cx);
         let body = self.render_body(window, cx);
         let pill = self.page.as_ref().and_then(|page| {
             let view = cx.entity().downgrade();
@@ -1635,29 +1368,13 @@ impl Render for DocsView {
                 cx,
             )
         });
-        let overlay = self.overlay.clone().map(IntoElement::into_any_element);
         div()
             .relative()
             .size_full()
             .flex()
-            .flex_row()
-            .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, _, cx| {
-                if let Some((width, from, _)) = view.tree_drag {
-                    let now = (width + f32::from(e.position.x) - from).clamp(*DOCS_TREE_WIDTH.start(), *DOCS_TREE_WIDTH.end());
-                    view.tree_drag = Some((width, from, now));
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if let Some((_, _, width)) = view.tree_drag.take() {
-                        Settings::update(cx, |s| s.docs_tree_width = width);
-                    }
-                }),
-            )
-            .child(tree)
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().flex().flex_row().child(body)))
+            .flex_col()
+            .child(header)
+            .child(div().flex_1().min_h_0().flex().flex_row().child(body))
             .children(pill)
             .children(overlay)
     }
@@ -1758,7 +1475,7 @@ pub fn document_route(slug: &Slug, replica: &Replica, id: &DocumentId) -> Option
     let d = replica.documents.get(id)?;
     let r = replica.repos.get(&d.spec.repo)?;
     let at = DocPath { owner: r.spec.owner.clone(), repo: r.spec.name.clone(), path: d.spec.path.clone(), pr: None };
-    Some(Route::Docs { ws: slug.clone(), at: Some(at) })
+    Some(Route::Docs { ws: slug.clone(), at: Some(at), q: String::new() })
 }
 
 /// The folder `path` is in; empty for the repo's root.
@@ -1812,22 +1529,6 @@ fn tree_url(owner: &str, name: &str, path: &str) -> String {
 fn group_heading(text: &'static str, cx: &App) -> gpui::Div {
     let theme = theme(cx);
     div().px(px(8.0)).pt(px(4.0)).pb(px(2.0)).text_size(px(SMALL)).text_color(theme.text_tertiary).child(text)
-}
-
-fn tree_label(text: String, depth: usize, cx: &App) -> gpui::Div {
-    let theme = theme(cx);
-    div()
-        .pl(px(8.0 + 12.0 * depth as f32))
-        .pr(px(8.0))
-        .h(px(24.0))
-        .flex()
-        .items_center()
-        .text_size(px(SMALL))
-        .text_color(theme.text_secondary)
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .child(text)
 }
 
 fn tree_note(text: &str, depth: usize, cx: &App) -> gpui::Div {

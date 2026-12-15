@@ -20,6 +20,7 @@ use crate::session::{Handoff, Session};
 use crate::settings::{SIDEBAR_WIDTH, Settings};
 use crate::views;
 use crate::keys::{self, Action, Scope};
+use crate::search::{self, Search};
 use crate::views::palette::{self, Command};
 use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::views::account::AccountPage;
@@ -757,18 +758,18 @@ impl Root {
     /// Keeps the Docs section in step with the route, as [`sync_board`](Self::sync_board) does
     /// the board.
     fn sync_docs(&mut self, cx: &mut Context<Self>) {
-        let (Some(workspace), Route::Docs { ws, at }) = (self.workspace.clone(), &self.route) else {
+        let (Some(workspace), Route::Docs { ws, at, q }) = (self.workspace.clone(), &self.route) else {
             return;
         };
         if let Some(docs) = &self.docs
             && docs.read(cx).slug() == ws
         {
-            let at = at.clone();
-            docs.update(cx, |d, cx| d.set_at(at, cx));
+            let (at, q) = (at.clone(), q.clone());
+            docs.update(cx, |d, cx| d.set_route(at, &q, cx));
             return;
         }
-        let (slug, at, home) = (ws.clone(), at.clone(), self.focus.clone());
-        self.docs = Some(cx.new(|cx| DocsView::new(workspace, slug, at, home, cx)));
+        let (slug, at, q, home) = (ws.clone(), at.clone(), q.clone(), self.focus.clone());
+        self.docs = Some(cx.new(|cx| DocsView::new(workspace, slug, at, &q, home, cx)));
     }
 
     /// Opens a pinned document, then scrolls it to `section`'s offset.
@@ -1035,10 +1036,12 @@ impl Root {
         let run: palette::Run = Arc::new(move |command, window, cx| {
             root.update(cx, |root, cx| root.run(command, window, cx)).ok();
         });
+        let search = self.workspace.clone().map(|w| cx.new(|cx| Search::new(w, search::Scope::All, cx)));
         let rows = palette::rows(
             &palette::Context {
                 slug: self.route.workspace(),
                 workspace: self.workspace.as_ref(),
+                search: search.as_ref(),
                 session: Session::get(cx),
                 has_target,
                 has_issue: self.peek.is_some() || self.issue.is_some(),
@@ -1108,7 +1111,7 @@ impl Root {
                     let Some(slug) = self.route.workspace().cloned() else {
                         return;
                     };
-                    navigate(Route::Docs { ws: slug, at: None }, cx);
+                    navigate(Route::docs(slug), cx);
                 }
                 if let Some(docs) = self.docs.clone() {
                     docs.update(cx, |d, cx| d.new_document(None, None, window, cx));
@@ -1162,7 +1165,7 @@ impl Root {
                     q: String::new(),
                 },
             ),
-            go("d", "Docs", Route::Docs { ws: slug.clone(), at: None }),
+            go("d", "Docs", Route::docs(slug.clone())),
             go(
                 "p",
                 "Pull requests",

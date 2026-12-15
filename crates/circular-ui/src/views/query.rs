@@ -1,27 +1,44 @@
-//! The query bar the list and the board share (plan 07 §5.4, plan 08 §11): the field, the query
-//! resolved against the replica per keystroke, and the server's search for its text.
+//! The search bar the Issues, Pull requests and Docs pages share (D184–D186), and the list's
+//! board and timeline with them: the field, the query resolved against the replica per
+//! keystroke, the instant [`Search`] for its words, and completion of its filters.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
 
-use circular_types::IssueId;
 use circular_types::query::{Query, QueryError, Resolved};
+use circular_types::{DocumentId, IssueId, PullId};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels, Point, Render,
-    Subscription, Task, Window, div, prelude::*, px,
+    Subscription, Window, div, prelude::*, px,
 };
-use metor_gpui::{CONTROL_RADIUS, Icon, StateTone, TextField, TextFieldHost, theme};
+use metor_gpui::inspector::rows::{CommandRow, InspectorRow, RowAction};
+use metor_gpui::{CONTROL_RADIUS, Icon, Inspector, InspectorMode, Leading, StateTone, TextField, TextFieldHost, theme};
 
+use crate::complete::{self, Kind, Suggestion, Vocab};
 use crate::platform;
-use crate::views::common::{SMALL, fill, release_outside};
+use crate::search::{Hit, Scope, Search};
+use crate::views::common::{SMALL, fill, hex_color, release_outside};
 use crate::workspace::WorkspaceState;
-
-/// How long typing pauses before the text goes to the server's search (D94).
-const SEARCH_AFTER: Duration = Duration::from_millis(250);
 
 /// Opens the page's display options at a point.
 pub type OpenDisplay = Rc<dyn Fn(Option<Point<Pixels>>, &mut Window, &mut App)>;
+
+/// Rows waiting for the suggestions' menu to take them on its next render.
+type NextRows = Rc<RefCell<Option<Vec<Box<dyn InspectorRow>>>>>;
+
+/// The suggestions open under the caret (D186).
+struct Completion {
+    menu: Entity<Inspector>,
+    /// Rows waiting for the menu to take them on its next render.
+    next: NextRows,
+    shown: Vec<Suggestion>,
+    /// The text and caret the suggestions are for.
+    at: (String, usize),
+    /// Whether the arrows moved the selection, which lets Enter take a key.
+    moved: bool,
+}
 
 /// The query field over a page, and what its text currently means.
 pub struct QueryBar {
@@ -30,23 +47,24 @@ pub struct QueryBar {
     home: FocusHandle,
     pub field: TextField,
     focus: FocusHandle,
+    scope: Scope,
+    search: Entity<Search>,
     /// The last query that resolved, kept while the text has an error (plan 07 §5.4).
     pub query: Option<Resolved>,
     pub error: Option<QueryError>,
-    /// The search's hits for the text, best first, once it has answered.
+    /// The issues the words find, local hits first, while there are words.
     pub results: Option<Vec<IssueId>>,
     pub snippets: HashMap<IssueId, String>,
-    /// Whether the server's search could use meaning, not just words.
-    pub semantic: bool,
-    search: Option<Task<()>>,
-    /// Whether the bar is over pull requests: its words search them, with `is:pr`.
-    pulls: bool,
-    /// The pull requests the search found for the words, once it has answered.
-    pub pull_hits: Option<std::collections::HashSet<circular_types::PullId>>,
+    /// The pull requests the words find, while there are words.
+    pub pull_hits: Option<HashSet<PullId>>,
+    /// The documents the words find, local hits first, while there are words.
+    pub doc_hits: Option<Vec<DocumentId>>,
     display: Option<OpenDisplay>,
+    completion: Option<Completion>,
+    /// The text and caret Escape closed the suggestions at; they stay shut until either moves.
+    shut_at: Option<(String, usize)>,
     _subscriptions: Vec<Subscription>,
 }
-
 
 /// What the bar tells its page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +78,10 @@ pub enum QueryEvent {
 impl EventEmitter<QueryEvent> for QueryBar {}
 
 impl QueryBar {
+    /// A bar over issues: the list's, the board's and the timeline's.
     pub fn new(workspace: Entity<WorkspaceState>, q: &str, home: FocusHandle, cx: &mut Context<Self>) -> Self {
-        Self::build(workspace, q, "Filter: status:todo assignee:@me label:bug, or search…", false, home, cx)
+        let placeholder = "Search, or filter: status:todo assignee:@me label:bug…";
+        Self::with_scope(workspace, q, placeholder, Scope::Issues, home, cx)
     }
 
     /// A bar over pull requests (plan 17 §9): its words search pull requests only.
@@ -72,37 +92,48 @@ impl QueryBar {
         home: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(workspace, q, placeholder, true, home, cx)
+        Self::with_scope(workspace, q, placeholder, Scope::Pulls, home, cx)
     }
 
-    fn build(
+    /// A bar over `scope`'s kind, saying `placeholder` while empty.
+    pub fn with_scope(
         workspace: Entity<WorkspaceState>,
         q: &str,
         placeholder: &str,
-        pulls: bool,
+        scope: Scope,
         home: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut field = TextField::new(placeholder, cx);
         fill(&mut field, q);
-        let subscriptions = vec![cx.observe(&workspace, |bar, _, cx| {
-            bar.resolve(cx);
-            cx.emit(QueryEvent::Changed);
-        })];
+        let search = cx.new(|cx| Search::new(workspace.clone(), scope, cx));
+        let subscriptions = vec![
+            cx.observe(&workspace, |bar, _, cx| {
+                bar.resolve(cx);
+                cx.emit(QueryEvent::Changed);
+            }),
+            cx.observe(&search, |bar, _, cx| {
+                bar.collect(cx);
+                cx.emit(QueryEvent::Changed);
+                cx.notify();
+            }),
+        ];
         let mut bar = Self {
             workspace,
             home,
             field,
             focus: cx.focus_handle(),
+            scope,
+            search,
             query: None,
             error: None,
             results: None,
             snippets: HashMap::new(),
-            semantic: true,
-            search: None,
-            pulls,
             pull_hits: None,
+            doc_hits: None,
             display: None,
+            completion: None,
+            shut_at: None,
             _subscriptions: subscriptions,
         };
         bar.requery(cx);
@@ -120,6 +151,11 @@ impl QueryBar {
         &self.field.text
     }
 
+    /// The search behind the bar, for its snippets and sections.
+    pub fn search(&self) -> &Entity<Search> {
+        &self.search
+    }
+
     /// Follows the route's query, if it differs from the field's.
     pub fn set_text(&mut self, q: &str, cx: &mut Context<Self>) {
         if self.field.text != q {
@@ -128,31 +164,47 @@ impl QueryBar {
         }
     }
 
-    /// Re-reads the field: parses, resolves, and searches when there is text.
+    /// Re-reads the field: parses and resolves it, and searches its words at once.
     fn requery(&mut self, cx: &mut Context<Self>) {
         let text = self.field.text.clone();
         self.field.marks.clear();
-        match Query::parse(&text) {
-            Ok(q) => {
-                self.error = None;
-                if q.has_text() && self.pulls {
-                    // Only the words: the page applies the filters itself.
-                    self.schedule_search(format!("is:pr {}", q.text), cx);
-                } else if q.has_text() {
-                    // Issues only: the list has no place for documents or pull requests.
-                    self.schedule_search(format!("is:issue {text}"), cx);
-                } else {
-                    self.search = None;
-                    self.results = None;
-                    self.pull_hits = None;
-                    self.snippets.clear();
-                }
-            }
-            Err(e) => self.error = Some(e),
-        }
+        self.error = Query::parse(&text).err();
+        // The words search even while a filter is half typed (D184).
+        self.search.update(cx, |s, cx| s.set_text(&text, cx));
+        self.collect(cx);
         self.resolve(cx);
         cx.emit(QueryEvent::Changed);
         cx.notify();
+    }
+
+    /// Reads the search's hits into what the pages take.
+    fn collect(&mut self, cx: &App) {
+        let search = self.search.read(cx);
+        if !search.active() {
+            self.results = None;
+            self.pull_hits = None;
+            self.doc_hits = None;
+            self.snippets.clear();
+            return;
+        }
+        let hits = search.hits();
+        match self.scope {
+            Scope::Issues => {
+                self.results = Some(hits.iter().filter_map(|h| if let Hit::Issue(i) = h { Some(i.clone()) } else { None }).collect());
+            }
+            Scope::Pulls => {
+                self.pull_hits = Some(hits.iter().filter_map(|h| if let Hit::Pull(p) = h { Some(p.clone()) } else { None }).collect());
+            }
+            Scope::Docs => {
+                self.doc_hits = Some(hits.iter().filter_map(|h| if let Hit::Doc(d) = h { Some(d.clone()) } else { None }).collect());
+            }
+            Scope::All => {}
+        }
+        self.snippets = search
+            .snippets
+            .iter()
+            .filter_map(|(h, s)| if let Hit::Issue(i) = h { Some((i.clone(), s.clone())) } else { None })
+            .collect();
     }
 
     /// Resolves the field's query against the replica, as it is now.
@@ -184,56 +236,177 @@ impl QueryBar {
         }
     }
 
-    fn schedule_search(&mut self, text: String, cx: &mut Context<Self>) {
-        let (client, ws) = {
-            let w = self.workspace.read(cx);
-            (w.client.clone(), w.id.clone())
-        };
-        let asked = self.field.text.clone();
-        self.search = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SEARCH_AFTER).await;
-            let found = client.search(&ws, &text, Some(200), None).await;
-            let _ = this.update(cx, |bar, cx| {
-                // A stale answer for text the field no longer holds is dropped.
-                if bar.field.text != asked {
-                    return;
-                }
-                match found {
-                    Ok(found) => {
-                        bar.semantic = found.semantic;
-                        bar.snippets = found
-                            .hits
-                            .iter()
-                            .filter_map(|h| {
-                                // One line: a snippet's breaks would spill out of the row.
-                                let text = h.snippet.as_ref()?.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                                Some((h.target.issue()?.clone(), text))
-                            })
-                            .collect();
-                        if bar.pulls {
-                            bar.pull_hits = Some(found.hits.iter().filter_map(|h| h.target.pull().cloned()).collect());
-                            cx.emit(QueryEvent::Changed);
-                            return;
-                        }
-                        bar.results = Some(found.hits.into_iter().filter_map(|h| h.target.issue().cloned()).collect());
-                    }
-                    Err(e) => {
-                        metor_gpui::Toasts::push(StateTone::Failure, format!("Search failed: {e}"), cx);
-                    }
-                }
-                cx.emit(QueryEvent::Changed);
-            });
-        }));
-    }
-
     /// The line under the bar, if any: the query's error, or that search only matched words.
     pub fn note(&self, cx: &App) -> Option<(String, gpui::Hsla)> {
         let theme = theme(cx);
-        match (&self.error, self.results.is_some() && !self.semantic) {
+        let search = self.search.read(cx);
+        match (&self.error, search.answered() && !search.semantic) {
             (Some(e), _) => Some((e.message.clone(), theme.state_color(StateTone::Failure))),
             (None, true) => Some(("Matching words only: the server has no search model.".into(), theme.text_tertiary)),
             _ => None,
         }
+    }
+
+    /// The suggestions shown under the caret, by label.
+    pub fn suggestions(&self) -> Vec<String> {
+        self.completion.as_ref().map_or_else(Vec::new, |c| c.shown.iter().map(|s| s.label.clone()).collect())
+    }
+
+    /// Takes the suggestion labelled `label`, as a click on it does.
+    pub fn take_suggestion(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.completion.as_ref().and_then(|c| c.shown.iter().find(|s| s.label == label)).cloned() else {
+            return false;
+        };
+        self.accept(&s, window, cx);
+        true
+    }
+
+    /// Puts a suggestion in the text, the caret after it, and searches again.
+    fn accept(&mut self, s: &Suggestion, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, caret) = s.apply(&self.field.text);
+        self.field.set_text(text);
+        self.field.cursor = caret;
+        self.field.mark = caret;
+        self.text_field_changed(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Takes the suggestion the menu has selected. Returns whether there was one.
+    fn accept_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(c) = &self.completion else {
+            return false;
+        };
+        let label = c.menu.read(cx).selected_label().map(str::to_owned);
+        let Some(s) = label.and_then(|l| c.shown.iter().find(|s| s.label == l).cloned()) else {
+            return false;
+        };
+        self.accept(&s, window, cx);
+        true
+    }
+
+    /// Keeps the suggestions in step with the text and caret: opened under the caret when there
+    /// are some for the term it ends, changed in place while that term is typed, and closed
+    /// when there are none or the field lets go of the keys.
+    fn sync_completion(&mut self, focused: bool, cx: &mut Context<Self>) {
+        let at = (self.field.text.clone(), self.field.cursor);
+        if !focused || self.field.has_selection() {
+            self.completion = None;
+            return;
+        }
+        if self.completion.as_ref().is_some_and(|c| c.at == at) {
+            return;
+        }
+        if self.shut_at.as_ref() == Some(&at) {
+            self.completion = None;
+            return;
+        }
+        self.shut_at = None;
+        let vocab = Vocab::of(&self.workspace.read(cx).replica);
+        let found = complete::suggest(&at.0, at.1, self.scope, &vocab);
+        let Some(first) = found.first() else {
+            self.completion = None;
+            return;
+        };
+        let rows = self.rows(&found, &vocab, cx);
+        match &mut self.completion {
+            // The same term: the menu stays where it opened.
+            Some(c) if c.shown.first().is_some_and(|s| s.replace.start == first.replace.start) => {
+                *c.next.borrow_mut() = Some(rows);
+                c.shown = found;
+                c.at = at;
+                c.menu.update(cx, |_, cx| cx.notify());
+            }
+            _ => {
+                let next: NextRows = Rc::default();
+                let follow = next.clone();
+                let anchor = self.field.caret_position();
+                let menu = cx.new(|cx| {
+                    let mut menu = Inspector::new(rows, InspectorMode::Anchored(anchor), cx);
+                    menu.set_completion();
+                    menu.follow(Box::new(move |_| follow.borrow_mut().take()));
+                    menu
+                });
+                self.completion = Some(Completion { menu, next, shown: found, at, moved: false });
+            }
+        }
+    }
+
+    /// The menu's rows for `found`: a label's swatch beside it, and a click takes it.
+    fn rows(&self, found: &[Suggestion], vocab: &Vocab, cx: &mut Context<Self>) -> Vec<Box<dyn InspectorRow>> {
+        let theme = theme(cx);
+        found
+            .iter()
+            .map(|s| {
+                let bar = cx.weak_entity();
+                let taken = s.clone();
+                let row = CommandRow::action(
+                    s.label.clone(),
+                    Arc::new(move |window: &mut Window, cx: &mut App| {
+                        let (bar, taken) = (bar.clone(), taken.clone());
+                        // After the click's own handling, which lets go of the field.
+                        window.defer(cx, move |window, cx| {
+                            let _ = bar.update(cx, |bar, cx| bar.accept(&taken, window, cx));
+                        });
+                        RowAction::Handled
+                    }),
+                );
+                let row = match s.kind {
+                    Kind::Value(circular_types::query::Key::Label) => match vocab.label_color(&s.label) {
+                        Some(color) => row.with_leading(Leading::Swatch(hex_color(color))),
+                        None => row,
+                    },
+                    Kind::Value(key) => row.with_tag(format!("{}:", key.name())),
+                    Kind::Key => row.with_leading(Leading::Icon(Icon::Search, theme.text_tertiary)),
+                };
+                Box::new(row) as Box<dyn InspectorRow>
+            })
+            .collect()
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if let Some(c) = &mut self.completion {
+            let value = c.shown.first().is_some_and(|s| matches!(s.kind, Kind::Value(_)));
+            match key {
+                "up" | "down" => {
+                    c.moved = true;
+                    c.menu.update(cx, |m, cx| m.handle_key_down(event, window, cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // Enter takes a value, or a key the arrows chose; a key half typed is a word
+                // to search until then.
+                "tab" | "enter" if key == "tab" || value || c.moved => {
+                    if self.accept_selected(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                "escape" => {
+                    self.shut_at = Some(c.at.clone());
+                    self.completion = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key == "escape" || key == "enter" {
+            self.home.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let before = self.field.text.clone();
+        if self.field.handle_key_down(event, cx) {
+            if self.field.text != before {
+                self.text_field_changed(cx);
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -258,6 +431,7 @@ impl Render for QueryBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let focused = self.focus.is_focused(window);
+        self.sync_completion(focused, cx);
         release_outside(div(), &self.focus)
             .id("query-field")
             .flex()
@@ -273,21 +447,7 @@ impl Render for QueryBar {
             .border_color(if focused { theme.control_active } else { theme.border_primary })
             .bg(theme.bg_secondary)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|bar, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" || event.keystroke.key == "enter" {
-                    bar.home.focus(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                let before = bar.field.text.clone();
-                if bar.field.handle_key_down(event, cx) {
-                    if bar.field.text != before {
-                        bar.text_field_changed(cx);
-                    }
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
+            .on_key_down(cx.listener(|bar, event: &KeyDownEvent, window, cx| bar.on_key(event, window, cx)))
             .on_click(cx.listener(|bar, _, window, cx| bar.focus.focus(window, cx)))
             .child(Icon::Search.svg(12.0, theme.text_tertiary))
             .child(
@@ -315,5 +475,6 @@ impl Render for QueryBar {
                         .child("Display"),
                 )
             })
+            .children(self.completion.as_ref().map(|c| c.menu.clone()))
     }
 }

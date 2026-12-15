@@ -1,26 +1,33 @@
-//! The ⌘K palette's commands (plan 07 §7, D104).
+//! The ⌘K palette's commands (plan 07 §7, D104), and its search (D185).
 //!
 //! The palette is metor-gpui's [`Inspector`](metor_gpui::Inspector), metor-panel's command
-//! palette. Each command is a [`CommandRow`] under a section header. Typing filters them all,
-//! the replica's issue titles included; text that names an issue as `repo#123` shows a jump to
-//! it in their place.
+//! palette. Each command is a [`CommandRow`] under a section header. Typed words search issues,
+//! pull requests and documents together with the bars' [`Search`]: the replica's matches at
+//! once, the server's as they arrive. Text that names an issue as `repo#123` shows a jump to it
+//! first.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use circular_client::Replica;
 use circular_types::{DocumentId, IssueId, Slug};
 use gpui::{AnyElement, App, Entity, Window};
+use metor_gpui::fuzzy::FuzzyMatch;
 use metor_gpui::inspector::rows::{CommandRow, HeaderRow, InspectorRow, RowAction};
 
 use crate::review::{self, GithubLink};
 use crate::route::{IssuesView, MyTab, PullView, PullsTab, Route, SettingsTab};
+use crate::search::{Hit, Search};
 use crate::session::Session;
 use crate::views::fields::Field;
 use crate::views::list::issue_path;
 use crate::workspace::WorkspaceState;
 
 /// What the search field shows before anything is typed.
-const PLACEHOLDER: &str = "Type a command or search issues…";
+const PLACEHOLDER: &str = "Type a command, or search issues, pull requests and docs…";
+
+/// The most hits of each kind the palette lists.
+const HITS: usize = 50;
 
 /// What a palette item does.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +58,8 @@ pub type Run = Arc<dyn Fn(Command, &mut Window, &mut App)>;
 pub struct Context<'a> {
     pub slug: Option<&'a Slug>,
     pub workspace: Option<&'a Entity<WorkspaceState>>,
+    /// The search typed words go to, when a workspace is open.
+    pub search: Option<&'a Entity<Search>>,
     pub session: &'a Session,
     /// Whether there is a selection or an open issue for the property commands.
     pub has_target: bool,
@@ -60,35 +69,31 @@ pub struct Context<'a> {
     pub docs: Option<bool>,
 }
 
-/// The palette's rows: actions on the selection, navigation, workspaces, create, then the
-/// replica's issues, each group under its header.
-pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let mut sections: Vec<(&str, Vec<CommandRow>)> = Vec::new();
-    let mut add = |section: &'static str, row: CommandRow| match sections.last_mut() {
-        Some((name, rows)) if *name == section => rows.push(row),
-        _ => sections.push((section, vec![row])),
-    };
-    let item = |cmd: Command, label: String| command(label, cmd, run);
+/// One command as the palette lists it: its section, label and what it does.
+type Entry = (&'static str, String, Command);
+
+/// The palette's commands: actions on the selection, navigation, workspaces and create.
+fn commands(c: &Context, cx: &App) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut add = |section: &'static str, cmd: Command, label: String| out.push((section, label, cmd));
     if c.has_target {
         for f in Field::ALL {
-            add("Selection", item(Command::Edit(f), format!("Change {}…", f.label().to_lowercase())));
+            add("Selection", Command::Edit(f), format!("Change {}…", f.label().to_lowercase()));
         }
-    }
-    if c.has_target {
-        add("Selection", item(Command::AddToChart, "Add to chart…".into()));
+        add("Selection", Command::AddToChart, "Add to chart…".into());
     }
     if c.has_issue {
-        add("Selection", item(Command::EditDescription, "Edit the description".into()));
+        add("Selection", Command::EditDescription, "Edit the description".into());
     }
     if c.docs == Some(true) {
-        add("Document", item(Command::MoveDocument, "Rename or move the document…".into()));
-        add("Document", item(Command::DeleteDocument, "Delete the document…".into()));
+        add("Document", Command::MoveDocument, "Rename or move the document…".into());
+        add("Document", Command::DeleteDocument, "Delete the document…".into());
     }
     let docs_on = c.workspace.is_some_and(|w| w.read(cx).docs().is_some());
     if let Some(slug) = c.slug {
-        add("Create", item(Command::Create, "Create an issue".into()));
+        add("Create", Command::Create, "Create an issue".into());
         if docs_on {
-            add("Create", item(Command::NewDocument, "New document…".into()));
+            add("Create", Command::NewDocument, "New document…".into());
         }
         for view in IssuesView::ALL {
             let route = Route::Issues {
@@ -96,86 +101,63 @@ pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
                 view,
                 q: String::new(),
             };
-            add("Navigate", item(Command::Go(route), format!("Go to issues: {}", view.label())));
+            add("Navigate", Command::Go(route), format!("Go to issues: {}", view.label()));
         }
         let mine = Route::MyIssues {
             ws: slug.clone(),
             tab: MyTab::Assigned,
         };
-        add("Navigate", item(Command::Go(mine), "Go to my issues".into()));
+        add("Navigate", Command::Go(mine), "Go to my issues".into());
         if c.workspace.is_some_and(|w| w.read(cx).reviews().is_some()) {
             let pulls = Route::Pulls { ws: slug.clone(), tab: PullsTab::Open, q: String::new() };
-            add("Navigate", item(Command::Go(pulls), "Go to pull requests".into()));
+            add("Navigate", Command::Go(pulls), "Go to pull requests".into());
         }
         if docs_on {
-            add("Navigate", item(Command::Go(Route::Docs { ws: slug.clone(), at: None }), "Go to docs".into()));
+            add("Navigate", Command::Go(Route::docs(slug.clone())), "Go to docs".into());
         }
         let settings = Route::WorkspaceSettings {
             ws: slug.clone(),
             tab: SettingsTab::General,
         };
-        add("Navigate", item(Command::Go(settings), "Go to workspace settings".into()));
+        add("Navigate", Command::Go(settings), "Go to workspace settings".into());
     }
-    add("Navigate", item(Command::Go(Route::Account), "Go to account settings".into()));
-    add("Help", item(Command::Shortcuts, "Keyboard shortcuts".into()));
+    add("Navigate", Command::Go(Route::Account), "Go to account settings".into());
+    add("Help", Command::Shortcuts, "Keyboard shortcuts".into());
     if let Some(me) = &c.session.me {
         for w in &me.workspaces {
             if Some(&w.slug) != c.slug {
-                add("Workspaces", item(Command::Go(Route::issues(w.slug.clone())), format!("Switch to {}", w.name)));
+                add("Workspaces", Command::Go(Route::issues(w.slug.clone())), format!("Switch to {}", w.name));
             }
         }
     }
-    if let Some(workspace) = c.workspace {
-        let replica = &workspace.read(cx).replica;
-        let mut issues: Vec<(String, IssueId, String)> = replica
-            .issues
-            .values()
-            .filter_map(|i| {
-                let path = issue_path(replica, &i.id)?;
-                Some((format!("{}#{}", path.repo, path.number), i.id.clone(), i.spec.title.clone()))
-            })
-            .collect();
-        issues.sort();
-        for (key, id, title) in issues {
-            add("Issues", item(Command::Issue(id), title).with_tag(key));
-        }
-        // Pull requests by title, as issues are (plan 17 §2.3): those the replica holds, open
-        // ones and those closed within the window.
-        if let Some(slug) = c.slug {
-            let mut pulls: Vec<(String, Route, String)> = replica
-                .pulls
-                .values()
-                .filter_map(|p| {
-                    let route = review::pull_route(slug, replica, &p.id, PullView::Overview)?;
-                    let repo = replica.repos.get(&p.spec.repo)?;
-                    Some((format!("{}#{}", repo.spec.name, p.spec.number), route, p.spec.title.clone()))
+    out
+}
+
+/// The palette's rows before anything is typed: its commands, each group under its header.
+/// The first header searches what is typed.
+pub fn rows(c: &Context, run: &Run, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let entries = Rc::new(commands(c, cx));
+    let mut out: Vec<Box<dyn InspectorRow>> = Vec::new();
+    let mut section: Option<&str> = None;
+    for (name, label, cmd) in entries.iter() {
+        if section != Some(*name) {
+            section = Some(*name);
+            let header: Box<dyn InspectorRow> = if out.is_empty() {
+                Box::new(Section {
+                    header: HeaderRow::new(*name),
+                    jump: c.workspace.cloned().zip(c.slug.cloned()),
+                    search: c.search.cloned(),
+                    commands: entries.clone(),
+                    run: run.clone(),
                 })
-                .collect();
-            pulls.sort_by(|a, b| a.0.cmp(&b.0));
-            for (key, route, title) in pulls {
-                add("Pull requests", item(Command::Go(route), title).with_tag(key));
-            }
-        }
-        // Pinned documents by title, as issues are (plan 14 §7.4).
-        let mut documents: Vec<(String, DocumentId, String)> =
-            replica.documents.values().map(|d| (d.spec.path.clone(), d.id.clone(), d.spec.title.clone())).collect();
-        documents.sort();
-        for (path, id, title) in documents {
-            add("Documents", item(Command::Document(id, None), title).with_tag(path));
-        }
-    }
-    let workspace = c.workspace.cloned();
-    sections
-        .into_iter()
-        .flat_map(|(name, rows)| {
-            let header = Section {
-                header: HeaderRow::new(name),
-                jump: workspace.clone().zip(c.slug.cloned()).map(|(w, s)| (w, s, run.clone())),
+            } else {
+                Box::new(HeaderRow::new(*name))
             };
-            std::iter::once(Box::new(header) as Box<dyn InspectorRow>)
-                .chain(rows.into_iter().map(|r| Box::new(r) as Box<dyn InspectorRow>))
-        })
-        .collect()
+            out.push(header);
+        }
+        out.push(Box::new(command(label.clone(), cmd.clone(), run)));
+    }
+    out
 }
 
 /// A row that closes the palette and then runs `cmd`. The run waits a frame, so the palette's
@@ -192,11 +174,82 @@ fn command(label: String, cmd: Command, run: &Run) -> CommandRow {
     )
 }
 
-/// A section header that also sets the search's placeholder and, given the workspace, offers
-/// the jump to an issue the query names.
+/// The first section's header, which also sets the search's placeholder and answers what is
+/// typed: a jump to the issue or pull request it names, the commands it matches, and the
+/// search's issues, pull requests and documents.
 struct Section {
     header: HeaderRow,
-    jump: Option<(Entity<WorkspaceState>, Slug, Run)>,
+    jump: Option<(Entity<WorkspaceState>, Slug)>,
+    search: Option<Entity<Search>>,
+    commands: Rc<Vec<Entry>>,
+    run: Run,
+}
+
+impl Section {
+    /// The jump to what `query` names: a pasted GitHub link, or `repo#123`.
+    fn jump_row(&self, query: &str, cx: &App) -> Option<CommandRow> {
+        let (workspace, slug) = self.jump.as_ref()?;
+        let run = &self.run;
+        let replica = &workspace.read(cx).replica;
+        if let Some(link) = GithubLink::parse(query) {
+            // A pasted link opens in Circular when the replica holds it (plan 17 §2.3).
+            let key = format!("{}/{}#{}", link.path.owner, link.path.repo, link.path.number);
+            return Some(match link.route(slug, replica) {
+                Some(route) => command(format!("Open {key}"), Command::Go(route), run),
+                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url()), run),
+            });
+        }
+        if let Some((id, title)) = jump(query, replica) {
+            return Some(command(format!("{} {title}", query.trim()), Command::Issue(id), run));
+        }
+        let (route, title) = jump_pull(query, slug, replica)?;
+        Some(command(format!("{} {title}", query.trim()), Command::Go(route), run))
+    }
+
+    /// The search's hits as rows, a section per kind, each in the search's order.
+    fn hit_rows(&self, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+        let (Some(search), Some((workspace, slug))) = (&self.search, &self.jump) else {
+            return Vec::new();
+        };
+        let search = search.read(cx);
+        let replica = &workspace.read(cx).replica;
+        let run = &self.run;
+        let mut issues = Vec::new();
+        let mut pulls = Vec::new();
+        let mut documents = Vec::new();
+        for hit in search.hits() {
+            match &hit {
+                Hit::Issue(id) if issues.len() < HITS => {
+                    let Some(path) = issue_path(replica, id) else { continue };
+                    let Some(issue) = replica.issues.get(id) else { continue };
+                    let key = format!("{}#{}", path.repo, path.number);
+                    issues.push(command(issue.spec.title.clone(), Command::Issue(id.clone()), run).with_tag(key));
+                }
+                Hit::Pull(id) if pulls.len() < HITS => {
+                    let Some(pull) = replica.pulls.get(id) else { continue };
+                    let Some(route) = review::pull_route(slug, replica, id, PullView::Overview) else { continue };
+                    let key = review::pull_key(replica, &pull.spec);
+                    pulls.push(command(pull.spec.title.clone(), Command::Go(route), run).with_tag(key));
+                }
+                Hit::Doc(id) if documents.len() < HITS => {
+                    let Some(doc) = replica.documents.get(id) else { continue };
+                    let section = search.sections.get(id).copied();
+                    let cmd = Command::Document(id.clone(), section);
+                    documents.push(command(doc.spec.title.clone(), cmd, run).with_tag(doc.spec.path.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<Box<dyn InspectorRow>> = Vec::new();
+        for (name, rows) in [("Issues", issues), ("Pull requests", pulls), ("Documents", documents)] {
+            if rows.is_empty() {
+                continue;
+            }
+            out.push(Box::new(HeaderRow::new(name)));
+            out.extend(rows.into_iter().map(|r| Box::new(r) as Box<dyn InspectorRow>));
+        }
+        out
+    }
 }
 
 impl InspectorRow for Section {
@@ -220,23 +273,49 @@ impl InspectorRow for Section {
         RowAction::Handled
     }
 
+    fn query_revision(&self, cx: &App) -> u64 {
+        self.search.as_ref().map_or(0, |s| s.read(cx).revision)
+    }
+
     fn query_rows(&self, query: &str, _cursor: usize, cx: &mut App) -> Option<Vec<Box<dyn InspectorRow>>> {
-        let (workspace, slug, run) = self.jump.as_ref()?;
-        let replica = &workspace.read(cx).replica;
-        let row = if let Some(link) = GithubLink::parse(query) {
-            // A pasted link opens in Circular when the replica holds it (plan 17 §2.3).
-            let key = format!("{}/{}#{}", link.path.owner, link.path.repo, link.path.number);
-            match link.route(slug, replica) {
-                Some(route) => command(format!("Open {key}"), Command::Go(route), run),
-                None => command(format!("Open {key} on GitHub"), Command::OpenUrl(link.url()), run),
-            }
-        } else if let Some((id, title)) = jump(query, replica) {
-            command(format!("{} {title}", query.trim()), Command::Issue(id), run)
-        } else {
-            let (route, title) = jump_pull(query, slug, replica)?;
-            command(format!("{} {title}", query.trim()), Command::Go(route), run)
+        if let Some(search) = &self.search {
+            search.update(cx, |s, cx| s.set_text(query, cx));
+        }
+        if query.trim().is_empty() {
+            return None;
+        }
+        let mut out: Vec<Box<dyn InspectorRow>> = Vec::new();
+        if let Some(row) = self.jump_row(query, cx) {
+            out.push(Box::new(HeaderRow::new("Jump")));
+            out.push(Box::new(row));
+        }
+        // Commands that hold the words go before the hits; looser matches after them.
+        let lower = query.trim().to_lowercase();
+        let mut matched: Vec<(bool, i32, &Entry)> = self
+            .commands
+            .iter()
+            .filter_map(|e| FuzzyMatch::new(query, &e.1).map(|m| (e.1.to_lowercase().contains(&lower), m.score, e)))
+            .collect();
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let rows = |close: bool| {
+            matched
+                .iter()
+                .filter(move |(c, _, _)| *c == close)
+                .map(|(_, _, (_, label, cmd))| Box::new(command(label.clone(), cmd.clone(), &self.run)) as Box<dyn InspectorRow>)
+                .collect::<Vec<_>>()
         };
-        Some(vec![Box::new(HeaderRow::new("Jump")), Box::new(row)])
+        let close = rows(true);
+        if !close.is_empty() {
+            out.push(Box::new(HeaderRow::new("Commands")));
+            out.extend(close);
+        }
+        out.extend(self.hit_rows(cx));
+        let loose = rows(false);
+        if !loose.is_empty() {
+            out.push(Box::new(HeaderRow::new("More commands")));
+            out.extend(loose);
+        }
+        Some(out)
     }
 }
 
