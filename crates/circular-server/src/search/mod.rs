@@ -67,7 +67,8 @@ macro_rules! subjects_in {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SearchConfig {
-    /// bge-small-en-v1.5's files (D93). Without it, search is full text only.
+    /// bge-small-en-v1.5's files (D93). Without it, search is full text only. `circular serve`
+    /// falls back to `CIRCULAR_MODEL_DIR`, which the dev shell sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_dir: Option<PathBuf>,
 }

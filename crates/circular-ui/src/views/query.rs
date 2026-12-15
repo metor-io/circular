@@ -2,7 +2,7 @@
 //! board and timeline with them: the field, the query resolved against the replica per
 //! keystroke, the instant [`Search`] for its words, and completion of its filters.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use gpui::{
     Subscription, Window, div, prelude::*, px,
 };
 use metor_gpui::inspector::rows::{CommandRow, InspectorRow, RowAction};
-use metor_gpui::{CONTROL_RADIUS, Icon, Inspector, InspectorMode, Leading, StateTone, TextField, TextFieldHost, theme};
+use metor_gpui::{CONTROL_RADIUS, Icon, Inspector, InspectorMode, Leading, TextField, TextFieldHost, theme};
 
 use crate::complete::{self, Kind, Suggestion, Vocab};
 use crate::platform;
@@ -27,6 +27,9 @@ pub type OpenDisplay = Rc<dyn Fn(Option<Point<Pixels>>, &mut Window, &mut App)>;
 
 /// Rows waiting for the suggestions' menu to take them on its next render.
 type NextRows = Rc<RefCell<Option<Vec<Box<dyn InspectorRow>>>>>;
+
+/// How far an Inspector row's text sits from the menu's left edge.
+const COMPLETION_INSET: f32 = 12.0;
 
 /// The suggestions open under the caret (D186).
 struct Completion {
@@ -63,6 +66,8 @@ pub struct QueryBar {
     completion: Option<Completion>,
     /// The text and caret Escape closed the suggestions at; they stay shut until either moves.
     shut_at: Option<(String, usize)>,
+    /// The bar's bounds as last drawn: suggestions open just below them.
+    drawn: Rc<Cell<gpui::Bounds<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -134,6 +139,7 @@ impl QueryBar {
             display: None,
             completion: None,
             shut_at: None,
+            drawn: Rc::default(),
             _subscriptions: subscriptions,
         };
         bar.requery(cx);
@@ -240,8 +246,10 @@ impl QueryBar {
     pub fn note(&self, cx: &App) -> Option<(String, gpui::Hsla)> {
         let theme = theme(cx);
         let search = self.search.read(cx);
+        // Muted: the field marks the error's range in red, and half-typed filters are normal.
         match (&self.error, search.answered() && !search.semantic) {
-            (Some(e), _) => Some((e.message.clone(), theme.state_color(StateTone::Failure))),
+            (Some(e), _) => Some((e.message.clone(), theme.text_tertiary)),
+            (None, _) if search.failed.is_some() => search.failed.clone().map(|f| (f, theme.text_tertiary)),
             (None, true) => Some(("Matching words only: the server has no search model.".into(), theme.text_tertiary)),
             _ => None,
         }
@@ -320,7 +328,12 @@ impl QueryBar {
             _ => {
                 let next: NextRows = Rc::default();
                 let follow = next.clone();
-                let anchor = self.field.caret_position();
+                // Below the bar, the rows' text in line with the start of the term they complete.
+                let bar = self.drawn.get();
+                let anchor = match self.field.position_for_offset(first.replace.start) {
+                    Some(at) => gpui::point(at.x - px(COMPLETION_INSET), bar.bottom() + px(4.0)),
+                    None => self.field.caret_position(),
+                };
                 let menu = cx.new(|cx| {
                     let mut menu = Inspector::new(rows, InspectorMode::Anchored(anchor), cx);
                     menu.set_completion();
@@ -449,6 +462,10 @@ impl Render for QueryBar {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|bar, event: &KeyDownEvent, window, cx| bar.on_key(event, window, cx)))
             .on_click(cx.listener(|bar, _, window, cx| bar.focus.focus(window, cx)))
+            .child({
+                let drawn = self.drawn.clone();
+                gpui::canvas(move |bounds, _, _| drawn.set(bounds), |_, _, _, _| {}).absolute().size_full()
+            })
             .child(Icon::Search.svg(12.0, theme.text_tertiary))
             .child(
                 div()

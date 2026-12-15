@@ -91,7 +91,12 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(path: &PathBuf, web_dir: Option<PathBuf>) -> Result<()> {
-    let config = ServerConfig::load(path)?;
+    let mut config = ServerConfig::load(path)?;
+    // As `DATABASE_URL` stands in for the database: the dev shell points this at the pinned
+    // model, so a local server searches by meaning without naming it in its config.
+    if config.search.model_dir.is_none() {
+        config.search.model_dir = std::env::var_os("CIRCULAR_MODEL_DIR").map(PathBuf::from);
+    }
     let pool = PgPoolOptions::new()
         .max_connections(32)
         .connect(&config.database_url()?)

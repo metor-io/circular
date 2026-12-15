@@ -15,7 +15,6 @@ use circular_types::api::HitTarget;
 use circular_types::query::Query;
 use circular_types::{DocumentId, IssueId, PullId};
 use gpui::{Context, Entity, Subscription, Task};
-use metor_gpui::StateTone;
 
 use crate::workspace::WorkspaceState;
 
@@ -176,6 +175,9 @@ pub struct Search {
     pub sections: HashMap<DocumentId, usize>,
     /// Whether the server's search could use meaning, not just words.
     pub semantic: bool,
+    /// Why the server's last search failed, shown quietly under the bar rather than as a
+    /// toast: typing produces many requests, and one failing is no reason to interrupt.
+    pub failed: Option<String>,
     /// Counts changes, for the palette's rows to follow.
     pub revision: u64,
     request: Option<Task<()>>,
@@ -203,6 +205,7 @@ impl Search {
             snippets: HashMap::new(),
             sections: HashMap::new(),
             semantic: true,
+            failed: None,
             revision: 0,
             request: None,
             _subscription: subscription,
@@ -240,6 +243,7 @@ impl Search {
         if self.words.is_empty() {
             // Dropping the task cancels the request in flight.
             self.request = None;
+            self.failed = None;
             self.server.clear();
             self.snippets.clear();
             self.sections.clear();
@@ -255,7 +259,14 @@ impl Search {
             (w.client.clone(), w.id.clone())
         };
         let asked = self.words.clone();
-        let q = format!("{} {}", self.scope.filter(), asked.join(" "));
+        // Words holding `:` are half-typed filters, which the server would refuse; the replica
+        // still matches them.
+        let plain: Vec<&str> = asked.iter().map(String::as_str).filter(|w| !w.contains(':')).collect();
+        if plain.is_empty() {
+            self.request = None;
+            return;
+        }
+        let q = format!("{} {}", self.scope.filter(), plain.join(" "));
         let scope = self.scope;
         self.request = Some(cx.spawn(async move |this, cx| {
             let found = client.search(&ws, q.trim(), Some(200), None).await;
@@ -267,6 +278,7 @@ impl Search {
                 match found {
                     Ok(found) => {
                         search.semantic = found.semantic;
+                        search.failed = None;
                         let hits: Vec<(Hit, &circular_types::api::SearchHit)> = found
                             .hits
                             .iter()
@@ -295,7 +307,8 @@ impl Search {
                         cx.notify();
                     }
                     Err(e) => {
-                        metor_gpui::Toasts::push(StateTone::Failure, format!("Search failed: {e}"), cx);
+                        search.failed = Some(format!("Search failed: {e}"));
+                        cx.notify();
                     }
                 }
             });
