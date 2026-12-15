@@ -99,6 +99,38 @@ impl Key {
             .find_map(|(n, k)| n.eq_ignore_ascii_case(s).then_some(*k))
     }
 
+    /// Every key, in the order the language's table lists them (plan 06 §2).
+    pub fn all() -> impl Iterator<Item = Key> {
+        Self::ALL.iter().map(|(_, k)| *k)
+    }
+
+    /// The fixed words a key takes, such as `is:`'s `open` and `closed`, for completion
+    /// (D186). Names the workspace holds (labels, logins, repos, statuses) aren't here: the
+    /// completer reads those from the replica.
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Status => &["backlog", "unstarted", "started", "done", "canceled", "none"],
+            Self::Is => &[
+                "open", "closed", "merged", "draft", "blocked", "blocking", "parent", "child", "stale", "issue",
+                "pr", "doc",
+            ],
+            Self::Assignee => &["@me", "none"],
+            Self::Author | Self::ReviewedBy | Self::Involves => &["@me"],
+            Self::Label | Self::Milestone | Self::Estimate => &["none"],
+            Self::Priority => &["urgent", "high", "medium", "low", "none"],
+            Self::Cycle => &["current", "next", "previous", "none"],
+            Self::Start | Self::Target => &["today", "none"],
+            Self::Has => &["estimate", "start", "target", "cycle", "parent", "predecessors", "assignee", "label"],
+            Self::Repo | Self::Parent | Self::Type => &[],
+            Self::State => &["open", "merged", "closed"],
+            Self::Draft | Self::Queue | Self::Stack => &["true", "false"],
+            Self::Review => &["requested", "approved", "changes", "none"],
+            Self::Reviewer => &["@me", "ai", "bot", "human"],
+            Self::Checks => &["failing", "pending", "passing", "none"],
+            Self::Viewed => &["all", "some", "none"],
+        }
+    }
+
     /// The key as written.
     pub fn name(self) -> &'static str {
         Self::ALL

@@ -5446,7 +5446,7 @@ checksum = "60c498609f6455a472b65354048dea21c99d94e1e43f5515ae54f008838155f9"
 [[package]]
 name = "metor-gpui"
 version = "0.14.2"
-source = "git+https://github.com/metor-io/metor?rev=846bffe99818ee7e9adc071b9080dcd99fa7ae9e#846bffe99818ee7e9adc071b9080dcd99fa7ae9e"
+source = "git+https://github.com/metor-io/metor?rev=a398f676891b4a253a0bd5ffccf367e1f352f364#a398f676891b4a253a0bd5ffccf367e1f352f364"
 dependencies = [
  "arborium",
  "arborium-theme",
