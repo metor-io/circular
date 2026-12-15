@@ -385,6 +385,11 @@ impl FakeGitHub {
         t.resolved_by = by.map(str::to_owned);
     }
 
+    /// The thread `comment` is in.
+    pub fn pr_thread_of(&self, comment: &str) -> String {
+        self.lock().pr.comments.get(comment).expect("comment").thread.clone()
+    }
+
     /// Marks a thread outdated, as a push past its lines does.
     pub fn outdate_pr_thread(&self, thread: &str) {
         self.lock().pr.threads.get_mut(thread).expect("thread").outdated = true;

@@ -2218,3 +2218,97 @@ impl Ui {
         }
     }
 }
+
+#[sqlx::test(migrations = false)]
+async fn db_ui_pulls_draft_jump_lands_on_its_card(pool: PgPool) {
+    use circular_client::PullEdit;
+    use circular_types::pull::{ReviewConfig, Side, ThreadSubject};
+    use circular_types::review::NewThread;
+    use circular_ui::review::thread::draft_lines;
+    use circular_ui::route::{IssuePath, PullView};
+    use circular_ui::views::review_bar::ReviewBarEvent;
+
+    Ui::run(pool, "/metor/issues", alice, |ui| {
+        let repo = ui.env.repo.clone();
+        let pr = ui.env.gh.add_pr(&repo, 30, "Many files", "main", "many");
+        let u = UpdateWorkspace {
+            reviews: Some(ReviewConfig { enabled: true, ..ReviewConfig::default() }),
+            ..UpdateWorkspace::default()
+        };
+        ui.block(async {
+            ui.env.root.update_workspace(&ui.env.ws, &u).await.unwrap();
+            ui.env.sync.drain().await.unwrap();
+        });
+        // Forty files of sixty lines: the late ones are diffed only as they're needed.
+        let text: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        let names: Vec<String> = (0..40).map(|i| format!("f{i:02}.rs")).collect();
+        let files: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), Some(text.as_str()))).collect();
+        let (before, after) = ui.env.gh.push_pr(&pr, &files);
+        let payload = ui.env.gh.synchronize_payload(&pr, &before, &after);
+        let rt = ui.runtime.clone();
+        rt.block_on(async {
+            ui.env.deliver("pull_request", payload).await;
+            ui.env.sync.drain().await.unwrap();
+        });
+
+        let path = IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 30 };
+        let changes = Route::Pull { ws: "metor".parse().unwrap(), pull: path, view: PullView::Changes(Default::default()) };
+        let w = ui.open();
+        ui.live(w);
+        ui.cx.update(|cx| navigate(changes.clone(), cx));
+        ui.wait("the pull request page", |cx| w.read_with(cx, |root, _| root.pull().is_some()).unwrap());
+        let pull = w.read_with(&ui.cx, |root, cx| root.pull().unwrap().read(cx).pull().clone()).unwrap();
+        ui.wait("the caller's viewer", |cx| viewed_progress(w, &pull, cx).is_some());
+
+        let draft = |ui: &mut Ui, file: &str, line: u32| {
+            let t = NewThread {
+                path: file.into(),
+                subject: ThreadSubject::Line { side: Side::Right, line, start: None },
+                body: format!("On {file}:{line}"),
+            };
+            w.update(&mut ui.cx, |root, _, cx| {
+                let ws = root.workspace().unwrap().clone();
+                ws.update(cx, |ws, cx| ws.pull_edit(&pull, PullEdit::DraftThread(t), "add a draft", cx));
+            })
+            .unwrap();
+        };
+        let lines = |cx: &TestAppContext| {
+            w.read_with(cx, |root, cx| {
+                let ws = root.workspace().unwrap().read(cx);
+                ws.replica.viewer_of(&pull).map(|v| draft_lines(&v.spec, &ws.replica)).unwrap_or_default()
+            })
+            .unwrap()
+        };
+        draft(ui, "f20.rs", 5);
+        ui.wait("the first draft on GitHub", |cx| lines(cx).iter().any(|d| d.place == "f20.rs:5" && !d.id.starts_with("pending_")));
+        let first = lines(&ui.cx).into_iter().find(|d| d.place == "f20.rs:5").unwrap();
+        ui.env.gh.outdate_pr_thread(&ui.env.gh.pr_thread_of(&first.id));
+        draft(ui, "f38.rs", 50);
+        ui.wait("both drafts, one outdated", |cx| {
+            let l = lines(cx);
+            l.iter().any(|d| d.place == "f20.rs:5 · outdated") && l.iter().any(|d| d.place == "f38.rs:50" && !d.id.starts_with("pending_"))
+        });
+
+        // Each jump lands on its card, under the sticky header: a row or two above it. Going
+        // between them makes each jump move.
+        for place in ["f38.rs:50", "f20.rs:5 · outdated", "f38.rs:50"] {
+            let d = lines(&ui.cx).into_iter().find(|d| d.place == place).unwrap();
+            let bar = w.read_with(&ui.cx, |root, cx| root.pull().unwrap().read(cx).review_bar().clone()).unwrap();
+            ui.cx.update(|cx| bar.update(cx, |_, cx| cx.emit(ReviewBarEvent::Jump(d.clone()))));
+            ui.wait(&format!("the jump to {place}"), |cx| {
+                w.read_with(cx, |root, cx| {
+                    let Some(c) = root.pull().and_then(|p| p.read(cx).changes()) else {
+                        return false;
+                    };
+                    let c = c.read(cx);
+                    match (c.top_row(cx), c.thread_row(&d.thread, cx)) {
+                        (Some(top), Some(card)) => top <= card && card - top <= 2,
+                        _ => false,
+                    }
+                })
+                .unwrap()
+            });
+        }
+    })
+    .await;
+}

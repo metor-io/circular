@@ -124,6 +124,10 @@ pub fn pill_label(drafts: usize) -> String {
 pub struct DraftLine {
     /// The draft comment's id.
     pub id: String,
+    /// The card it shows on in Changes: its own for a new thread, the thread's for a reply.
+    pub thread: ThreadId,
+    /// Whether a push moved the head past its lines: its card sits in the file's Outdated fold.
+    pub outdated: bool,
     pub path: String,
     /// Where it sits, for the jump; `None` for a file comment.
     pub line: Option<LineAt>,
@@ -145,18 +149,31 @@ pub fn draft_lines(viewer: &PullViewer, replica: &Replica) -> Vec<DraftLine> {
             None => first.to_owned(),
         }
     };
-    let at = |path: &str, subject: &ThreadSubject| match subject {
+    // An outdated draft's line is on the commit it was written on, not the head: it goes to
+    // its card rather than to a line.
+    let at = |path: &str, subject: &ThreadSubject, outdated: bool| match subject {
+        ThreadSubject::Line { line, .. } if outdated => (None, format!("{path}:{line} · outdated")),
         ThreadSubject::Line { side, line, .. } => (Some(LineAt { side: *side, line: *line }), format!("{path}:{line}")),
         ThreadSubject::File => (None, path.to_owned()),
     };
     let threads = pending.threads.iter().map(|t| {
-        let (line, place) = at(&t.path, &t.subject);
-        DraftLine { id: t.id.clone(), path: t.path.clone(), line, place, words: words(&t.body) }
+        let (line, place) = at(&t.path, &t.subject, t.outdated);
+        let thread = ThreadId::from(format!("{DRAFT_PREFIX}{}", t.id));
+        DraftLine { id: t.id.clone(), thread, outdated: t.outdated, path: t.path.clone(), line, place, words: words(&t.body) }
     });
     let replies = pending.replies.iter().filter_map(|r| {
         let thread = replica.threads.get(&r.thread)?;
-        let (line, place) = at(&thread.spec.path, &thread.spec.subject);
-        Some(DraftLine { id: r.id.clone(), path: thread.spec.path.clone(), line, place, words: words(&r.body) })
+        let outdated = thread.spec.outdated;
+        let (line, place) = at(&thread.spec.path, &thread.spec.subject, outdated);
+        Some(DraftLine {
+            id: r.id.clone(),
+            thread: r.thread.clone(),
+            outdated,
+            path: thread.spec.path.clone(),
+            line,
+            place,
+            words: words(&r.body),
+        })
     });
     threads.chain(replies).collect()
 }
@@ -419,8 +436,8 @@ pub fn cards(
             path: d.path.clone(),
             subject: d.subject.clone(),
             original: d.subject.clone(),
-            original_commit: None,
-            outdated: false,
+            original_commit: d.original_commit.clone(),
+            outdated: d.outdated,
             resolved: false,
             resolved_by: None,
             comments: Vec::new(),
@@ -580,6 +597,8 @@ mod tests {
             path: "src/lib.rs".into(),
             subject: ThreadSubject::Line { side: Side::Right, line: i as u32 + 1, start: None },
             body: format!("Draft {i}\nmore"),
+            outdated: false,
+            original_commit: None,
         };
         let reply = |i: usize| PendingReply { id: format!("r{i}"), thread: ThreadId::from("t".to_owned()), body: "Reply".into() };
         PullViewer {

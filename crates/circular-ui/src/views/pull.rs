@@ -43,7 +43,7 @@ use crate::views::common::{
 use crate::views::list::{issue_path, issue_route};
 use crate::views::menu::{self, Choice, Kind, Leading, Pick};
 use crate::views::merge::{MergeBar, MergeIssue};
-use crate::views::review_bar::ReviewBar;
+use crate::views::review_bar::{ReviewBar, ReviewBarEvent};
 use crate::workspace::WorkspaceState;
 
 /// Where the view is shown.
@@ -133,7 +133,7 @@ impl PullPage {
         home: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&workspace, |_, _, cx| cx.notify()),
             cx.on_release({
                 let (workspace, pull) = (workspace.clone(), pull.clone());
@@ -143,8 +143,12 @@ impl PullPage {
         let links = link_handler(&workspace, &slug);
         let mut body = Editor::new("No description.", cx).with_scale(PROSE);
         body.on_link(links.clone());
-        let review_bar = cx.new(|cx| ReviewBar::new(workspace.clone(), slug.clone(), pull.clone(), home.clone(), cx));
+        let review_bar = cx.new(|cx| ReviewBar::new(workspace.clone(), pull.clone(), home.clone(), cx));
         let merge_bar = cx.new(|cx| MergeBar::new(workspace.clone(), slug.clone(), pull.clone(), cx));
+        subscriptions.push(cx.subscribe(&review_bar, |page: &mut Self, _, event: &ReviewBarEvent, cx| {
+            let ReviewBarEvent::Jump(draft) = event;
+            page.go_to_draft(draft, cx);
+        }));
         let mut page = Self {
             workspace,
             slug,
@@ -254,6 +258,23 @@ impl PullPage {
                 self.changes = Some(cx.new(|cx| Changes::new(workspace, slug, pull, at, home, links, cx)));
             }
         }
+    }
+
+    /// Shows `draft`'s card in Changes: the thread itself, so a draft whose line the head no
+    /// longer holds is found in its file's Outdated fold, and a second click goes again.
+    fn go_to_draft(&mut self, draft: &crate::review::thread::DraftLine, cx: &mut Context<Self>) {
+        let at = crate::route::ChangesAt { file: Some(draft.path.clone()), line: draft.line, ..Default::default() };
+        let view = PullView::Changes(at.clone());
+        let route = crate::review::pull_route(&self.slug, &self.workspace.read(cx).replica, &self.pull, view.clone());
+        self.view = view;
+        self.follow_changes(cx);
+        if let Some(changes) = &self.changes {
+            changes.update(cx, |c, cx| c.go_to_thread(at, draft.thread.clone(), cx));
+        }
+        if let Some(route) = route {
+            navigate(route, cx);
+        }
+        cx.notify();
     }
 
     /// The pending review's pill and submit card.

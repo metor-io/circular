@@ -261,6 +261,18 @@ async fn db_api_reviews_drafts_and_submit(pool: PgPool) -> R {
     assert_eq!(second.threads.len(), 2);
     assert_eq!(env.gh.pending_review(pr.as_str(), &env.alice_id), Some(pending.id.clone()));
 
+    // A push past a draft's line outdates it: it keeps the line it was written on, rather
+    // than passing for a comment on the whole file.
+    let first = pending.threads[0].id.clone();
+    env.gh.outdate_pr_thread(&env.gh.pr_thread_of(&first));
+    let w = env.alice.add_review_thread(&env.ws, &pr, &file).await?;
+    let third = w.viewer.unwrap().spec.pending.unwrap();
+    let outdated = third.threads.iter().find(|t| t.id == first).expect("the first draft");
+    assert!(outdated.outdated);
+    assert_eq!(outdated.subject, line.subject);
+    assert!(outdated.original_commit.is_some());
+    assert_eq!(third.threads.iter().filter(|t| t.outdated).count(), 1);
+
     // Only its author sees it: not another member, nor the installation's sync.
     let root = env.root.pull_viewer(&env.ws, &pr).await?;
     assert!(root.spec.pending.is_none());
@@ -309,7 +321,7 @@ async fn db_api_reviews_drafts_and_submit(pool: PgPool) -> R {
     })
     .await;
     let detail = env.root.pull_detail(&env.ws, &pr).await?;
-    assert_eq!(detail.threads.len(), 2);
+    assert_eq!(detail.threads.len(), 3);
     let latest = &detail.pull.spec.fields.latest_reviews;
     assert_eq!(latest.len(), 1);
     // Written as alice, with her token.

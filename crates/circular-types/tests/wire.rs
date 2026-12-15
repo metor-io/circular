@@ -1049,6 +1049,8 @@ fn pull_requests() {
                     path: "src/sync.rs".into(),
                     subject: ThreadSubject::File,
                     body: "Hm".into(),
+                    outdated: false,
+                    original_commit: None,
                 }],
                 replies: vec![PendingReply {
                     id: "PRRC_r".into(),

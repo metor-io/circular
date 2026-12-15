@@ -1362,3 +1362,18 @@ Not yet:
 - a tray preview that shows the changed lines, not just counts;
 - Overview's merge card showing the queue's ETA beside the button's;
 - no visual pass was possible in this environment.
+
+## Implementation notes (after use)
+
+- **Outdated drafts.** A pending comment GitHub can no longer place (`line: null`, or
+  `outdated`) once passed for a comment on the whole file. The viewer query now reads its
+  `originalLine`, `originalStartLine`, `outdated` and `originalCommit`; `PendingThread` keeps the
+  original lines with `outdated` and `original_commit`, and its card sits in the file's Outdated
+  fold with the lines it was written on, as a submitted outdated thread's does. The submit
+  card lists it as `path:line · outdated`.
+- **Jumping to a draft** goes to its card, not its line: the review bar asks the page, which
+  tells Changes the thread (`Changes::go_to_thread`); a card in the Outdated fold opens it. It
+  goes again when Changes is already at that file, which the route alone couldn't.
+- **Late-diffed files.** metor-gpui's `DiffView::splice` left new rows without a height until
+  drawn, so a scroll to a row in a file diffed after the first frame landed at the file's start.
+  Spliced rows now take a line's height (metor-gpui 23e300b1).

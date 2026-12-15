@@ -734,7 +734,8 @@ impl Query for PullViewerQuery {
     repository { viewerPermission }
     files(first: 100, after: $files) { pageInfo { hasNextPage endCursor } nodes { path viewerViewedState } }
     reviews(states: PENDING, first: 1) { nodes { id body commit { oid }
-      comments(first: 100) { nodes { id body path line startLine subjectType replyTo { id } } } } }
+      comments(first: 100) { nodes { id body path line startLine originalLine originalStartLine outdated
+        originalCommit { oid } subjectType replyTo { id } } } } }
     reviewThreads(last: 100) { nodes { diffSide startDiffSide comments(first: 1) { nodes { id } } } }
   } } }";
     type Vars = ViewerPage;
@@ -863,8 +864,16 @@ pub struct GhPendingComment {
     pub id: String,
     pub body: String,
     pub path: String,
+    /// `None` once outdated: the head no longer holds the line.
     pub line: Option<u32>,
     pub start_line: Option<u32>,
+    /// The line on the commit it was written on, which outlives a push.
+    pub original_line: Option<u32>,
+    pub original_start_line: Option<u32>,
+    /// Whether a push moved the head past its lines.
+    #[serde(default)]
+    pub outdated: bool,
+    pub original_commit: Option<Oid>,
     /// `LINE` or `FILE`.
     pub subject_type: Option<String>,
     pub reply_to: Option<Node>,

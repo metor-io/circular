@@ -676,8 +676,15 @@ pub struct PendingThread {
     /// The comment's node id.
     pub id: String,
     pub path: String,
+    /// Where it sits; for an outdated draft, where it sat on `original_commit`.
     pub subject: ThreadSubject,
     pub body: String,
+    /// Whether a push moved the head past its lines, as a submitted thread's `outdated`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
+    /// The commit it was written on, which an outdated draft's lines are read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_commit: Option<String>,
 }
 
 /// A reply to an existing thread in a pending review.

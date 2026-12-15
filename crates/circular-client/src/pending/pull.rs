@@ -282,6 +282,8 @@ impl Pending {
                         path: t.path.clone(),
                         subject: t.subject.clone(),
                         body: t.body.clone(),
+                        outdated: false,
+                        original_commit: None,
                     });
                 }
                 PullEdit::Reply { thread, reply } if reply.pending && !e.in_replica(replica) => {

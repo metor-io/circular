@@ -754,6 +754,8 @@ pub struct Changes {
     top: usize,
     /// A file or line the route asked for, waiting for its rows.
     goal: Option<ChangesAt>,
+    /// A thread whose card the goal is, rather than its line: a draft the review card jumps to.
+    goal_thread: Option<ThreadId>,
     menu: Option<Entity<Inspector>>,
     /// A file header's menu to open, asked for where no window was at hand.
     pending_menu: Option<(usize, Point<Pixels>)>,
@@ -836,6 +838,7 @@ impl Changes {
             me,
             home,
             goal: (at.file.is_some() || at.line.is_some()).then(|| at.clone()),
+            goal_thread: None,
             at,
             revisions: Vec::new(),
             revisions_seen: Vec::new(),
@@ -2166,6 +2169,26 @@ impl Changes {
         Mapping { right_is_head: range.to == latest, interdiff: range.is_interdiff() }
     }
 
+    /// Goes to `thread`'s card in `at`'s file, opening the file's fold of threads aside when
+    /// the card is in it. Goes again when `at` is where Changes already is.
+    pub fn go_to_thread(&mut self, at: ChangesAt, thread: ThreadId, cx: &mut Context<Self>) {
+        self.set_at(at.clone(), cx);
+        self.goal = Some(at);
+        self.goal_thread = Some(thread);
+        self.reach_goal(cx);
+    }
+
+    /// The row at the top of the diff.
+    pub fn top_row(&self, cx: &App) -> Option<usize> {
+        self.diff.read(cx).top_row()
+    }
+
+    /// The row of `thread`'s card, if it is in the rows.
+    pub fn thread_row(&self, thread: &ThreadId, cx: &App) -> Option<usize> {
+        let refs = &self.diff.read(cx).delegate().refs;
+        refs.iter().position(|r| matches!(r, RowRef::Thread { thread: t, .. } if t == thread))
+    }
+
     /// Goes to the file and line the route asked for, once their rows are in.
     fn reach_goal(&mut self, cx: &mut Context<Self>) {
         let Some(goal) = self.goal.clone() else {
@@ -2180,8 +2203,37 @@ impl Changes {
         };
         let Some(f) = file else {
             self.goal = None;
+            self.goal_thread = None;
             return;
         };
+        if let Some(thread) = self.goal_thread.clone() {
+            if self.slots[f].folded {
+                self.slots[f].folded = false;
+                self.apply(f..f + 1, cx);
+            }
+            if self.slots[f].state.is_none() {
+                // Not diffed yet: the header now, the card when it is.
+                if self.top != f {
+                    self.scroll_to_file(f, cx);
+                }
+                return;
+            }
+            let mut row = self.thread_row(&thread, cx);
+            if row.is_none() && !self.slots[f].aside_open {
+                self.slots[f].aside_open = true;
+                self.apply(f..f + 1, cx);
+                row = self.thread_row(&thread, cx);
+            }
+            self.goal_thread = None;
+            if let Some(row) = row {
+                self.goal = None;
+                self.diff.update(cx, |d, cx| {
+                    d.scroll_to(row, cx);
+                    d.set_cursor(row, cx);
+                });
+                return;
+            }
+        }
         let Some(line) = goal.line else {
             self.goal = None;
             self.go_to_file(f, false, cx);

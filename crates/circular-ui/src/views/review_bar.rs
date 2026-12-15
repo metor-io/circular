@@ -7,7 +7,7 @@
 
 use circular_client::PullEdit;
 use circular_types::review::{ReviewEvent, SubmitReview};
-use circular_types::{PullId, Slug};
+use circular_types::PullId;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Window, div,
     prelude::*, px,
@@ -19,10 +19,8 @@ use metor_gpui::{
 
 use metor_gpui::row::PILL_RADIUS;
 
-use crate::app::navigate;
 use crate::platform::{self, Store};
-use crate::review::{self, thread as rt};
-use crate::route::{ChangesAt, PullView};
+use crate::review::thread as rt;
 use crate::views::common::{PROSE, SMALL, TEXT, hold_key, icon_action, release_outside, selector};
 use crate::views::menu::{self, Choice, Kind, Pick};
 use crate::workspace::WorkspaceState;
@@ -33,7 +31,6 @@ const VERDICTS: [ReviewEvent; 3] = [ReviewEvent::Comment, ReviewEvent::Approve, 
 /// The pill and the submit card of one pull request's pending review.
 pub struct ReviewBar {
     workspace: Entity<WorkspaceState>,
-    slug: Slug,
     pull: PullId,
     /// The card is open.
     open: bool,
@@ -51,8 +48,17 @@ pub struct ReviewBar {
     _blur: Option<Subscription>,
 }
 
+/// What the bar asks of its page.
+#[derive(Clone, Debug)]
+pub enum ReviewBarEvent {
+    /// Show this draft's card in Changes.
+    Jump(rt::DraftLine),
+}
+
+impl gpui::EventEmitter<ReviewBarEvent> for ReviewBar {}
+
 impl ReviewBar {
-    pub fn new(workspace: Entity<WorkspaceState>, slug: Slug, pull: PullId, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Entity<WorkspaceState>, pull: PullId, home: FocusHandle, cx: &mut Context<Self>) -> Self {
         let mut summary = Editor::new("Leave a summary (optional)…", cx).with_scale(PROSE);
         if let Some(kept) = platform::load(Store::Tab, &Self::key_of(&pull)) {
             crate::views::common::fill(&mut summary.field, &kept);
@@ -61,7 +67,6 @@ impl ReviewBar {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         Self {
             workspace,
-            slug,
             pull,
             open: false,
             verdict: ReviewEvent::Comment,
@@ -215,14 +220,10 @@ impl ReviewBar {
         cx.notify();
     }
 
-    /// Goes to a draft in Changes.
+    /// Goes to a draft's card in Changes, which the page does: it holds Changes.
     fn jump(&mut self, draft: &rt::DraftLine, window: &mut Window, cx: &mut Context<Self>) {
-        let at = ChangesAt { file: Some(draft.path.clone()), line: draft.line, ..Default::default() };
-        let route = review::pull_route(&self.slug, &self.workspace.read(cx).replica, &self.pull, PullView::Changes(at));
         self.close(window, cx);
-        if let Some(route) = route {
-            navigate(route, cx);
-        }
+        cx.emit(ReviewBarEvent::Jump(draft.clone()));
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

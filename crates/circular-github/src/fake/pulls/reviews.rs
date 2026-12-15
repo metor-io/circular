@@ -244,9 +244,11 @@ impl State {
             .filter(|(_, c)| c.review.as_deref() == Some(review))
             .map(|(cid, c)| {
                 let t = &self.pr.threads[&c.thread];
-                let line = (!t.file).then_some(t.line);
+                let line = (!t.file && !t.outdated).then_some(t.line);
                 (&c.created_at, json!({"id": cid, "body": c.body, "path": t.path,
-                    "line": line, "startLine": t.start,
+                    "line": line, "startLine": if t.outdated { None } else { t.start },
+                    "originalLine": (!t.file).then_some(t.line), "originalStartLine": t.start,
+                    "outdated": t.outdated, "originalCommit": {"oid": c.commit},
                     "subjectType": if t.file { "FILE" } else { "LINE" },
                     "replyTo": c.reply_to.as_ref().map(|r| json!({"id": r}))}))
             })

@@ -245,6 +245,8 @@ fn viewed_marks_and_drafts_show_in_the_viewer() {
             path: "a.rs".into(),
             subject: ThreadSubject::File,
             body: "Why?".into(),
+            outdated: false,
+            original_commit: None,
         }],
         replies: Vec::new(),
     });

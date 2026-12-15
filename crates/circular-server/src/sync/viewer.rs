@@ -329,17 +329,20 @@ async fn pend(
         return Ok(());
     }
     let file = c.subject_type.as_deref() == Some("FILE");
+    // A line comment the head no longer holds keeps the line it was written on, rather than
+    // passing for a comment on the whole file.
+    let outdated = !file && (c.outdated || c.line.is_none());
+    let (line, start) = match outdated {
+        true => (c.original_line, c.original_start_line),
+        false => (c.line, c.start_line),
+    };
     review.threads.push(PendingThread {
         id: c.id.clone(),
         path: c.path.clone(),
-        subject: super::pulls::subject(
-            file,
-            sides.and_then(|s| s.0),
-            c.line,
-            sides.and_then(|s| s.1),
-            c.start_line,
-        ),
+        subject: super::pulls::subject(file, sides.and_then(|s| s.0), line, sides.and_then(|s| s.1), start),
         body: c.body.clone(),
+        outdated,
+        original_commit: c.original_commit.as_ref().filter(|_| outdated).map(|o| o.oid.clone()),
     });
     Ok(())
 }
