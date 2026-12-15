@@ -243,7 +243,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D154 | Diff crate | **`similar`, histogram with the indent heuristic only, no deadlines,** behind a wrapper (plan 16). |
 | D155 | Interdiff | **Rebase-aware per file:** head-to-head when the merge base holds, else the old change re-applied onto the new base, falling back to head-to-head with "due to rebase" marks (plan 16). |
 | D156 | Thresholds | **The thresholds of decision 8:** binary by NUL, collapse over 1 MiB or 20k lines or generated, store blobs up to 1 MiB, intra-line and move cutoffs (plan 16). |
-| D157 | Attention | **Deferred.** No whose-turn system for now; the synced data a later plan would need is kept (plan 16). |
+| D157 | Attention | **Deferred.** No whose-turn system for now; the synced data a later plan would need is kept (plan 16). Superseded by D190. |
 | D158 | AI reviewers | **Bots plus a workspace list of AI logins** are classified, and keep GitHub's minimized state (plan 16). |
 | D159 | Merging | **Merge, enqueue and auto-merge from Circular** with the user's token and `expectedHeadOid`. D137 still governs document saves (plan 16). |
 | D160 | Suggestions | **Applied in Circular** as one commit by the user on the head branch, then resolved (plan 16). |
@@ -251,7 +251,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D162 | PR search | **PRs are indexed beside issues** (title, body, conversation), with `is:pr` (plan 16). |
 | D163 | PR conversation comments | **`Comment.issue` becomes `Comment.subject`,** an issue or a PR, so conversation comments reuse the comment kind and routes; payloads are migrated once and the wire golden changes (plan 16). |
 | D164 | Where PRs live | **A general Pull requests view** at `/{slug}/pulls`, `G P`: every open PR with the list's filters, quick filters for the ones to review, and a For me tab; a count of open requests for you beside the sidebar item; PR pages at `/{slug}/pull/{owner}/{repo}/{n}[/changes]` (plan 17). |
-| D165 | Review queue | **For me, a sectioned inbox of fixed queries** (requested, changes requested on yours, approved, waiting, reviewed by you, drafts, merged), **a tab of the Pull requests view** beside Open and Merged. No attention set (D157) (plan 17). |
+| D165 | Review queue | **For me, a sectioned inbox of fixed queries** (requested, changes requested on yours, approved, waiting, reviewed by you, drafts, merged), **a tab of the Pull requests view** beside Open and Merged. No attention set (D157) (plan 17). Its sections are replaced by D190's. |
 | D166 | PR page | **Overview and Changes views of one page,** sharing the header and the issue page's properties column (reviewers, checks, closing issues), which folds by default on Changes (plan 17). |
 | D167 | Diff layout | **Unified by default,** split with `S`, remembered per user (plan 17). |
 | D168 | File navigation | **A file tree with compressed folders and viewed marks,** plus "go to file" (`T`) (plan 17). |
@@ -270,6 +270,8 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | D181 | Published and PR text | **A document opens as published, with a switcher** listing its open PRs (`2 open PRs ▾`, an Inspector). Picking one shows that PR's text, editable live on its branch when the user can push. A document only PRs have opens on the first of them. The route holds the PR as `?pr=12` (plan 18). |
 | D182 | Merging documents | **A document's PR state links to Circular's PR page** (`/{slug}/pull/{owner}/{repo}/{n}`); the document page has no merge button. Amends D137's "merging only on GitHub" to "merging from the PR page" (D159, plan 18). |
 | D183 | Issue search | **The issue list's search finds issues only.** Its words search with `is:issue`, and the document hits under the bar (plan 14's GUI notes) are gone: documents are found in the docs view and the palette. Snippets show on one line. |
+| D189 | PR landing | **`/{slug}/pulls` opens on For me.** It is the default tab and comes first (For me, Open, Merged; `1` `2` `3`); the route leaves `tab=for-me` out, and `G P`, the sidebar item and its count land there. Amends D164 and plan 17 §3.2's "Open (the default)" (plan 20). |
+| D190 | Whose turn | **For me is a Gerrit-style inbox of whose turn it is,** derived for the viewer from the synced head (`circular_types::pull::attention::Turn`), never stored or written to GitHub. Sections: Needs your review (requested, or reviewed before and the author pushed or wrote since; oldest wait first), Returned to you (people wrote on yours since your last push or word), Ready to merge (yours, approved, checks not failing), Waiting on others, Drafts and Recently merged (folded). Rows in the first two say why. Heads gain `pushed_at` and `said`. Supersedes D157 and D165's fixed queries (plan 20). |
 
 ## Plan index and ordering (D51)
 
@@ -293,6 +295,7 @@ Base design: [`../DESIGN.md`](../DESIGN.md).
 | 16 | [Pull-request review (backend)](16-pr-reviews.md) | 02, 03, 04, 05, 06, 14 |
 | 17 | [Pull-request review (GUI)](17-pr-review-ui.md) | 07, 13, 14, 15, 16 |
 | 18 | [Documents and pull requests](18-docs-and-prs.md) | 13, 14, 16, 17 |
+| 20 | [The pull-request inbox: whose turn it is](20-inbox.md) | 16, 17 |
 
 ## Open questions
 

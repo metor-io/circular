@@ -1628,7 +1628,8 @@ async fn db_ui_docs_pages_links_saves_and_mentions(pool: PgPool) {
     .await;
 }
 
-/// The Pull requests view's rows: `# label count` for a section, `#n` for a pull request.
+/// The Pull requests view's rows: `# label count` for a section, `#n` for a pull request, with
+/// ` · why` when For me says why.
 fn pull_rows(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<String> {
     use circular_ui::review::PullRow;
     w.read_with(cx, |root, cx| {
@@ -1641,11 +1642,10 @@ fn pull_rows(w: WindowHandle<Root>, cx: &TestAppContext) -> Vec<String> {
                 .iter()
                 .map(|r| match r {
                     PullRow::Header { label, count, .. } => format!("# {label} {count}"),
-                    PullRow::Item { pull } => ws
-                        .replica
-                        .pulls
-                        .get(pull)
-                        .map_or_else(|| "?".to_owned(), |p| format!("#{}", p.spec.number)),
+                    PullRow::Item { pull, why } => {
+                        let n = ws.replica.pulls.get(pull).map_or_else(|| "?".to_owned(), |p| format!("#{}", p.spec.number));
+                        why.as_ref().map_or_else(|| n.clone(), |why| format!("{n} · {why}"))
+                    }
                 })
                 .collect()
         })
@@ -1693,7 +1693,7 @@ async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
     use circular_types::pull::ReviewConfig;
     use circular_ui::route::{PullView, PullsTab};
 
-    Ui::run(pool, "/metor/pulls?tab=for-me", alice, |ui| {
+    Ui::run(pool, "/metor/pulls", alice, |ui| {
         let (repo, alice_id) = (ui.env.repo.clone(), ui.env.alice_id.clone());
         let bob = ui.env.gh.add_user("bob");
         // Bob asks Alice to review; Alice has a draft of her own and an open one waiting.
@@ -1721,7 +1721,7 @@ async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
 
         let w = ui.open();
         ui.live(w);
-        let want = ["# Review requested 1", "#20", "# Yours, waiting 1", "#22", "# Your drafts 1", "#21"];
+        let want = ["# Needs your review 1", "#20 · review requested", "# Waiting on others 1", "#22", "# Drafts 1", "#21"];
         ui.wait("the For me sections", |cx| pull_rows(w, cx) == want);
 
         // The Open tab lists all three, under their repository.
@@ -1733,6 +1733,13 @@ async fn db_ui_pulls_inbox_and_overview(pool: PgPool) {
         });
         let rows = pull_rows(w, &ui.cx);
         assert_eq!(rows, ["# ci 3", "#22", "#21", "#20"]);
+
+        // G P comes back to For me, the default, which the route leaves out (D189).
+        ui.keys(w, "g p");
+        ui.wait("For me again", |cx| {
+            w.read_with(cx, |root, cx| root.pulls().is_some_and(|p| p.read(cx).tab() == PullsTab::ForMe)).unwrap()
+        });
+        assert_eq!(ui.route(w).to_string(), "/metor/pulls");
 
         // Opening one shows its Overview, with the body from the detail.
         let path = circular_ui::route::IssuePath { owner: "metor-io".into(), repo: "ci".into(), number: 20 };

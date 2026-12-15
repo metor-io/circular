@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use circular_client::Replica;
+use circular_types::pull::attention::{ReviewWhy, Turn};
 use circular_types::pull::{
     Mergeable, MergeState, PullHead, PullState, ReviewDecision, ReviewState, Reviewer, ReviewerKind, RevisionKind,
 };
@@ -218,75 +219,129 @@ impl Chip {
 /// How a For me section orders its pull requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SectionOrder {
-    OldestRequest,
-    Updated,
+    /// The longest since it became the user's turn first.
+    Waited,
     OldestFirst,
+    Updated,
     MergedNewest,
 }
 
-/// A section of For me: a fixed query, shown on its header (plan 17 §3.2, D165).
+/// A section of For me (D190): a case of [`Turn`], or the pull requests merged lately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Section {
     pub key: &'static str,
     pub title: &'static str,
-    pub query: &'static str,
+    /// What it holds, in a few words, shown at the right of its header.
+    pub hint: &'static str,
     order: SectionOrder,
     /// Folded until unfolded, as Recently merged is.
     folded_by_default: bool,
 }
 
-/// For me's sections, in order. A pull request shows in the first that holds it.
-pub const SECTIONS: [Section; 7] = [
+/// For me's sections, in order. Each pull request has one turn, so it shows in one section.
+pub const SECTIONS: [Section; 6] = [
     Section {
-        key: "requested",
-        title: "Review requested",
-        query: "is:pr state:open draft:false reviewer:@me",
-        order: SectionOrder::OldestRequest,
+        key: "review",
+        title: "Needs your review",
+        hint: "requested, or new since your review",
+        order: SectionOrder::Waited,
         folded_by_default: false,
     },
     Section {
-        key: "changes",
-        title: "Changes requested on yours",
-        query: "is:pr state:open author:@me review:changes",
-        order: SectionOrder::Updated,
+        key: "returned",
+        title: "Returned to you",
+        hint: "reviewers answered since your last push or reply",
+        order: SectionOrder::Waited,
         folded_by_default: false,
     },
     Section {
-        key: "approved",
-        title: "Approved, ready to merge",
-        query: "is:pr state:open author:@me review:approved",
+        key: "ready",
+        title: "Ready to merge",
+        hint: "approved, checks not failing",
         order: SectionOrder::Updated,
         folded_by_default: false,
     },
     Section {
         key: "waiting",
-        title: "Yours, waiting",
-        query: "is:pr state:open author:@me draft:false -review:approved -review:changes",
+        title: "Waiting on others",
+        hint: "on reviewers, or on the author",
         order: SectionOrder::OldestFirst,
         folded_by_default: false,
     },
     Section {
-        key: "reviewed",
-        title: "Reviewed by you",
-        query: "is:pr state:open reviewed-by:@me -author:@me",
-        order: SectionOrder::Updated,
-        folded_by_default: false,
-    },
-    Section {
         key: "drafts",
-        title: "Your drafts",
-        query: "is:pr state:open author:@me draft:true",
+        title: "Drafts",
+        hint: "yours",
         order: SectionOrder::Updated,
         folded_by_default: false,
     },
     Section {
         key: "merged",
         title: "Recently merged",
-        query: "is:pr state:merged involves:@me",
+        hint: "involving you",
         order: SectionOrder::MergedNewest,
         folded_by_default: true,
     },
 ];
+
+/// Recently merged's query.
+const MERGED: &str = "is:pr state:merged involves:@me";
+
+/// The index in [`SECTIONS`] of the section holding a pull request with `turn`.
+fn section_of(turn: &Turn) -> Option<usize> {
+    Some(match turn {
+        Turn::Review { .. } => 0,
+        Turn::Returned { .. } => 1,
+        Turn::Ready => 2,
+        Turn::Waiting => 3,
+        Turn::Draft => 4,
+        Turn::Uninvolved => return None,
+    })
+}
+
+/// Whose turn `pull` is for `me`. Only people's comments hand a pull request back.
+pub fn turn(replica: &Replica, pull: &PullHead, me: &UserId) -> Turn {
+    Turn::of(pull, me, |u| replica.reviewer_kind(u).is_human())
+}
+
+/// Why a pull request needs `me`'s review or came back to them, in a few words for its row:
+/// "new commits since your review", "changes requested by bo, cy commented".
+pub fn why(replica: &Replica, pull: &PullHead, turn: &Turn) -> Option<String> {
+    let login = |u: &UserId| replica.users.get(u).map_or_else(|| "someone".to_owned(), |u| u.spec.login.clone());
+    match turn {
+        Turn::Review { why: ReviewWhy::Requested, .. } => Some("review requested".to_owned()),
+        Turn::Review { why: ReviewWhy::Again { commits, replied }, .. } => {
+            let author = pull.author.as_ref().map_or_else(|| "the author".to_owned(), login);
+            Some(match (commits, replied) {
+                (true, true) => format!("new commits, {author} replied"),
+                (true, false) => "new commits since your review".to_owned(),
+                _ => format!("{author} replied"),
+            })
+        }
+        Turn::Returned { by, .. } => {
+            let names = |changes: bool| by.iter().filter(|a| a.changes == changes).map(|a| login(&a.user)).collect::<Vec<_>>();
+            let (changes, commented) = (names(true), names(false));
+            let mut parts = Vec::new();
+            if !changes.is_empty() {
+                parts.push(format!("changes requested by {}", and_list(&changes)));
+            }
+            if !commented.is_empty() {
+                parts.push(format!("{} commented", and_list(&commented)));
+            }
+            Some(parts.join(", "))
+        }
+        _ => None,
+    }
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
 
 /// One row of the Pull requests view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,11 +352,13 @@ pub enum PullRow {
         label: String,
         count: usize,
         folded: bool,
-        /// A For me section's query, shown at the header's right.
-        query: Option<&'static str>,
+        /// A For me section's hint, shown at the header's right.
+        hint: Option<&'static str>,
     },
     Item {
         pull: PullId,
+        /// Why it is in For me's first two sections, in muted text after its title.
+        why: Option<String>,
     },
 }
 
@@ -344,27 +401,28 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
     };
     match i.tab {
         PullsTab::ForMe => {
-            let mut taken: BTreeSet<&PullId> = BTreeSet::new();
+            // Each section's pull requests with their turns.
+            let mut found: [Vec<(&Object<PullHead>, Turn)>; SECTIONS.len()] = Default::default();
+            for p in i.replica.pulls.values().filter(|p| passes(p)) {
+                let t = turn(i.replica, &p.spec, i.me);
+                if let Some(ix) = section_of(&t) {
+                    found[ix].push((p, t));
+                }
+            }
+            if let Some(q) = resolve(MERGED) {
+                let merged = i.replica.pulls.values().filter(|p| q.matches_pull(&p.spec) && passes(p));
+                found[SECTIONS.len() - 1].extend(merged.map(|p| (p, Turn::Uninvolved)));
+            }
             let mut out = Vec::new();
-            for s in SECTIONS {
-                let Some(q) = resolve(s.query) else {
-                    continue;
-                };
-                let mut found: Vec<&Object<PullHead>> = i
-                    .replica
-                    .pulls
-                    .values()
-                    .filter(|p| !taken.contains(&p.id) && q.matches_pull(&p.spec) && passes(p))
-                    .collect();
+            for (s, mut found) in SECTIONS.into_iter().zip(found) {
                 if found.is_empty() {
                     continue;
                 }
-                taken.extend(found.iter().map(|p| &p.id));
                 match s.order {
-                    SectionOrder::OldestRequest => found.sort_by_key(|p| (requested_at(&p.spec, i.me), p.spec.number)),
-                    SectionOrder::Updated => found.sort_by_key(|p| Reverse(p.spec.github_updated_at)),
-                    SectionOrder::OldestFirst => found.sort_by_key(|p| p.spec.github_created_at),
-                    SectionOrder::MergedNewest => found.sort_by_key(|p| Reverse(p.spec.merged_at)),
+                    SectionOrder::Waited => found.sort_by_key(|(p, t)| (t.since(), p.spec.number)),
+                    SectionOrder::OldestFirst => found.sort_by_key(|(p, _)| (p.spec.github_created_at, p.spec.number)),
+                    SectionOrder::Updated => found.sort_by_key(|(p, _)| Reverse(p.spec.github_updated_at)),
+                    SectionOrder::MergedNewest => found.sort_by_key(|(p, _)| Reverse(p.spec.merged_at)),
                 }
                 let folded = i.folded.contains(s.key) != s.folded_by_default;
                 out.push(PullRow::Header {
@@ -372,10 +430,13 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
                     label: s.title.to_owned(),
                     count: found.len(),
                     folded,
-                    query: Some(s.query),
+                    hint: Some(s.hint),
                 });
                 if !folded {
-                    out.extend(found.into_iter().map(|p| PullRow::Item { pull: p.id.clone() }));
+                    out.extend(found.into_iter().map(|(p, t)| PullRow::Item {
+                        pull: p.id.clone(),
+                        why: why(i.replica, &p.spec, &t),
+                    }));
                 }
             }
             out
@@ -412,15 +473,15 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
                 }
             }
             if groups.is_empty() {
-                return flat.into_iter().map(|p| PullRow::Item { pull: p.id.clone() }).collect();
+                return flat.into_iter().map(|p| PullRow::Item { pull: p.id.clone(), why: None }).collect();
             }
             let mut out = Vec::new();
             for ((rank, key), (label, members)) in groups {
                 let key = format!("{rank}:{key}");
                 let folded = i.folded.contains(&key);
-                out.push(PullRow::Header { key, label, count: members.len(), folded, query: None });
+                out.push(PullRow::Header { key, label, count: members.len(), folded, hint: None });
                 if !folded {
-                    out.extend(members.into_iter().map(|p| PullRow::Item { pull: p.id.clone() }));
+                    out.extend(members.into_iter().map(|p| PullRow::Item { pull: p.id.clone(), why: None }));
                 }
             }
             out
@@ -519,13 +580,13 @@ pub fn matches_key(replica: &Replica, pull: &PullHead, text: &str) -> bool {
     number.parse() == Ok(pull.number) && (repo.is_empty() || repo.eq_ignore_ascii_case(name))
 }
 
-/// How many open pull requests ask `me` for a review: the sidebar's count and For me's first
-/// section, before the bar's filter (gap-fill 10).
-pub fn requested_count(replica: &Replica, me: &UserId) -> usize {
+/// How many open pull requests need `me`'s review: the sidebar's count and For me's first
+/// section, before the bar's filter (gap-fill 10, D190).
+pub fn review_count(replica: &Replica, me: &UserId) -> usize {
     replica
         .pulls
         .values()
-        .filter(|p| p.spec.is_open() && !p.spec.draft && p.spec.requested(me))
+        .filter(|p| matches!(turn(replica, &p.spec, me), Turn::Review { .. }))
         .count()
 }
 
@@ -928,8 +989,8 @@ pub fn closing(replica: &Replica, issue: &IssueId) -> Vec<Object<PullHead>> {
 mod tests {
     use super::*;
     use crate::layout::tests::{issue, replica, t};
-    use circular_types::pull::{CheckSummary, ReviewRequest, ReviewSummary, StackPlace};
-    use circular_types::{Repo, RepoId};
+    use circular_types::pull::{CheckSummary, ReviewRequest, ReviewSummary, Said, StackPlace};
+    use circular_types::{Repo, RepoId, User};
 
     fn me() -> UserId {
         UserId::from("U_alice".to_owned())
@@ -972,6 +1033,11 @@ mod tests {
                 spec: Repo { owner: "metor-io".into(), name: "ci".into(), former_names: Vec::new(), private: false, archived: false },
             },
         );
+        for login in ["alice", "bob"] {
+            let id = UserId::from(format!("U_{login}"));
+            let spec = User { login: login.into(), name: None, avatar_url: String::new(), bot: false, reviewer: Default::default() };
+            r.users.insert(id.clone(), Object { id, version: 1, created_at: t(0), updated_at: t(0), derived: Default::default(), spec });
+        }
         for p in pulls {
             let id = PullId::from(format!("PR_{}", p.number));
             r.pulls.insert(id.clone(), Object { id, version: 1, created_at: t(0), updated_at: t(0), derived: Default::default(), spec: p });
@@ -982,23 +1048,34 @@ mod tests {
         ReviewRequest { reviewer: Reviewer::User(user.clone()), requested_at: Some(t(h)), by: None }
     }
 
-    fn review(user: &UserId, state: ReviewState) -> ReviewSummary {
+    /// `user`'s review in `state` at hour `h`, on commit `on`.
+    fn review_at(user: &UserId, state: ReviewState, h: u32, on: &str) -> ReviewSummary {
         ReviewSummary {
-            review: PullReviewId::from(format!("PRR_{user}")),
+            review: PullReviewId::from(format!("PRR_{user}_{h}")),
             author: user.clone(),
             state,
-            commit: None,
-            submitted_at: t(2),
+            commit: Some(on.to_owned()),
+            submitted_at: t(h),
         }
     }
 
+    fn review(user: &UserId, state: ReviewState) -> ReviewSummary {
+        review_at(user, state, 2, "h")
+    }
+
+    fn said(user: &UserId, h: u32) -> Said {
+        Said { user: user.clone(), at: t(h) }
+    }
+
+    /// Rows as `# label count`, `PR_n`, or `PR_n · why`.
     fn show(rows: &[PullRow]) -> Vec<String> {
         rows.iter()
             .map(|r| match r {
                 PullRow::Header { label, count, folded, .. } => {
                     format!("# {label} {count}{}", if *folded { " folded" } else { "" })
                 }
-                PullRow::Item { pull } => pull.to_string(),
+                PullRow::Item { pull, why: None } => pull.to_string(),
+                PullRow::Item { pull, why: Some(why) } => format!("{pull} · {why}"),
             })
             .collect()
     }
@@ -1022,7 +1099,7 @@ mod tests {
         }))
     }
 
-    /// A replica with one pull request for each For me section, and one in none.
+    /// A replica with pull requests in each For me section, and one in none.
     fn inbox() -> Replica {
         let (me, bob) = (me(), bob());
         let mut r = replica(&[issue("I_1", Some("todo"), "a")]);
@@ -1032,12 +1109,17 @@ mod tests {
         let mut requested_new = head(2, &bob);
         requested_new.requests = vec![request(&me, 5)];
         let mut changes = head(3, &me);
-        changes.review_decision = Some(ReviewDecision::ChangesRequested);
+        changes.pushed_at = Some(t(0));
+        changes.latest_reviews = vec![review(&bob, ReviewState::ChangesRequested)];
         let mut approved = head(4, &me);
         approved.review_decision = Some(ReviewDecision::Approved);
+        approved.pushed_at = Some(t(3));
+        approved.latest_reviews = vec![review(&bob, ReviewState::Approved)];
         let waiting = head(5, &me);
-        let mut reviewed = head(6, &bob);
-        reviewed.latest_reviews = vec![review(&me, ReviewState::Commented)];
+        // Reviewed on an older commit, pushed since: your turn again.
+        let mut pushed = head(6, &bob);
+        pushed.latest_reviews = vec![review_at(&me, ReviewState::Commented, 2, "h0")];
+        pushed.pushed_at = Some(t(3));
         let mut draft = head(7, &me);
         draft.draft = true;
         let mut merged = head(8, &bob);
@@ -1045,11 +1127,15 @@ mod tests {
         merged.merged_at = Some(t(3));
         merged.assignees = vec![me.clone()];
         let other = head(9, &bob);
-        // Requested and also yours: shown once, in the first section that holds it.
-        let mut both = head(10, &me);
-        both.requests = vec![request(&me, 0)];
-        both.review_decision = Some(ReviewDecision::ChangesRequested);
-        with(&mut r, vec![requested_old, requested_new, changes, approved, waiting, reviewed, draft, merged, other, both]);
+        // Reviewed, and the author hasn't answered: their turn.
+        let mut reviewed = head(10, &bob);
+        reviewed.latest_reviews = vec![review(&me, ReviewState::Commented)];
+        reviewed.said = vec![said(&bob, 1)];
+        // Reviewed, and the author replied since: your turn again.
+        let mut replied = head(11, &bob);
+        replied.latest_reviews = vec![review(&me, ReviewState::ChangesRequested)];
+        replied.said = vec![said(&bob, 4)];
+        with(&mut r, vec![requested_old, requested_new, changes, approved, waiting, pushed, draft, merged, other, reviewed, replied]);
         r
     }
 
@@ -1059,38 +1145,86 @@ mod tests {
         assert_eq!(
             run(&r, PullsTab::ForMe, "", &BTreeSet::new()),
             [
-                "# Review requested 3",
-                "PR_10",
-                "PR_1",
-                "PR_2",
-                "# Changes requested on yours 1",
-                "PR_3",
-                "# Approved, ready to merge 1",
+                "# Needs your review 4",
+                "PR_1 · review requested",
+                "PR_6 · new commits since your review",
+                "PR_11 · bob replied",
+                "PR_2 · review requested",
+                "# Returned to you 1",
+                "PR_3 · changes requested by bob",
+                "# Ready to merge 1",
                 "PR_4",
-                "# Yours, waiting 1",
+                "# Waiting on others 2",
                 "PR_5",
-                "# Reviewed by you 1",
-                "PR_6",
-                "# Your drafts 1",
+                "PR_10",
+                "# Drafts 1",
                 "PR_7",
                 "# Recently merged 1 folded",
             ]
         );
         // Unfolding the merged section lists it; folding another hides its rows.
-        let folded: BTreeSet<String> = ["merged".to_owned(), "requested".to_owned()].into();
+        let folded: BTreeSet<String> = ["merged".to_owned(), "review".to_owned()].into();
         let rows = run(&r, PullsTab::ForMe, "", &folded);
-        assert_eq!(rows[0], "# Review requested 3 folded");
+        assert_eq!(rows[0], "# Needs your review 4 folded");
         assert_eq!(rows.last().map(String::as_str), Some("PR_8"));
         // The bar's filter and words narrow every section; empty sections hide.
-        assert_eq!(run(&r, PullsTab::ForMe, "Pull 2", &BTreeSet::new()), ["# Review requested 1", "PR_2"]);
-        assert_eq!(requested_count(&r, &me()), 3);
+        assert_eq!(run(&r, PullsTab::ForMe, "Pull 2", &BTreeSet::new()), ["# Needs your review 1", "PR_2 · review requested"]);
+        assert_eq!(review_count(&r, &me()), 4);
+    }
+
+    /// One pull request through a review: it moves between sections as the turn passes.
+    #[test]
+    fn for_me_follows_the_turn() {
+        let (me, bob) = (me(), bob());
+        let mut r = replica(&[issue("I_1", Some("todo"), "a")]);
+        // Bob's, asking Alice.
+        let mut p = head(1, &bob);
+        p.pushed_at = Some(t(0));
+        p.requests = vec![request(&me, 1)];
+        with(&mut r, vec![p.clone()]);
+        let sections = |r: &Replica| run(r, PullsTab::ForMe, "", &BTreeSet::new());
+        assert_eq!(sections(&r), ["# Needs your review 1", "PR_1 · review requested"]);
+        // Alice comments: Bob's turn.
+        p.requests.clear();
+        p.latest_reviews = vec![review_at(&me, ReviewState::Commented, 2, "h")];
+        with(&mut r, vec![p.clone()]);
+        assert_eq!(sections(&r), ["# Waiting on others 1", "PR_1"]);
+        // Bob pushes and replies: Alice's again, for both.
+        p.head.oid = "h2".into();
+        p.pushed_at = Some(t(3));
+        p.said = vec![said(&bob, 4)];
+        with(&mut r, vec![p.clone()]);
+        assert_eq!(sections(&r), ["# Needs your review 1", "PR_1 · new commits, bob replied"]);
+        // From Bob's side, Alice's comment returned it until he pushed.
+        p.head.oid = "h".into();
+        p.pushed_at = Some(t(0));
+        p.said.clear();
+        with(&mut r, vec![p.clone()]);
+        let as_bob = |r: &Replica| {
+            let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+            show(&rows(&Inputs {
+                replica: r,
+                me: &bob,
+                today,
+                tab: PullsTab::ForMe,
+                filter: None,
+                text: "",
+                hits: None,
+                display: &PullDisplay::default(),
+                folded: &BTreeSet::new(),
+            }))
+        };
+        assert_eq!(as_bob(&r), ["# Returned to you 1", "PR_1 · alice commented"]);
+        p.pushed_at = Some(t(3));
+        with(&mut r, vec![p]);
+        assert_eq!(as_bob(&r), ["# Waiting on others 1", "PR_1"]);
     }
 
     #[test]
     fn open_and_merged_tabs_group() {
         let r = inbox();
         let open = run(&r, PullsTab::Open, "", &BTreeSet::new());
-        assert_eq!(open[0], "# ci 9");
+        assert_eq!(open[0], "# ci 10");
         assert!(!open.contains(&"PR_8".to_owned()), "merged pulls aren't open");
         assert_eq!(run(&r, PullsTab::Merged, "", &BTreeSet::new()), ["# Dec 12 1", "PR_8"]);
         // Quick filters are plain queries.
@@ -1098,7 +1232,7 @@ mod tests {
         assert_eq!(run(&r, PullsTab::Open, &q, &BTreeSet::new()), ["# ci 1", "PR_7"]);
         let q = Chip::Requested.toggle(&Chip::Mine.toggle(""));
         assert_eq!(q, "author:@me reviewer:@me");
-        assert_eq!(run(&r, PullsTab::Open, &q, &BTreeSet::new()), ["# ci 1", "PR_10"]);
+        assert_eq!(run(&r, PullsTab::Open, &Chip::Requested.toggle(""), &BTreeSet::new()), ["# ci 2", "PR_1", "PR_2"]);
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub fn sidebar(
     // Pull requests (plan 17 §2.2), while review is on, with how many ask for your review.
     let requested = workspace.and_then(|w| {
         let w = w.read(cx);
-        w.reviews().map(|_| crate::review::requested_count(&w.replica, &w.me))
+        w.reviews().map(|_| crate::review::review_count(&w.replica, &w.me))
     });
     let shown_chart = match route {
         Route::Chart { id, .. } => Some(id.clone()),
@@ -121,7 +121,7 @@ pub fn sidebar(
                 "Pull requests",
                 Icon::PullRequest,
                 section == Section::Pulls,
-                ws_route(|ws| Route::Pulls { ws, tab: PullsTab::Open, q: String::new() }),
+                ws_route(|ws| Route::Pulls { ws, tab: PullsTab::ForMe, q: String::new() }),
             );
             tabs.child(if compact || n == 0 {
                 tab

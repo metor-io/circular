@@ -1168,7 +1168,7 @@ impl Root {
                 "Pull requests",
                 Route::Pulls {
                     ws: slug.clone(),
-                    tab: crate::route::PullsTab::Open,
+                    tab: crate::route::PullsTab::ForMe,
                     q: String::new(),
                 },
             ),
