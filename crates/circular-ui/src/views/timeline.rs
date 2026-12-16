@@ -1523,7 +1523,7 @@ impl Render for TimelineView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
+            .bg(theme.bg_secondary)
             .child(header)
             .when_some(note.filter(|_| self.chart.is_none()), |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))

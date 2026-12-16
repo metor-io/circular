@@ -292,7 +292,7 @@ pub fn rail(w: &WorkspaceState, ix: usize, column: &Column, lanes: bool, cx: &Ap
         .flex_col()
         .items_center()
         .rounded(px(6.0))
-        .bg(theme.bg_secondary)
+        .bg(theme.bg_primary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.selection_bg))
         .child(column_icon(w, column, &theme));
@@ -1164,7 +1164,7 @@ impl Render for BoardView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
+            .bg(theme.bg_secondary)
             .child(self.bar.clone())
             .when_some(note, |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))

@@ -105,7 +105,7 @@ pub fn card(cx: &App) -> Div {
         .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(theme.border_primary)
-        .bg(theme.bg_secondary)
+        .bg(theme.bg_primary)
 }
 
 /// A section heading inside a card.

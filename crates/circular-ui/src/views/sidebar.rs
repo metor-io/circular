@@ -51,7 +51,7 @@ pub fn sidebar(
         .when(compact, |h| h.justify_center().size(px(CONTROL_HEIGHT)))
         .when(!compact, |h| h.h(px(32.0)).px(px(6.0)))
         .cursor_pointer()
-        .hover(|s| s.bg(theme.selection_bg))
+        .hover(|s| s.bg(theme.bg_primary))
         .on_click(cx.listener(|root, e: &gpui::ClickEvent, window, cx| root.open_switcher(e.position(), window, cx)))
         .child(Avatar::new(name.clone()).size(20.0))
         .when(!compact, |h| {

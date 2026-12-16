@@ -1309,7 +1309,9 @@ impl Render for Root {
             .flex()
             .flex_row()
             .font_family(font_family(cx))
-            .bg(theme.bg_primary)
+            // The base every surface sits on: headers, selections and cards are raised to
+            // `bg_primary` above it, matching metor-ci and metor-panel.
+            .bg(theme.bg_secondary)
             .text_color(theme.text_secondary)
             .text_size(px(views::common::TEXT));
         let session = Session::get(cx);

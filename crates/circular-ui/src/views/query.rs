@@ -458,7 +458,7 @@ impl Render for QueryBar {
             .rounded(px(CONTROL_RADIUS))
             .border_1()
             .border_color(if focused { theme.control_active } else { theme.border_primary })
-            .bg(theme.bg_secondary)
+            .bg(theme.bg_primary)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|bar, event: &KeyDownEvent, window, cx| bar.on_key(event, window, cx)))
             .on_click(cx.listener(|bar, _, window, cx| bar.focus.focus(window, cx)))

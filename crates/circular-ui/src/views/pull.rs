@@ -503,6 +503,7 @@ impl PullPage {
             .px(px(16.0))
             .border_b_1()
             .border_color(theme.border_primary)
+            .when(self.mode == PullMode::Page, |h| h.bg(theme.bg_primary))
             .child(place.flex_1().min_w_0().text_size(px(TEXT)))
             .child(tabs)
             .child(
@@ -592,7 +593,7 @@ impl PullPage {
                     div()
                         .px(px(4.0))
                         .rounded(px(CONTROL_RADIUS))
-                        .bg(theme.bg_secondary)
+                        .bg(theme.bg_elevated)
                         .text_color(theme.text_primary)
                         .child(name),
                 )
@@ -698,7 +699,7 @@ impl PullPage {
             .rounded(px(6.0))
             .border_1()
             .border_color(theme.border_primary)
-            .bg(theme.bg_secondary)
+            .bg(theme.bg_primary)
             .child(line(headline.tone, headline.text, true))
             .children(lines.into_iter().map(|l| line(l.tone, l.text, false).pl(px(4.0))))
             .children(issue.map(|issue| match issue {
@@ -784,7 +785,7 @@ impl PullPage {
                         .rounded(px(6.0))
                         .border_1()
                         .border_color(theme.border_primary)
-                        .bg(theme.bg_secondary)
+                        .bg(theme.bg_primary)
                         .when(t.spec.resolved, |c| c.opacity(0.7))
                         .child(
                             div()
@@ -1437,7 +1438,7 @@ fn card(theme: &Theme) -> gpui::Div {
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.border_primary)
-        .bg(theme.bg_secondary)
+        .bg(theme.bg_primary)
 }
 
 fn heading(text: &'static str, theme: &Theme) -> gpui::Div {

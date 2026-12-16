@@ -599,7 +599,7 @@ fn original_lines(lines: &[(u32, String)], theme: &metor_gpui::Theme) -> gpui::D
         .rounded(px(metor_gpui::CONTROL_RADIUS))
         .border_1()
         .border_color(theme.border_primary)
-        .bg(theme.bg_primary)
+        .bg(theme.bg_secondary)
         .text_size(px(SMALL))
         .children(lines.iter().map(|(n, text)| {
             div()

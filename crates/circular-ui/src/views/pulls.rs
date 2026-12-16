@@ -663,7 +663,7 @@ impl Render for PullList {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
+            .bg(theme.bg_secondary)
             .child(self.bar.clone())
             .children(banner)
             .when_some(note, |page, (text, color)| {

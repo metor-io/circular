@@ -258,7 +258,7 @@ impl Render for Composer {
     }
 }
 
-/// A card's frame, as a thread's: 6px, on `bg_secondary`, inset in the diff.
+/// A card's frame, as a thread's: 6px, raised to `bg_primary`, inset in the diff.
 pub fn card_frame(cx: &App) -> gpui::Div {
     let theme = theme(cx);
     div()
@@ -271,7 +271,7 @@ pub fn card_frame(cx: &App) -> gpui::Div {
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.border_primary)
-        .bg(theme.bg_secondary)
+        .bg(theme.bg_primary)
         .text_size(px(TEXT))
         .text_color(theme.text_primary)
 }

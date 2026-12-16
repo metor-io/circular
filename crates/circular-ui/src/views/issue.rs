@@ -591,6 +591,7 @@ impl IssueView {
             .px(px(16.0))
             .border_b_1()
             .border_color(theme.border_primary)
+            .when(self.mode == Mode::Page, |h| h.bg(theme.bg_primary))
             .child(place.flex_1().min_w_0().text_size(px(TEXT)))
             .child(div().flex_none().flex().flex_row().gap(px(4.0)).children(participants.into_iter().enumerate().map(
                 |(ix, (login, url, color, editing))| {

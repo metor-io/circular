@@ -543,7 +543,7 @@ impl DocsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
+            .bg(theme.bg_secondary)
             .child(header)
             .child(self.bar.clone())
             .when_some(note, |page, (text, color)| {
