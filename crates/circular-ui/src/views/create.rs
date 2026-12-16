@@ -344,10 +344,11 @@ impl CreateModal {
             .child(lead)
     }
 
-    /// A button in the draft's last row: Create is outlined on the secondary surface, Cancel
-    /// is bare.
+    /// A button in the draft's last row: Create is filled in the active tone, matching form and
+    /// dialog buttons; Cancel is bare.
     fn button(id: &'static str, label: &'static str, primary: bool, theme: &Theme) -> Stateful<Div> {
         let hover = theme.selection_bg;
+        let active = theme.state_color(StateTone::Active);
         div()
             .id(id)
             .flex_none()
@@ -361,7 +362,7 @@ impl CreateModal {
             .text_size(px(TEXT))
             .text_color(theme.text_primary)
             .cursor_pointer()
-            .when(primary, |b| b.border_1().border_color(theme.border_primary).bg(theme.bg_secondary))
+            .when(primary, |b| b.border_1().border_color(active).bg(Theme::dim(active, 0.25)))
             .hover(move |s| s.bg(hover))
             .child(label)
     }
@@ -578,8 +579,9 @@ impl CreateModal {
                 cx.notify();
             });
         });
+        let shortcut = if metor_gpui::is_mac() { "⌘↵" } else { "Ctrl+↵" };
         let create = Self::button("create-submit", if self.creating { "Creating…" } else { "Create issue" }, true, &theme)
-            .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child("⌘↵"))
+            .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(shortcut))
             .on_click(cx.listener(|m, _, _, cx| m.create(cx)));
         let card = div()
             .id("create-modal")

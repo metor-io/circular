@@ -5,7 +5,7 @@
 use gpui::{AnyElement, App, Context, Hsla, MouseButton, MouseDownEvent, Pixels, WeakEntity, Window, div, prelude::*, px};
 use metor_gpui::{Column, ColumnSort, Table, TableDelegate, Theme, theme};
 
-use crate::layout::Row;
+use crate::layout::{Order, Row};
 use crate::views::list::{Col, IssueList, ROW_HEIGHT};
 
 /// The table's rows: what the list laid out, read again each frame.
@@ -39,7 +39,9 @@ impl TableDelegate for IssueRows {
                 let column = Column::new(name, width);
                 match col {
                     Col::Title => column.flex().min_width(200.0),
-                    Col::Mark | Col::Priority | Col::Status => column.resizable(false).min_width(width),
+                    Col::Mark | Col::Status => column.resizable(false).min_width(width),
+                    Col::Priority => column.resizable(false).min_width(width).sortable(),
+                    Col::Target | Col::Estimate => column.sortable(),
                     _ => column,
                 }
             })
@@ -127,5 +129,19 @@ impl TableDelegate for IssueRows {
             .into_any_element()
     }
 
-    fn sort_column(&mut self, _col_ix: usize, _sort: ColumnSort, _cx: &mut Context<Table<Self>>) {}
+    fn sort_column(&mut self, col_ix: usize, sort: ColumnSort, cx: &mut Context<Table<Self>>) {
+        let Some(&col) = self.cols.get(col_ix) else {
+            return;
+        };
+        let order = match (sort, col) {
+            (ColumnSort::Default, _) => Order::Manual,
+            (_, Col::Priority) => Order::Priority,
+            (_, Col::Target) => Order::Target,
+            (_, Col::Estimate) => Order::Estimate,
+            _ => return,
+        };
+        if let Some(list) = self.list.upgrade() {
+            list.update(cx, |list, cx| list.set_order(order, cx));
+        }
+    }
 }

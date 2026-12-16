@@ -19,7 +19,7 @@ use metor_gpui::{CONTROL_RADIUS, Icon, Inspector, InspectorMode, Leading, TextFi
 use crate::complete::{self, Kind, Suggestion, Vocab};
 use crate::platform;
 use crate::search::{Hit, Scope, Search};
-use crate::views::common::{SMALL, fill, hex_color, release_outside};
+use crate::views::common::{SMALL, fill, hex_color, hold_key, release_outside};
 use crate::workspace::WorkspaceState;
 
 /// Opens the page's display options at a point.
@@ -419,7 +419,7 @@ impl QueryBar {
             }
             cx.notify();
         }
-        cx.stop_propagation();
+        hold_key(event, cx);
     }
 }
 
@@ -468,10 +468,11 @@ impl Render for QueryBar {
             })
             .child(Icon::Search.svg(12.0, theme.text_tertiary))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.field.input_element(&self.focus, cx.entity().downgrade())),
+                div().flex_1().min_w_0().child(if focused {
+                    self.field.input_element(&self.focus, cx.entity().downgrade()).into_any_element()
+                } else {
+                    self.field.static_element().into_any_element()
+                }),
             )
             .when_some(self.display.clone(), |bar, open| {
                 bar.child(

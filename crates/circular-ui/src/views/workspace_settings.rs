@@ -18,7 +18,7 @@ use crate::views::common::TEXT;
 use crate::app::{History, navigate_with, refresh_me};
 use crate::route::{Route, SettingsTab};
 use crate::session::Session;
-use crate::views::form::{Form, button, choice, heading, note, row};
+use crate::views::form::{Form, button, card, choice, heading, note, row};
 use crate::workspace::WorkspaceState;
 
 const NAME: usize = 0;
@@ -592,34 +592,47 @@ impl WorkspaceSettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(row("Name", name, cx))
-            .child(row("URL name", slug, cx))
-            .child(note("Changing the URL name keeps the old one working as a redirect.", cx))
-            .child(row("Estimate scale", scale, cx))
-            .child(heading("Auto-add repositories", cx))
-            .child(note("New issues in these repositories are added to the Project automatically.", cx))
-            .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(auto_add))
-            .child(heading("Documents", cx))
-            .child(note("Markdown files in these repositories open as documents. Saving commits to a draft pull request; merging stays on GitHub.", cx))
-            .child(row("Documents", docs_on, cx))
-            .when_some(docs_repos, |col, repos| {
-                col.child(note("Pin folders from Docs, with a folder's menu. Turning documents on pins each repository's docs folder.", cx))
-                    .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos))
-            })
-            .child(heading("Pull-request review", cx))
-            .child(note("Pull requests in these repositories sync into the Pull requests view, as do those that close the workspace's issues.", cx))
-            .child(row("Review", reviews_on, cx))
-            .when_some(review_repos, |col, repos| col.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos)))
-            .when(reviews_shown, |col| {
-                col.child(row("Closed for", div().flex().flex_row().items_center().gap(px(8.0)).child(closed).child("days"), cx))
-                    .child(note("Closed and merged pull requests stay this long after they end.", cx))
-                    .child(row("AI reviewers", ai, cx))
-                    .child(note("Logins whose reviews fold like AI reviewers', beside the known ones (Copilot, CodeRabbit, Gemini and others).", cx))
-            })
+            .gap(px(16.0))
+            .child(
+                card(cx)
+                    .child(heading("Workspace", cx))
+                    .child(row("Name", name, cx))
+                    .child(row("URL name", slug, cx))
+                    .child(note("Changing the URL name keeps the old one working as a redirect.", cx))
+                    .child(row("Estimate scale", scale, cx)),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Auto-add repositories", cx))
+                    .child(note("New issues in these repositories are added to the Project automatically.", cx))
+                    .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(auto_add)),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Documents", cx))
+                    .child(note("Markdown files in these repositories open as documents. Saving commits to a draft pull request; merging stays on GitHub.", cx))
+                    .child(row("Documents", docs_on, cx))
+                    .when_some(docs_repos, |col, repos| {
+                        col.child(note("Pin folders from Docs, with a folder's menu. Turning documents on pins each repository's docs folder.", cx))
+                            .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos))
+                    }),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Pull-request review", cx))
+                    .child(note("Pull requests in these repositories sync into the Pull requests view, as do those that close the workspace's issues.", cx))
+                    .child(row("Review", reviews_on, cx))
+                    .when_some(review_repos, |col, repos| col.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(repos)))
+                    .when(reviews_shown, |col| {
+                        col.child(row("Closed for", div().flex().flex_row().items_center().gap(px(8.0)).child(closed).child("days"), cx))
+                            .child(note("Closed and merged pull requests stay this long after they end.", cx))
+                            .child(row("AI reviewers", ai, cx))
+                            .child(note("Logins whose reviews fold like AI reviewers', beside the known ones (Copilot, CodeRabbit, Gemini and others).", cx))
+                    }),
+            )
             .when(admin, |col| {
                 col.child(
-                    div().mt(px(12.0)).child(
+                    div().flex().child(
                         button("save-general", "Save", true, !self.busy, cx)
                             .on_click(cx.listener(|page, _, _, cx| page.save_general(cx))),
                     ),
@@ -693,31 +706,40 @@ impl WorkspaceSettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(16.0))
             .child(note(
                 "Members see every issue in the Project, issues in private repositories included (D29).",
                 cx,
             ))
-            .child(heading("Teams", cx))
-            .child(row("Members team", members_team, cx))
-            .child(row("Admins team", admins_team, cx))
+            .child(
+                card(cx)
+                    .child(heading("Teams", cx))
+                    .child(row("Members team", members_team, cx))
+                    .child(row("Admins team", admins_team, cx))
+                    .when(admin, |col| {
+                        col.child(
+                            div().flex().child(
+                                button("save-teams", "Save teams", true, !self.busy, cx)
+                                    .on_click(cx.listener(|page, _, _, cx| page.save_teams(cx))),
+                            ),
+                        )
+                    }),
+            )
             .when(admin, |col| {
                 col.child(
-                    button("save-teams", "Save teams", true, !self.busy, cx)
-                        .on_click(cx.listener(|page, _, _, cx| page.save_teams(cx))),
+                    card(cx)
+                        .child(heading("Invite", cx))
+                        .child(row("GitHub login", login, cx))
+                        .child(row("Role", roles, cx))
+                        .child(
+                            div().flex().child(
+                                button("invite", "Invite", true, !self.busy, cx)
+                                    .on_click(cx.listener(|page, _, _, cx| page.invite(cx))),
+                            ),
+                        ),
                 )
             })
-            .when(admin, |col| {
-                col.child(heading("Invite", cx))
-                    .child(row("GitHub login", login, cx))
-                    .child(row("Role", roles, cx))
-                    .child(
-                        button("invite", "Invite", true, !self.busy, cx)
-                            .on_click(cx.listener(|page, _, _, cx| page.invite(cx))),
-                    )
-            })
-            .child(heading("Members", cx))
-            .children(rows)
+            .child(card(cx).child(heading("Members", cx)).children(rows))
     }
 
     fn statuses(&self, admin: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -756,20 +778,24 @@ impl WorkspaceSettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(note(
-                "Each Status option's category decides the views and the icons. Closing an issue on GitHub moves it to the default done status (D7).",
-                cx,
-            ))
-            .children(rows)
-            .when(admin, |col| {
-                col.child(
-                    div().mt(px(12.0)).child(
-                        button("save-statuses", "Save", true, !self.busy, cx)
-                            .on_click(cx.listener(|page, _, _, cx| page.save_statuses(cx))),
-                    ),
-                )
-            })
+            .gap(px(16.0))
+            .child(
+                card(cx)
+                    .child(heading("Status categories", cx))
+                    .child(note(
+                        "Each Status option's category decides the views and the icons. Closing an issue on GitHub moves it to the default done status (D7).",
+                        cx,
+                    ))
+                    .children(rows)
+                    .when(admin, |col| {
+                        col.child(
+                            div().flex().pt(px(4.0)).child(
+                                button("save-statuses", "Save", true, !self.busy, cx)
+                                    .on_click(cx.listener(|page, _, _, cx| page.save_statuses(cx))),
+                            ),
+                        )
+                    }),
+            )
     }
 
     fn fields(&self, admin: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -823,20 +849,23 @@ impl WorkspaceSettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(note("Which Project fields hold Circular's properties (D30).", cx))
-            .children(rows)
-            .when(admin && !missing.is_empty(), |col| {
-                col.child(
-                    div().mt(px(8.0)).child(
-                        button("create-fields", "Create the missing fields on GitHub", true, !self.busy, cx)
-                            .on_click(cx.listener(move |page, _, _, cx| page.create_fields(missing.clone(), cx))),
-                    ),
-                )
-            })
-            .children(levels)
-            .child(heading("GitHub workflows", cx))
-            .child(workflows)
+            .gap(px(16.0))
+            .child(
+                card(cx)
+                    .child(heading("Project fields", cx))
+                    .child(note("Which Project fields hold Circular's properties (D30).", cx))
+                    .children(rows)
+                    .when(admin && !missing.is_empty(), |col| {
+                        col.child(
+                            div().flex().pt(px(4.0)).child(
+                                button("create-fields", "Create the missing fields on GitHub", true, !self.busy, cx)
+                                    .on_click(cx.listener(move |page, _, _, cx| page.create_fields(missing.clone(), cx))),
+                            ),
+                        )
+                    }),
+            )
+            .when_some(levels, |col, levels| col.child(card(cx).child(levels)))
+            .child(card(cx).child(heading("GitHub workflows", cx)).child(workflows))
     }
 }
 
@@ -865,9 +894,10 @@ impl Render for WorkspaceSettingsPage {
             .id("workspace-settings")
             .size_full()
             .overflow_y_scroll()
-            .p(px(24.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
+            .gap(px(12.0))
             .text_size(px(TEXT))
             .track_focus(&self.form.focus)
             .on_key_down(cx.listener(Self::on_key))

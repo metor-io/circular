@@ -9,7 +9,7 @@
 use circular_types::api::EntryKind;
 use circular_types::RepoId;
 use gpui::{AnyElement, App, Context, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px};
-use metor_gpui::{CONTROL_RADIUS, Icon, StateTone, Theme, theme};
+use metor_gpui::{CONTROL_RADIUS, Icon, PageHeader, StateTone, Theme, theme};
 
 use super::{DocsView, Listing, Pending, draft_of, parent, pr_pill, stem, tree_url};
 use crate::app::{History, navigate, navigate_with};
@@ -17,7 +17,7 @@ use crate::keys::{self, Action};
 use crate::platform;
 use crate::route::{DocPath, Route};
 use crate::search::Hit;
-use crate::views::common::{SMALL, TEXT, draft_mark, page_bar, selector};
+use crate::views::common::{SMALL, TEXT, draft_mark, selector};
 
 /// The home's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,13 +522,13 @@ impl DocsView {
                 let _ = view.update(cx, |v, cx| v.go_tab(if ix == 0 { Tab::Pinned } else { Tab::Browse }, cx));
             }
         }, cx);
-        let heading = div().flex().flex_row().items_center().gap(px(16.0)).child("Docs").child(tabs);
         let place = self.folder(cx);
         let new = super::header_link("new-document", "New document".to_owned(), cx)
             .on_click(cx.listener(move |view, e: &gpui::ClickEvent, window, cx| {
                 view.new_document(place.clone(), Some(e.position()), window, cx);
             }))
             .into_any_element();
+        let header = PageHeader::new("Docs").after_title(tabs).action(new);
         let note = self.bar.read(cx).note(cx);
         let body = if self.unresolved {
             crate::views::message("That repository isn't one of this workspace's docs repositories.", cx)
@@ -544,7 +544,7 @@ impl DocsView {
             .flex()
             .flex_col()
             .bg(theme.bg_primary)
-            .child(page_bar(heading, vec![new], cx))
+            .child(header)
             .child(self.bar.clone())
             .when_some(note, |page, (text, color)| {
                 page.child(div().px(px(14.0)).pt(px(4.0)).text_size(px(SMALL)).text_color(color).child(text))

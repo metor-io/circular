@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui::{Animation, AnimationExt, AnyElement, App, ElementId, InteractiveElement, SharedString, Stateful, Window};
 use metor_gpui::button::{icon_button, pressable};
 use metor_gpui::row::{PILL_RADIUS, accent_pill};
-use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, Switch, Theme, TooltipText, theme};
+use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Icon, PageHeader, Switch, Theme, TooltipText, theme};
 
 /// A Project option color, by GitHub's name, as a color.
 pub fn option_color(name: &str) -> Hsla {
@@ -190,21 +190,12 @@ pub fn collapse_toggle(id: impl Into<ElementId>, icon: Icon, label: &'static str
         .child(icon.svg(12.0, theme.text_secondary))
 }
 
-/// A page's top bar, metor-ci's list header: 44px, the title, then `controls` on the right.
-pub fn page_bar(title: impl IntoElement, controls: Vec<gpui::AnyElement>, cx: &App) -> Div {
-    let theme = theme(cx);
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .h(px(44.0))
-        .px(px(16.0))
-        .border_b_1()
-        .border_color(theme.border_primary)
-        .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(HEADING)).text_color(theme.text_primary).child(title))
-        .children(controls)
+/// Corner radius of cards, the same as a dialog's.
+pub const CARD_RADIUS: f32 = 6.0;
+
+/// A page's top bar: metor-gpui's [`PageHeader`] with `title` and `controls` on the right.
+pub fn page_bar(title: impl IntoElement, controls: Vec<gpui::AnyElement>, _cx: &App) -> PageHeader {
+    PageHeader::new(title).actions(controls)
 }
 
 /// Lets go of `focus` when a press lands outside `el`, so a text field's caret goes away and

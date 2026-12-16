@@ -28,7 +28,7 @@ pub mod timeline;
 pub mod workspace_settings;
 
 use gpui::{AnyElement, App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
-use metor_gpui::{DialogButton, StateTone, theme};
+use metor_gpui::{DialogButton, PageHeader, StateTone, theme};
 
 use crate::app::{History, navigate, navigate_with};
 use crate::route::{IssuesView, MyTab, PullsTab, Route, SettingsTab};
@@ -65,27 +65,39 @@ fn centered(cx: &App) -> gpui::Div {
         .text_color(theme(cx).text_secondary)
 }
 
-/// The sign-in page: one button, and why the last session ended if it did.
+/// The sign-in page: a bordered card with the GitHub sign-in button and any notice from the
+/// previous session, matching metor-ci's login card.
 pub fn sign_in(notice: Option<String>, return_to: String, cx: &App) -> AnyElement {
     let theme = theme(cx);
     centered(cx)
         .child(
-            div()
-                .text_size(px(common::TITLE))
-                .text_color(theme.text_primary)
-                .child("Circular"),
-        )
-        .child("Your GitHub issues, planned like a team.")
-        .when_some(notice, |page, notice| {
-            page.child(div().text_color(theme.state_color(StateTone::Failure)).child(notice))
-        })
-        .child(
-            DialogButton::new("sign-in", "Sign in with GitHub", Some(StateTone::Active)).on_click(
-                move |_, _, cx| {
-                    let return_to = return_to.clone();
-                    cx.update_global::<Session, _>(move |s, _| s.begin_sign_in(&return_to));
-                },
-            ),
+            form::card(cx)
+                .w(px(440.0))
+                .max_w_full()
+                .gap(px(12.0))
+                .p(px(20.0))
+                .child(
+                    div()
+                        .text_size(px(common::H2))
+                        .text_color(theme.text_primary)
+                        .child("Circular"),
+                )
+                .child(
+                    div()
+                        .text_color(theme.text_secondary)
+                        .child("Your GitHub issues, planned like a team."),
+                )
+                .when_some(notice, |card, notice| {
+                    card.child(div().text_color(theme.state_color(StateTone::Failure)).child(notice))
+                })
+                .child(
+                    form::glyph_button("sign-in", "\u{f408}", "Sign in with GitHub", true, cx).on_click(
+                        move |_, _, cx| {
+                            let return_to = return_to.clone();
+                            cx.update_global::<Session, _>(move |s, _| s.begin_sign_in(&return_to));
+                        },
+                    ),
+                ),
         )
         .into_any_element()
 }
@@ -239,27 +251,24 @@ fn style_selector(scope: Scope, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
-/// A page under metor-ci's 44px bar: the title and `tabs` on the left, `controls` on the
+/// A page under metor-gpui's [`PageHeader`]: the title and `tabs` on the left, `controls` on the
 /// right.
 fn with_header(
     title: &'static str,
     tabs: Option<AnyElement>,
     controls: Vec<AnyElement>,
     body: AnyElement,
-    cx: &App,
+    _cx: &App,
 ) -> AnyElement {
-    let heading = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(16.0))
-        .child(title)
-        .children(tabs);
+    let mut header = PageHeader::new(title).actions(controls);
+    if let Some(tabs) = tabs {
+        header = header.after_title(tabs);
+    }
     div()
         .size_full()
         .flex()
         .flex_col()
-        .child(common::page_bar(heading, controls, cx))
+        .child(header)
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
 }

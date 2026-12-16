@@ -12,7 +12,7 @@ use crate::views::common::TEXT;
 use crate::app::{navigate, refresh_me};
 use crate::route::Route;
 use crate::session::Session;
-use crate::views::form::{Form, button, choice, heading, note, row};
+use crate::views::form::{Form, button, card, choice, heading, note, row};
 
 const OWNER: usize = 0;
 const NUMBER: usize = 1;
@@ -220,10 +220,7 @@ impl SetupPage {
                 row(s.name.clone(), div().flex().flex_row().gap(px(12.0)).child(category).when(done, |r| r.child(default)), cx)
             })
             .collect::<Vec<_>>();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
+        card(cx)
             .child(heading(format!("2. Review {} (#{})", c.project.title, c.project.number), cx))
             .children(rows)
             .child(heading("Status categories", cx))
@@ -250,9 +247,10 @@ impl Render for SetupPage {
             .id("setup")
             .size_full()
             .overflow_y_scroll()
-            .p(px(24.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
+            .gap(px(16.0))
             .text_size(px(TEXT));
         if !admin {
             return page.child(note("Only server admins can set up workspaces.", cx));
@@ -265,36 +263,41 @@ impl Render for SetupPage {
         let found = self.candidate.is_some();
         page.track_focus(&self.form.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(heading("1. Find the Project", cx))
-            .child(note("An organization's GitHub Project (v2), with the Circular GitHub App installed on the organization.", cx))
-            .child(row("Organization", owner, cx))
-            .child(row("Project number", number, cx))
             .child(
-                div().mt(px(6.0)).child(
-                    button("find", if found { "Look up again" } else { "Look up" }, !found, !self.busy, cx)
-                        .on_click(cx.listener(|page, _, _, cx| page.find(cx))),
-                ),
-            )
-            .when_some(self.error.clone(), |col, e| {
-                col.child(
-                    div()
-                        .mt(px(8.0))
-                        .text_color(theme.state_color(StateTone::Failure))
-                        .child(SharedString::from(e)),
-                )
-            })
-            .children(review)
-            .when(found, |col| {
-                col.child(heading("3. Name it", cx))
-                    .child(row("Name", name, cx))
-                    .child(row("URL name", slug, cx))
-                    .child(note("Left empty, the URL name comes from the name.", cx))
+                card(cx)
+                    .child(heading("1. Find the Project", cx))
+                    .child(note("An organization's GitHub Project (v2), with the Circular GitHub App installed on the organization.", cx))
+                    .child(row("Organization", owner, cx))
+                    .child(row("Project number", number, cx))
                     .child(
-                        div().mt(px(8.0)).child(
-                            button("create-workspace", "Create the workspace", true, !self.busy, cx)
-                                .on_click(cx.listener(|page, _, _, cx| page.create(cx))),
+                        div().flex().pt(px(4.0)).child(
+                            button("find", if found { "Look up again" } else { "Look up" }, !found, !self.busy, cx)
+                                .on_click(cx.listener(|page, _, _, cx| page.find(cx))),
                         ),
                     )
+                    .when_some(self.error.clone(), |col, e| {
+                        col.child(
+                            div()
+                                .text_color(theme.state_color(StateTone::Failure))
+                                .child(SharedString::from(e)),
+                        )
+                    }),
+            )
+            .children(review)
+            .when(found, |col| {
+                col.child(
+                    card(cx)
+                        .child(heading("3. Name it", cx))
+                        .child(row("Name", name, cx))
+                        .child(row("URL name", slug, cx))
+                        .child(note("Left empty, the URL name comes from the name.", cx))
+                        .child(
+                            div().flex().pt(px(4.0)).child(
+                                button("create-workspace", "Create the workspace", true, !self.busy, cx)
+                                    .on_click(cx.listener(|page, _, _, cx| page.create(cx))),
+                            ),
+                        ),
+                )
             })
     }
 }

@@ -5,10 +5,9 @@ use gpui::{
     AnyElement, App, Context, Div, ElementId, FocusHandle, IntoElement, KeyDownEvent,
     SharedString, Stateful, Window, div, prelude::*, px,
 };
-use metor_gpui::{CONTROL_HEIGHT, Switch, TextField, TextFieldHost, theme};
+use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, StateTone, Switch, TextField, TextFieldHost, Theme, theme};
 
-use crate::views::common::TEXT;
-use crate::views::common;
+use crate::views::common::{self, CARD_RADIUS, SMALL, TEXT};
 
 /// A page's text fields. One has the keys at a time: the one last clicked.
 pub struct Form {
@@ -48,7 +47,12 @@ impl Form {
     /// Types `event` into the active field. Returns whether it changed anything.
     pub fn key(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
         if event.keystroke.key == "tab" {
-            self.active = (self.active + 1) % self.fields.len().max(1);
+            let n = self.fields.len().max(1);
+            self.active = if event.keystroke.modifiers.shift {
+                (self.active + n - 1) % n
+            } else {
+                (self.active + 1) % n
+            };
             return true;
         }
         self.fields[self.active].handle_key_down(event, cx)
@@ -90,20 +94,31 @@ impl Form {
     }
 }
 
-/// A section heading.
+/// A bordered card for a group of settings or a sign-in form.
+pub fn card(cx: &App) -> Div {
+    let theme = theme(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(theme.border_primary)
+        .bg(theme.bg_secondary)
+}
+
+/// A section heading inside a card.
 pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .mt(px(18.0))
-        .mb(px(8.0))
-        .text_size(px(TEXT))
-        .text_color(theme(cx).text_primary)
+        .text_size(px(SMALL))
+        .text_color(theme(cx).text_tertiary)
         .child(text.into())
 }
 
-/// A line of explanation under a heading.
+/// A line of explanation under a heading or row.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .mb(px(8.0))
         .max_w(px(640.0))
         .text_size(px(TEXT))
         .text_color(theme(cx).text_tertiary)
@@ -115,9 +130,11 @@ pub fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) 
     div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(12.0))
-        .min_h(px(32.0))
+        .gap_x(px(12.0))
+        .gap_y(px(4.0))
+        .min_h(px(30.0))
         .child(
             div()
                 .w(px(160.0))
@@ -128,7 +145,7 @@ pub fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) 
         .child(control)
 }
 
-/// A button. `primary` fills it in the accent color; `enabled` false greys it out.
+/// A button. `primary` fills it in the active tone; `enabled` false greys it out.
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -137,19 +154,83 @@ pub fn button(
     cx: &App,
 ) -> Stateful<Div> {
     let theme = theme(cx);
+    let active = theme.state_color(StateTone::Active);
+    let (bg, border) = if primary {
+        (Theme::dim(active, 0.25), active)
+    } else {
+        (theme.bg_elevated, theme.border_primary)
+    };
+    let hover = theme.selection_bg;
     div()
         .id(id)
-        .h(px(28.0))
+        .h(px(CONTROL_HEIGHT))
         .px(px(12.0))
         .flex()
         .flex_none()
         .items_center()
-        .rounded(px(4.0))
+        .justify_center()
+        .gap(px(6.0))
+        .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(if primary { theme.control_active } else { theme.border_primary })
-        .bg(if primary { theme.selection_bg } else { theme.bg_elevated })
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(TEXT))
         .text_color(if enabled { theme.text_primary } else { theme.text_tertiary })
-        .when(enabled, |b| b.cursor_pointer().hover(|s| s.bg(theme.selection_bg)))
+        .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(hover)))
+        .child(label.into())
+}
+
+/// A button for a destructive action: failure-toned text and border, as metor-ci's `danger_button`.
+pub fn danger_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let color = theme(cx).state_color(StateTone::Failure);
+    button(id, label, false, enabled, cx)
+        .when(enabled, |b| b.text_color(color).border_color(Theme::dim(color, 0.6)))
+}
+
+/// A button led by a glyph of the bundled Nerd Font, such as GitHub's mark on sign-in.
+pub fn glyph_button(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = theme(cx);
+    let active = theme.state_color(StateTone::Active);
+    let (bg, border) = if primary {
+        (Theme::dim(active, 0.25), active)
+    } else {
+        (theme.bg_elevated, theme.border_primary)
+    };
+    let hover = theme.selection_bg;
+    div()
+        .id(id)
+        .h(px(CONTROL_HEIGHT))
+        .px(px(12.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(TEXT))
+        .text_color(theme.text_primary)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(
+            div()
+                .font_family(metor_gpui::BUNDLED_FAMILY)
+                .text_size(px(common::HEADING))
+                .child(glyph),
+        )
         .child(label.into())
 }
 

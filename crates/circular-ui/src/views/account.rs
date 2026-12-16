@@ -3,19 +3,44 @@
 
 use circular_types::api::SessionInfo;
 use circular_types::auth::ClientKind;
-use gpui::{App, Context, IntoElement, Render, SharedString, Task, Window, div, prelude::*, px};
-use metor_gpui::{ThemeRegistry, theme};
+use gpui::{App, Context, IntoElement, Render, Task, Window, div, prelude::*, px};
+use metor_gpui::{Icon, StateTone, Theme, theme, themes};
 
 use crate::views::common::TEXT;
 use crate::platform;
 use crate::session::Session;
 use crate::settings::Settings;
-use crate::views::form::{button, choice, heading, note, row};
+use crate::views::form::{button, card, choice, danger_button, heading, note, row};
 use crate::views::issue::ago;
+
+/// Four of a theme's colors, side by side: background, text, active accent and success.
+fn swatch(palette: &Theme) -> gpui::Div {
+    [
+        palette.bg_primary,
+        palette.text_primary,
+        palette.state_color(StateTone::Active),
+        palette.state_color(StateTone::Success),
+    ]
+    .into_iter()
+    .fold(
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .rounded(px(2.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(palette.border_primary),
+        |row, color| row.child(div().size(px(10.0)).bg(color)),
+    )
+}
 
 /// The account page.
 pub struct AccountPage {
     sessions: Option<Result<Vec<SessionInfo>, String>>,
+    /// How many times the theme menu has opened, keying its entrance, while it is open.
+    theme_menu: Option<usize>,
+    theme_menus: usize,
     _load: Option<Task<()>>,
 }
 
@@ -23,10 +48,98 @@ impl AccountPage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             sessions: None,
+            theme_menu: None,
+            theme_menus: 0,
             _load: None,
         };
         page.load(cx);
         page
+    }
+
+    /// Opens the theme menu, or closes it and puts back the saved theme.
+    fn toggle_theme_menu(&mut self, cx: &mut Context<Self>) {
+        if self.theme_menu.take().is_some() {
+            Self::preview(None, cx);
+        } else {
+            self.theme_menus += 1;
+            self.theme_menu = Some(self.theme_menus);
+        }
+        cx.notify();
+    }
+
+    /// Shows theme `name` without saving it, or the saved theme again with `None`.
+    fn preview(name: Option<&str>, cx: &mut App) {
+        let saved = Settings::get(cx).theme.clone();
+        let name = name.unwrap_or(&saved);
+        if let Some(palette) = themes(cx).into_iter().find(|t| t.name.as_ref() == name) {
+            metor_gpui::set_theme(cx, palette);
+            cx.refresh_windows();
+        }
+    }
+
+    /// The theme dropdown, matching metor-ci's (D225): current theme and 4-color swatch, opening
+    /// a menu that live-previews each palette on hover.
+    fn theme_select(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = theme(cx);
+        let saved = Settings::get(cx).theme.clone();
+        let current = themes(cx)
+            .into_iter()
+            .find(|t| t.name.as_ref() == saved)
+            .unwrap_or_else(|| theme.clone());
+        let trigger = button("theme-select", "", false, true, cx)
+            .gap(px(8.0))
+            .child(swatch(&current))
+            .child(current.name.clone())
+            .child(Icon::ChevronDown.svg(10.0, theme.text_tertiary))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme_menu(cx)));
+        let menu = self.theme_menu.map(|opened| {
+            let items = themes(cx).into_iter().enumerate().map(|(ix, palette)| {
+                let name = palette.name.to_string();
+                let on = name == saved;
+                let hovered = name.clone();
+                metor_gpui::row::row_base(ix, on, cx)
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(if on { theme.text_primary } else { theme.text_secondary })
+                            .child(palette.name.clone()),
+                    )
+                    .child(div().flex_none().child(swatch(&palette)))
+                    .on_hover(move |inside, _, cx| {
+                        if *inside {
+                            Self::preview(Some(&hovered), cx);
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let name = name.clone();
+                        Settings::update(cx, |s| s.theme = name);
+                        this.theme_menu = None;
+                        cx.notify();
+                    }))
+            });
+            let card = metor_gpui::menu::menu_card(cx)
+                .id("theme-menu")
+                .occlude()
+                .on_hover(|inside, _, cx| {
+                    if !*inside {
+                        Self::preview(None, cx);
+                    }
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.theme_menu.take().is_some() {
+                        Self::preview(None, cx);
+                        cx.notify();
+                    }
+                }))
+                .children(items);
+            metor_gpui::menu::floating(("theme-menu-fade", opened), None, gpui::Anchor::TopLeft, card, cx)
+        });
+        div().relative().child(trigger).children(menu)
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -76,19 +189,7 @@ impl Render for AccountPage {
         let theme = theme(cx);
         let settings = Settings::get(cx).clone();
         let login = Session::get(cx).me.as_ref().map(|m| m.login.clone()).unwrap_or_default();
-        let names: Vec<SharedString> = cx
-            .try_global::<ThemeRegistry>()
-            .map(|r| r.themes().iter().map(|t| t.name.clone()).collect())
-            .unwrap_or_default();
-        let labels: Vec<&str> = names.iter().map(|n| n.as_ref()).collect();
-        let chosen = names.iter().position(|n| n.as_ref() == settings.theme);
-        let themes = choice("theme", &labels, chosen, true, cx, {
-            let names = names.clone();
-            move |ix, _, cx| {
-                let name = names[ix].to_string();
-                Settings::update(cx, |s| s.theme = name);
-            }
-        });
+        let themes = self.theme_select(cx);
         let motion = choice(
             "motion",
             &["Full", "Reduced"],
@@ -158,8 +259,10 @@ impl Render for AccountPage {
                 let others: Vec<_> = list.iter().filter(|s| !s.current).map(|s| s.id.clone()).collect();
                 if !others.is_empty() {
                     sessions = sessions.child(
-                        button("end-others", "Sign out everywhere else", false, true, cx)
-                            .on_click(cx.listener(move |page, _, _, cx| page.end(others.clone(), cx))),
+                        div().flex().pt(px(4.0)).child(
+                            danger_button("end-others", "Sign out everywhere else", true, cx)
+                                .on_click(cx.listener(move |page, _, _, cx| page.end(others.clone(), cx))),
+                        ),
                     );
                 }
             }
@@ -168,35 +271,48 @@ impl Render for AccountPage {
             .id("account")
             .size_full()
             .overflow_y_scroll()
-            .p(px(24.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
+            .gap(px(16.0))
             .text_size(px(TEXT))
-            .child(heading("Appearance", cx))
-            .child(row("Theme", themes, cx))
-            .child(row("Motion", motion, cx))
-            .child(row("Timestamps", times, cx))
-            .child(heading("Writing", cx))
-            .child(row("Spell check", spelling, cx))
-            .children(dictionary)
-            .child(note("These are kept in this browser.", cx))
-            .child(heading("Sessions", cx))
-            .child(sessions)
-            .child(heading("Account", cx))
-            .child(row(
-                format!("Signed in as {login}"),
-                button("sign-out", "Sign out", false, true, cx).on_click(|_, _, cx| {
-                    let client = Session::get(cx).client().cloned();
-                    cx.update_global::<Session, _>(|s, _| s.sign_out());
-                    if let Some(client) = client {
-                        // Ends the session on the server too; the local token is gone either way.
-                        cx.spawn(async move |_| {
-                            let _ = client.sign_out().await;
-                        })
-                        .detach();
-                    }
-                }),
-                cx,
-            ))
+            .child(
+                card(cx)
+                    .child(heading("Appearance", cx))
+                    .child(row("Theme", themes, cx))
+                    .child(row("Motion", motion, cx))
+                    .child(row("Timestamps", times, cx))
+                    .child(note("These are kept in this browser.", cx)),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Writing", cx))
+                    .child(row("Spell check", spelling, cx))
+                    .children(dictionary),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Sessions", cx))
+                    .child(sessions),
+            )
+            .child(
+                card(cx)
+                    .child(heading("Account", cx))
+                    .child(row(
+                        format!("Signed in as {login}"),
+                        button("sign-out", "Sign out", false, true, cx).on_click(|_, _, cx| {
+                            let client = Session::get(cx).client().cloned();
+                            cx.update_global::<Session, _>(|s, _| s.sign_out());
+                            if let Some(client) = client {
+                                // Ends the session on the server too; the local token is gone either way.
+                                cx.spawn(async move |_| {
+                                    let _ = client.sign_out().await;
+                                })
+                                .detach();
+                            }
+                        }),
+                        cx,
+                    )),
+            )
     }
 }

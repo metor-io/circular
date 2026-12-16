@@ -540,6 +540,13 @@ impl IssueList {
         self.display(cx).style
     }
 
+    /// Sets the list's sort order and re-lays it out, as clicking a table column header does.
+    pub fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
+        let key = self.view_key();
+        Settings::update(cx, move |s| s.displays.entry(key).or_default().order = order);
+        self.relayout(cx);
+    }
+
     /// A group header's content: its fold chevron, icon, name and count.
     pub fn group_header(&self, ix: usize, cx: &App) -> Option<gpui::Div> {
         let theme = theme(cx);
