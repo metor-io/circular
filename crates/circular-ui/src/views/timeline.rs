@@ -1364,10 +1364,11 @@ impl TimelineView {
         };
         let button = |id: &'static str, label: &'static str, hint: &'static str, primary: bool| {
             let hover = theme.selection_bg;
+            let active = theme.state_color(StateTone::Active);
             div()
                 .id(id)
-                .h(px(CONTROL_HEIGHT))
-                .px(px(12.0))
+                .h(px(CONTROL_HEIGHT - 4.0))
+                .px(px(10.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1376,7 +1377,7 @@ impl TimelineView {
                 .text_size(px(TEXT))
                 .text_color(theme.text_primary)
                 .cursor_pointer()
-                .when(primary, |b| b.border_1().border_color(theme.border_primary).bg(theme.bg_secondary))
+                .when(primary, |b| b.border_1().border_color(active).bg(Theme::dim(active, 0.25)))
                 .hover(move |s| s.bg(hover))
                 .child(label)
                 .child(div().text_size(px(SMALL)).text_color(theme.text_tertiary).child(hint))

@@ -163,8 +163,8 @@ pub fn button(
     let hover = theme.selection_bg;
     div()
         .id(id)
-        .h(px(CONTROL_HEIGHT))
-        .px(px(12.0))
+        .h(px(CONTROL_HEIGHT - 4.0))
+        .px(px(10.0))
         .flex()
         .flex_none()
         .items_center()
@@ -210,8 +210,8 @@ pub fn glyph_button(
     let hover = theme.selection_bg;
     div()
         .id(id)
-        .h(px(CONTROL_HEIGHT))
-        .px(px(12.0))
+        .h(px(CONTROL_HEIGHT - 4.0))
+        .px(px(10.0))
         .flex()
         .flex_none()
         .items_center()
