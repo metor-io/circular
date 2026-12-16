@@ -3,7 +3,7 @@
 //! keystroke, the instant [`Search`] for its words, and completion of its filters.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ pub struct QueryBar {
     pub results: Option<Vec<IssueId>>,
     pub snippets: HashMap<IssueId, String>,
     /// The pull requests the words find, while there are words.
-    pub pull_hits: Option<HashSet<PullId>>,
+    pub pull_hits: Option<Vec<PullId>>,
     /// The documents the words find, local hits first, while there are words.
     pub doc_hits: Option<Vec<DocumentId>>,
     display: Option<OpenDisplay>,

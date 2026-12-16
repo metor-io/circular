@@ -282,7 +282,7 @@ an issue titled "Can't sign in" with no shared words.
 
 1. **The `english` text search configuration** for every part. Identifiers like `snake_case`
    names still match as words; exact code search isn't a goal.
-2. **Candidate lists of 200, RRF's k of 60, and a 0.35 cosine floor** for vector candidates, so
+2. **Candidate lists of 200, RRF's k of 60, and a 0.35 cosine floor** (now per model, with meaning lists at half weight: D192) for vector candidates, so
    a query with no meaningful neighbours doesn't fill the list with noise.
 3. **Snippets are byte ranges, not markup,** so the GUI styles them with its own theme.
 4. **`is:stale` means no GitHub update in 30 days.**

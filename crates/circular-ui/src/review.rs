@@ -373,9 +373,9 @@ pub struct Inputs<'a> {
     /// The bar's words that aren't filters, matched against keys and titles until the
     /// server's search answers.
     pub text: &'a str,
-    /// The pull requests the server's search found for the words (plan 17 §9): once it has
-    /// answered they replace the local match, keeping a `repo#12` key's.
-    pub hits: Option<&'a HashSet<PullId>>,
+    /// The search's pull requests for the words, best first (plan 17 §9): local matches,
+    /// then the server's. While there are any, the tab shows one Results list in this order.
+    pub hits: Option<&'a [PullId]>,
     pub display: &'a PullDisplay,
     /// Folded headers, by key, for the tab shown. A section folded by default is listed when
     /// unfolded instead.
@@ -393,11 +393,11 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
         return Vec::new();
     };
     let resolve = |q: &str| Query::parse(q).ok()?.resolve(&ctx).ok();
+    if let Some(hits) = i.hits {
+        return results(i, &ctx, hits);
+    }
     let passes = |p: &Object<PullHead>| {
-        i.filter.is_none_or(|f| f.matches_pull(&p.spec)) && match i.hits {
-                Some(hits) => hits.contains(&p.id) || matches_key(i.replica, &p.spec, i.text),
-                None => matches_text(i.replica, &p.spec, i.text),
-            }
+        i.filter.is_none_or(|f| f.matches_pull(&p.spec)) && matches_text(i.replica, &p.spec, i.text)
     };
     match i.tab {
         PullsTab::ForMe => {
@@ -487,6 +487,55 @@ pub fn rows(i: &Inputs) -> Vec<PullRow> {
             out
         }
     }
+}
+
+/// The tab's pull requests that the search found, as one Results list in its order, so
+/// what is shown first stays first as the server's hits arrive below (D191). A `repo#12`
+/// key the search didn't return comes last.
+fn results(i: &Inputs, ctx: &circular_types::query::Context, hits: &[PullId]) -> Vec<PullRow> {
+    let resolve = |q: &str| Query::parse(q).ok()?.resolve(ctx).ok();
+    let base = match i.tab {
+        PullsTab::ForMe => None,
+        PullsTab::Open => resolve("is:pr state:open"),
+        PullsTab::Merged => resolve("is:pr state:merged"),
+    };
+    let merged = resolve(MERGED);
+    // Whether the tab holds `p`, and For me's reason for it.
+    let held = |p: &Object<PullHead>| -> Option<Option<String>> {
+        if !i.filter.is_none_or(|f| f.matches_pull(&p.spec)) {
+            return None;
+        }
+        match i.tab {
+            PullsTab::ForMe => {
+                let t = turn(i.replica, &p.spec, i.me);
+                if section_of(&t).is_some() {
+                    Some(why(i.replica, &p.spec, &t))
+                } else {
+                    merged.as_ref().is_some_and(|q| q.matches_pull(&p.spec)).then_some(None)
+                }
+            }
+            _ => base.as_ref().is_some_and(|q| q.matches_pull(&p.spec)).then_some(None),
+        }
+    };
+    let seen: HashSet<&PullId> = hits.iter().collect();
+    let keyed = i
+        .replica
+        .pulls
+        .values()
+        .filter(|p| !seen.contains(&p.id) && matches_key(i.replica, &p.spec, i.text));
+    let found: Vec<PullRow> = hits
+        .iter()
+        .filter_map(|id| i.replica.pulls.get(id))
+        .chain(keyed)
+        .filter_map(|p| held(p).map(|why| PullRow::Item { pull: p.id.clone(), why }))
+        .collect();
+    let key = "results".to_owned();
+    let folded = i.folded.contains(&key);
+    let mut out = vec![PullRow::Header { key, label: "Results".into(), count: found.len(), folded, hint: None }];
+    if !folded {
+        out.extend(found);
+    }
+    out
 }
 
 /// Sorts `pulls` by `order`, most recently updated breaking ties.
@@ -1170,6 +1219,37 @@ mod tests {
         // The bar's filter and words narrow every section; empty sections hide.
         assert_eq!(run(&r, PullsTab::ForMe, "Pull 2", &BTreeSet::new()), ["# Needs your review 1", "PR_2 · review requested"]);
         assert_eq!(review_count(&r, &me()), 4);
+    }
+
+/// While searching, the tab is one Results list in the search's order (D191): the tab
+    /// still decides membership, and For me's rows still say why.
+    #[test]
+    fn searching_lists_results_in_search_order() {
+        let r = inbox();
+        let me = me();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let hits: Vec<PullId> = [9, 3, 1, 8].iter().map(|n| PullId::from(format!("PR_{n}"))).collect();
+        let search = |tab, text: &str| {
+            show(&rows(&Inputs {
+                replica: &r,
+                me: &me,
+                today,
+                tab,
+                filter: None,
+                text,
+                hits: Some(&hits),
+                display: &PullDisplay::default(),
+                folded: &BTreeSet::new(),
+            }))
+        };
+        // PR_9 involves no one, so For me leaves it out; PR_8 is merged and assigned to me.
+        assert_eq!(
+            search(PullsTab::ForMe, "x"),
+            ["# Results 3", "PR_3 · changes requested by bob", "PR_1 · review requested", "PR_8"]
+        );
+        assert_eq!(search(PullsTab::Open, "x"), ["# Results 3", "PR_9", "PR_3", "PR_1"]);
+        // A key the search didn't return comes after its hits.
+        assert_eq!(search(PullsTab::Open, "#5"), ["# Results 4", "PR_9", "PR_3", "PR_1", "PR_5"]);
     }
 
     /// One pull request through a review: it moves between sections as the turn passes.

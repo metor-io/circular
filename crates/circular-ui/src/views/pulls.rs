@@ -128,7 +128,7 @@ impl PullList {
             tab: self.tab,
             filter: bar.query.as_ref(),
             text: &text,
-            hits: bar.pull_hits.as_ref(),
+            hits: bar.pull_hits.as_deref(),
             display: &display,
             folded: &folded,
         });

@@ -8,7 +8,7 @@ use circular_types::document::{Reference, SectionText};
 use circular_types::{Document, DocumentId, IssueId, IssueRef, Object, Repo, WorkspaceId};
 use sha2::{Digest, Sha256};
 
-use super::{BATCH, CANDIDATES, MIN_SIMILARITY, Search, embed, snippet};
+use super::{BATCH, CANDIDATES, Search, embed, snippet};
 use crate::error::{Result, ServerError};
 
 /// The documents a workspace's Docs section covers, for scoping candidates.
@@ -247,7 +247,7 @@ impl Search {
             .bind(ws.as_str())
             .bind(v)
             .bind(CANDIDATES)
-            .bind(MIN_SIMILARITY)
+            .bind(self.floor())
             .fetch_all(&self.pool)
             .await?;
         Ok(collapse(rows))

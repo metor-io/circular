@@ -94,6 +94,16 @@ impl Embedder {
         }
     }
 
+    /// The lowest cosine similarity a vector candidate may have (D192). bge-small rates
+    /// unrelated text around 0.5 and related text from about 0.68, so its floor sits between;
+    /// the hash embedder's unrelated texts sit near 0.
+    pub fn floor(&self) -> f64 {
+        match self {
+            Self::Bge(_) => 0.65,
+            Self::Hash => 0.35,
+        }
+    }
+
     /// Embeds documents. Blocking: call it from `spawn_blocking`.
     pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {

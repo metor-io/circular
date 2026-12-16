@@ -41,10 +41,11 @@ const BATCH: i64 = 32;
 const POLL: Duration = Duration::from_secs(1);
 /// Candidates taken from each ranked list (gap-fill 2).
 const CANDIDATES: i64 = 200;
-/// The lowest cosine similarity a vector candidate may have (gap-fill 2).
-const MIN_SIMILARITY: f64 = 0.35;
 /// Reciprocal rank fusion's constant.
 const RRF_K: f64 = 60.0;
+/// How much a meaning list's ranks count against a text list's (D192): a hit found by
+/// meaning alone ranks below one its words found at the same place.
+const MEANING_WEIGHT: f64 = 0.5;
 /// Snippet highlight markers, swapped for byte ranges.
 const START: char = '\u{1}';
 const STOP: char = '\u{2}';
@@ -511,6 +512,11 @@ impl Search {
         Ok(rows.into_iter().map(Key::from).collect())
     }
 
+    /// The embedder's similarity floor for vector candidates.
+    fn floor(&self) -> f64 {
+        self.embedder.as_ref().map_or(1.0, |e| e.floor())
+    }
+
     /// The query's embedding as a vector literal, without a model `None`.
     async fn query_vector(&self, text: &str) -> Result<Option<String>> {
         let Some(e) = self.embedder.clone() else {
@@ -538,7 +544,7 @@ impl Search {
             .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, _, sim)| *sim >= MIN_SIMILARITY)
+            .filter(|(_, _, sim)| *sim >= self.floor())
             .map(|(id, kind, _)| Key::from((id, kind)))
             .collect())
     }
@@ -647,9 +653,10 @@ fn fuse(
     let mut scores: BTreeMap<&Key, (f64, bool, bool)> = BTreeMap::new();
     let rank = |i: usize| 1.0 / (RRF_K + (i + 1) as f64);
     for (list, by_text) in lists {
+        let weight = if *by_text { 1.0 } else { MEANING_WEIGHT };
         for (i, key) in list.iter().filter(|k| passes(k)).enumerate() {
             let e = scores.entry(key).or_default();
-            e.0 += rank(i);
+            e.0 += weight * rank(i);
             match by_text {
                 true => e.1 = true,
                 false => e.2 = true,

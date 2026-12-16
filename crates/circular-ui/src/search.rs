@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use circular_client::Replica;
 use circular_types::api::HitTarget;
 use circular_types::query::Query;
+use chrono::{DateTime, Utc};
+use circular_types::issue::IssueState;
+use circular_types::pull::PullState;
 use circular_types::{DocumentId, IssueId, PullId};
 use gpui::{Context, Entity, Subscription, Task};
 
@@ -84,8 +87,9 @@ pub fn words(text: &str) -> Vec<String> {
 }
 
 /// How well `words` match a candidate, or `None` when one doesn't: every word must start a
-/// word of the title or path, or failing that appear anywhere in them; a word that is the key
-/// (`ci#12`, `#12`) matches exactly. Higher is better.
+/// word of the title or path, or be the key (`ci#12`, `#12`) exactly. Higher is better. A
+/// word inside another ("hook" in "webhooks") doesn't count: local hits always sit above the
+/// server's, so a weak one would outrank its body and meaning matches (D192).
 pub fn score(words: &[String], title: &str, key: &str, path: &str) -> Option<u32> {
     if words.is_empty() {
         return None;
@@ -106,8 +110,6 @@ pub fn score(words: &[String], title: &str, key: &str, path: &str) -> Option<u32
             12
         } else if starts.iter().any(|t| t.starts_with(w.as_str())) {
             8
-        } else if title.contains(w.as_str()) || path.contains(w.as_str()) {
-            2
         } else {
             return None;
         };
@@ -116,39 +118,44 @@ pub fn score(words: &[String], title: &str, key: &str, path: &str) -> Option<u32
     Some(total)
 }
 
-/// The replica's matches for `words` in `scope`, best first; ties go to the shorter, then
-/// the alphabetically first title.
+/// The replica's matches for `words` in `scope`, best first; ties go to open over closed,
+/// then the most recently updated, then the alphabetically first title.
 pub fn local(replica: &Replica, scope: Scope, words: &[String]) -> Vec<Hit> {
     if words.is_empty() {
         return Vec::new();
     }
     let repo_name = |id| replica.repos.get(id).map_or("", |r| r.spec.name.as_str());
-    let mut found: Vec<(u32, usize, String, Hit)> = Vec::new();
-    let mut push = |s: Option<u32>, title: &str, hit: Hit| {
+    let mut found: Vec<(u32, bool, DateTime<Utc>, String, Hit)> = Vec::new();
+    let mut push = |s: Option<u32>, open: bool, updated: DateTime<Utc>, title: &str, hit: Hit| {
         if let Some(s) = s {
-            found.push((s, title.len(), title.to_lowercase(), hit));
+            found.push((s, open, updated, title.to_lowercase(), hit));
         }
     };
     if scope.has(Scope::Issues) {
         for item in replica.items.values().filter(|i| !i.spec.archived) {
             let Some(issue) = replica.issues.get(&item.spec.issue) else { continue };
             let key = format!("{}#{}", repo_name(&issue.spec.repo), issue.spec.number);
-            push(score(words, &issue.spec.title, &key, ""), &issue.spec.title, Hit::Issue(issue.id.clone()));
+            let open = issue.spec.state == IssueState::Open;
+            let s = score(words, &issue.spec.title, &key, "");
+            push(s, open, issue.spec.github_updated_at, &issue.spec.title, Hit::Issue(issue.id.clone()));
         }
     }
     if scope.has(Scope::Pulls) {
         for pull in replica.pulls.values() {
             let key = format!("{}#{}", repo_name(&pull.spec.repo), pull.spec.number);
-            push(score(words, &pull.spec.title, &key, ""), &pull.spec.title, Hit::Pull(pull.id.clone()));
+            let open = pull.spec.state == PullState::Open;
+            let s = score(words, &pull.spec.title, &key, "");
+            push(s, open, pull.spec.github_updated_at, &pull.spec.title, Hit::Pull(pull.id.clone()));
         }
     }
     if scope.has(Scope::Docs) {
         for doc in replica.documents.values() {
-            push(score(words, &doc.spec.title, "", &doc.spec.path), &doc.spec.title, Hit::Doc(doc.id.clone()));
+            let s = score(words, &doc.spec.title, "", &doc.spec.path);
+            push(s, true, doc.updated_at, &doc.spec.title, Hit::Doc(doc.id.clone()));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    found.into_iter().map(|(_, _, _, hit)| hit).collect()
+    found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)).then_with(|| a.3.cmp(&b.3)));
+    found.into_iter().map(|(.., hit)| hit).collect()
 }
 
 /// The local hits in their order, then the server's that aren't among them, in its order.
@@ -336,7 +343,8 @@ mod tests {
     fn scores_prefer_title_starts_then_word_starts() {
         let s = |q: &str, title: &str| score(&w(q), title, "ci#12", "");
         assert!(s("sync", "Sync the webhooks") > s("sync", "Fix the sync loop"));
-        assert!(s("web", "Sync the webhooks") > s("hook", "Sync the webhooks"));
+        assert!(s("web", "Sync the webhooks").is_some());
+        assert_eq!(s("hook", "Sync the webhooks"), None, "a word inside another doesn't match");
         assert_eq!(s("sync zzz", "Sync the webhooks"), None, "every word must match");
         assert_eq!(s("#12", "Anything"), Some(100));
         assert_eq!(s("ci#12", "Anything"), Some(100));

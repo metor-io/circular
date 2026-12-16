@@ -2163,9 +2163,9 @@ async fn db_ui_pulls_merge_and_find(pool: PgPool) {
         // The Pull requests view's words go to the server's search, which finds the body.
         rt.block_on(ui.env.search.index_now()).unwrap();
         ui.cx.update(|cx| navigate(Route::Pulls { ws: ws.clone(), tab: PullsTab::Open, q: "giraffe".into() }, cx));
-        ui.wait("the search's hit", |cx| pull_rows(w, cx) == ["# ci 1", "#30"]);
+        ui.wait("the search's hit", |cx| pull_rows(w, cx) == ["# Results 1", "#30"]);
         ui.cx.update(|cx| navigate(Route::Pulls { ws: ws.clone(), tab: PullsTab::Open, q: "okapi".into() }, cx));
-        ui.wait("no hits", |cx| pull_rows(w, cx).is_empty());
+        ui.wait("no hits", |cx| pull_rows(w, cx) == ["# Results 0"]);
         ui.cx.update(|cx| navigate(overview.clone(), cx));
         let control = |w: WindowHandle<Root>, cx: &TestAppContext| {
             w.read_with(cx, |root, cx| root.pull().and_then(|p| p.read(cx).merge_bar().read(cx).control(cx))).unwrap()
